@@ -215,6 +215,15 @@ fwht_status_t fwht_f64_backend(double* data, size_t n, fwht_backend_t backend);
 
 #ifdef USE_CUDA
 
+#if defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpedantic"
+#endif
+#include <cuda_runtime_api.h>
+#if defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
+
 /* ============================================================================
  * FP16 TENSOR CORE IMPLEMENTATION NOTES
  * 
