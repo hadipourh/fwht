@@ -15,7 +15,6 @@ typedef struct {
     size_t chunk_size;
     fwht_backend_t backend;
     int num_threads;
-    int gpu_device;
     bool key_is_set;
     bool key_count_is_set;
     bool seed_is_set;
@@ -44,7 +43,6 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "  --chunk-size <n>      Fixed input differences to keep in memory at once. Default: auto.\n"
             "  --backend <name>      WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>         OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
-            "  --gpu-device <id>     CUDA device id for GPU backend selection (default: 0).\n"
             "  --codebook            Precompute one forward codebook per key and reuse it across the chunk.\n"
             "  --dry-run             Print the planned analysis and memory estimate, then exit.\n"
             "  --force               Execute after the memory warning.\n"
@@ -82,7 +80,7 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
         printf("  OpenMP threads: %d\n", options->num_threads);
     }
     if (fwht_has_gpu()) {
-        printf("  GPU device: %d\n", options->gpu_device);
+        printf("  GPU device: 0 (fixed)\n");
     }
     printf("  total fixed input differences: %zu\n", selector_count);
     if (options->key_is_set) {
@@ -373,13 +371,6 @@ static int speck32_dl_sweep_parse_options(int argc,
             }
             continue;
         }
-        if (strcmp(arg, "--gpu-device") == 0) {
-            if (++index >= argc || !speck32_sweep_parse_nonnegative_int(argv[index], &options->gpu_device)) {
-                fprintf(stderr, "Error: --gpu-device expects a non-negative integer.\n");
-                return -1;
-            }
-            continue;
-        }
         if (strcmp(arg, "--codebook") == 0) {
             options->use_codebook = true;
             continue;
@@ -580,7 +571,7 @@ int main(int argc, char** argv) {
         gpu_ctx = speck32_exact_gpu_context_create(spectrum_length,
                                                    options.chunk_size,
                                                    options.top_k,
-                                                   options.gpu_device);
+                                                   0);
         if (gpu_ctx == NULL) {
             fprintf(stderr,
                     "Error: unable to create the Speck32 GPU context."
@@ -743,7 +734,6 @@ int main(int argc, char** argv) {
     config = fwht_default_config();
     config.backend = options.backend;
     config.num_threads = options.num_threads;
-    config.gpu_device = options.gpu_device;
     ctx = fwht_create_context(&config);
     if (ctx == NULL) {
         fprintf(stderr, "Error: unable to create the FWHT context.\n");

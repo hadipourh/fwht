@@ -79,7 +79,6 @@ typedef struct {
     size_t key_count;
     fwht_backend_t backend;
     int num_threads;
-    int gpu_device;
     speck32_dl_mode_t mode;
     bool key_is_set;
     bool key_count_is_set;
@@ -120,7 +119,6 @@ static void print_usage(const char* program) {
             "                            Uses O(1) memory and does not require --force.\n"
             "  --backend <name>          WHT/pinned backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>             OpenMP thread count for CPU/OpenMP backend (default: 0 = auto).\n"
-            "  --gpu-device <id>         CUDA device id for GPU backend selection (default: 0).\n"
             "  --top <n>                 Print the strongest n masks by absolute value (default: 16).\n"
             "  --codebook                Precompute the needed codebook instead of streaming. Adds about 16 GiB.\n"
             "  --allow-any-difference    Bypass the Hamming-weight 1 or 2 guideline check.\n"
@@ -310,7 +308,7 @@ static void print_plan_pinned(const speck32_dl_options_t* options) {
         printf("  OpenMP threads: %d\n", options->num_threads);
     }
     if (fwht_has_gpu()) {
-        printf("  GPU device: %d\n", options->gpu_device);
+        printf("  GPU device: 0 (fixed)\n");
     }
     if (options->key_is_set) {
         printf("  key: 0x%016" PRIx64 "\n", options->key);
@@ -339,7 +337,7 @@ static void print_plan(const speck32_dl_options_t* options,
         printf("  OpenMP threads: %d\n", options->num_threads);
     }
     if (fwht_has_gpu()) {
-        printf("  GPU device: %d\n", options->gpu_device);
+        printf("  GPU device: 0 (fixed)\n");
     }
     if (options->key_is_set) {
         printf("  key: 0x%016" PRIx64 "\n", options->key);
@@ -719,13 +717,6 @@ static int parse_options(int argc, char** argv, speck32_dl_options_t* options) {
             }
             continue;
         }
-        if (strcmp(arg, "--gpu-device") == 0) {
-            if (++index >= argc || !parse_nonnegative_int(argv[index], &options->gpu_device)) {
-                fprintf(stderr, "Error: --gpu-device expects a non-negative integer.\n");
-                return -1;
-            }
-            continue;
-        }
         if (strcmp(arg, "--top") == 0) {
             if (++index >= argc || !parse_unsigned_size(argv[index], &options->top_k) || options->top_k == 0u) {
                 fprintf(stderr, "Error: --top expects a positive integer.\n");
@@ -988,7 +979,7 @@ static int run_pinned_dl(const speck32_dl_options_t* options) {
                                                      options->output_mask,
                                                      value_output,
                                                      rms_output,
-                                                     options->gpu_device) != FWHT_SUCCESS) {
+                                                     0) != FWHT_SUCCESS) {
             fprintf(stderr, "Error: GPU pinned differential-linear computation failed.\n");
             free(master_keys);
             free(keys);
@@ -1232,7 +1223,6 @@ int main(int argc, char** argv) {
     config = fwht_default_config();
     config.backend = options.backend;
     config.num_threads = options.num_threads;
-    config.gpu_device = options.gpu_device;
     ctx = fwht_create_context(&config);
     if (ctx == NULL) {
         fprintf(stderr, "Error: unable to create the FWHT context.\n");
