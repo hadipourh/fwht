@@ -1,3 +1,7 @@
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <errno.h>
 #include <inttypes.h>
 #include <math.h>
@@ -27,6 +31,7 @@ static char g_plot_script[4096] = "tools/plot_pinned_distribution.py";
 static void resolve_plot_script(const char* argv0) {
     char buf[4096];
     char resolved[4096];
+    static const char suffix[] = "/tools/plot_pinned_distribution.py";
     char* p;
     (void)argv0;
 #if defined(__APPLE__)
@@ -47,8 +52,13 @@ static void resolve_plot_script(const char* argv0) {
     p = strrchr(resolved, '/');
     if (!p) return;
     *p = '\0';
-    snprintf(g_plot_script, sizeof(g_plot_script),
-             "%s/tools/plot_pinned_distribution.py", resolved);
+    {
+        const size_t resolved_len = strlen(resolved);
+        const size_t suffix_len = sizeof(suffix) - 1u;
+        if (resolved_len + suffix_len >= sizeof(g_plot_script)) return;
+        memcpy(g_plot_script, resolved, resolved_len);
+        memcpy(g_plot_script + resolved_len, suffix, suffix_len + 1u);
+    }
 }
 
 typedef enum {
