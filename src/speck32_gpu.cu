@@ -22,13 +22,6 @@
 
 #include <algorithm>
 
-namespace {
-
-constexpr unsigned int kThreadsPerBlock = 256u;
-constexpr unsigned int kTopKMax = 64u;
-constexpr unsigned int kDlSharedHashSize = 4096u;
-constexpr double kNormalization = 1.0 / 4294967296.0;
-
 struct SpeckGpuCandidate {
     uint32_t mask;
     double value;
@@ -78,6 +71,13 @@ struct speck32_exact_gpu_context {
     size_t h_top_entries_capacity;
     bool h_top_entries_pinned;
 };
+
+namespace {
+
+constexpr unsigned int kThreadsPerBlock = 256u;
+constexpr unsigned int kTopKMax = 64u;
+constexpr unsigned int kDlSharedHashSize = 4096u;
+constexpr double kNormalization = 1.0 / 4294967296.0;
 
 static fwht_status_t speck32_gpu_report(cudaError_t err, const char* file, int line) {
     fprintf(stderr, "Speck32 GPU error at %s:%d: %s\n", file, line, cudaGetErrorString(err));
@@ -597,7 +597,8 @@ __global__ void speck32_dl_pinned_sum_kernel(const uint16_t* round_keys,
     }
 
     if (threadIdx.x == 0u) {
-        atomicAdd(out_sum, partial[0]);
+        atomicAdd(reinterpret_cast<unsigned long long*>(out_sum),
+                  static_cast<unsigned long long>(partial[0]));
     }
 }
 
@@ -887,6 +888,8 @@ static fwht_status_t speck32_prepare_common_buffers(speck32_exact_gpu_context_t*
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+void fwht_speck32_gpu_context_destroy(speck32_exact_gpu_context_t* ctx);
 
 speck32_exact_gpu_context_t* fwht_speck32_gpu_context_create(size_t spectrum_length,
                                                              size_t max_chunk_size,
