@@ -114,6 +114,11 @@ Rule:
 - do not transform a raw list of states if a histogram is enough
 - one FWHT gives all masks at once for one fixed difference
 
+GPU implementation note for exact 32-bit mode:
+
+- It is exact to count unordered derivative pairs once in `uint32` bins and multiply by 2 before FWHT.
+- In many-key RMS mode, it is exact to accumulate squared unnormalized FWHT values and apply normalization once at the end.
+
 Exact formula:
 
 $$

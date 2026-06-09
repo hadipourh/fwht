@@ -20,6 +20,13 @@ make speck32-linear NO_CUDA=1
 make speck32-dl NO_CUDA=1
 ```
 
+For CUDA-enabled builds:
+
+```bash
+make speck32-linear USE_CUDA=1
+make speck32-dl USE_CUDA=1
+```
+
 The `speck32-linear` target also builds `build/speck32_linear_sweep`, and `speck32-dl`
 also builds `build/speck32_dl_sweep`.
 
@@ -175,7 +182,43 @@ This uses the same random key sample for every fixed input difference in the swe
 
 - `speck32_5r_256keys_seed_0000000000001234_dl_fixed_input_differences_top5.csv`
 
+## GPU Backend Notes
+
+- The Speck GPU tools currently run on CUDA device 0 (fixed).
+- The `--gpu-device` option was removed from `build/speck32_dl`, `build/speck32_dl_sweep`, and `build/speck32_linear_sweep`.
+- If you need a different physical GPU, use process-level isolation such as `CUDA_VISIBLE_DEVICES`.
+- The exact DL GPU sweep path builds derivative histograms as pair counts in `uint32`, then expands to `double` before FWHT. This keeps the result exact while reducing histogram atomic bandwidth.
+- In many-key RMS mode, scaling is applied once in the final RMS kernel; this is algebraically equivalent to scaling each key before accumulation.
+
+Direct GPU sweep examples:
+
+```bash
+./build/speck32_dl_sweep \
+  --rounds 10 \
+  --num-keys 5 \
+  --seed 0x1234 \
+  --backend gpu \
+  --chunk-size 1 \
+  --top 5 \
+  --csv-output ciphers/speck/results/dl_r10_gpu.csv \
+  --force
+```
+
+```bash
+./build/speck32_linear_sweep \
+  --rounds 10 \
+  --num-keys 5 \
+  --seed 0x1234 \
+  --fixed-side output \
+  --backend gpu \
+  --chunk-size 1 \
+  --top 5 \
+  --csv-output ciphers/speck/results/linear_r10_gpu.csv \
+  --force
+```
+
 ## Note
 
 The full exact linear and DL runs use a `2^32` double buffer. That is about 32 GiB for the spectrum alone.
 For many keys, the tools keep one more `2^32` double array for the running sum of squares, so the minimum becomes about 64 GiB before any codebook.
+For the DL GPU sweep backend, there is also a temporary `uint32` pair-count buffer of length `2^32` (about 16 GiB per active chunk) used before FWHT.
