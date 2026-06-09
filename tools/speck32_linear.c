@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -13,11 +14,42 @@
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
+#include <mach-o/dyld.h>
 #elif defined(__linux__)
 #include <unistd.h>
 #endif
 
 #include "../ciphers/speck/speck32_exact.h"
+
+/* Absolute path to tools/plot_pinned_distribution.py, resolved at startup. */
+static char g_plot_script[4096] = "tools/plot_pinned_distribution.py";
+
+static void resolve_plot_script(const char* argv0) {
+    char buf[4096];
+    char resolved[4096];
+    char* p;
+    (void)argv0;
+#if defined(__APPLE__)
+    uint32_t n = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &n) != 0) return;
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n <= 0) return;
+    buf[n] = '\0';
+#else
+    (void)argv0;
+    return;
+#endif
+    if (!realpath(buf, resolved)) return;
+    p = strrchr(resolved, '/');
+    if (!p) return;
+    *p = '\0';
+    p = strrchr(resolved, '/');
+    if (!p) return;
+    *p = '\0';
+    snprintf(g_plot_script, sizeof(g_plot_script),
+             "%s/tools/plot_pinned_distribution.py", resolved);
+}
 
 typedef enum {
     SPECK32_LINEAR_FIXED_INPUT_MASK = 0,
@@ -29,6 +61,7 @@ typedef struct {
     uint64_t key;
     uint64_t seed;
     uint32_t mask;
+    uint32_t pinned_mask;       /* output mask for pinned-pair mode */
     size_t top_k;
     size_t key_count;
     speck32_linear_mode_t mode;
@@ -36,11 +69,15 @@ typedef struct {
     bool key_count_is_set;
     bool seed_is_set;
     bool mode_is_set;
+    bool pinned_mask_is_set;    /* true when both --input-mask and --output-mask are given */
     bool use_codebook;
     bool force;
     bool unsafe_memory;
     bool dry_run;
     bool allow_any_mask;
+    bool verbose;               /* print each per-key value in RMS mode */
+    const char* csv_out_path;   /* path for per-key CSV (pinned RMS mode only) */
+    bool csv_out_is_set;
 } speck32_linear_options_t;
 
 typedef struct {
@@ -52,7 +89,7 @@ typedef struct {
 static void print_usage(const char* program) {
     fprintf(stderr,
             "Usage: %s --rounds <n> (--key <hex64> | --num-keys <n> [--seed <u64>]) "
-            "(--input-mask <hex32> | --output-mask <hex32>) [options]\n"
+            "(--input-mask <hex32> | --output-mask <hex32> | --input-mask <hex32> --output-mask <hex32>) [options]\n"
             "\n"
             "Options:\n"
             "  --rounds <n>          Number of Speck32 rounds (1-22).\n"
@@ -61,9 +98,14 @@ static void print_usage(const char* program) {
             "  --seed <u64>         Seed for the random master-key generator in multi-key mode.\n"
             "  --input-mask <hex32> Fix one input mask and compute all output-mask correlations.\n"
             "  --output-mask <hex32> Fix one output mask and compute all input-mask correlations.\n"
+            "                       When combined with --input-mask, evaluate only that single\n"
+            "                       (input, output) pair directly without the FWHT.\n"
+            "                       Uses O(1) memory and does not require --force.\n"
             "  --top <n>            Print the strongest n masks by absolute correlation (default: 16).\n"
             "  --codebook           Precompute the needed codebook instead of streaming. Adds about 16 GiB.\n"
             "  --allow-any-mask     Bypass the Hamming-weight 1 or 2 guideline check.\n"
+            "  --verbose            In pinned-pair RMS mode, also print each per-key correlation.\n"
+            "  --csv-out <path>     Save per-key values to a CSV file for plotting.\n"
             "  --dry-run            Print the planned analysis and memory estimate, then exit.\n"
             "  --force              Execute the exact analysis after the memory warning.\n"
             "  --unsafe-memory      Allow execution even when requested memory exceeds detected RAM.\n"
@@ -73,11 +115,14 @@ static void print_usage(const char* program) {
             "  Exact Speck32 linear analysis allocates a 2^32 double spectrum, about 32 GiB.\n"
             "  Multi-key RMS mode needs one more 2^32 double accumulator, so about 64 GiB before any codebook.\n"
             "  Without --force the tool only reports the plan and exits safely.\n"
+            "  Pinned-pair mode (--input-mask + --output-mask) skips the spectrum and FWHT entirely.\n"
             "\n"
             "Examples:\n"
             "  %s --rounds 7 --key 0x1918111009080100 --input-mask 0x00000001 --dry-run\n"
             "  %s --rounds 7 --num-keys 256 --seed 0x1234 --output-mask 0x00010000 --top 8 --dry-run\n"
-            "  %s --rounds 7 --key 0x1918111009080100 --output-mask 0x00010000 --top 8 --force\n",
+            "  %s --rounds 7 --key 0x1918111009080100 --output-mask 0x00010000 --top 8 --force\n"
+            "  %s --rounds 10 --num-keys 100 --seed 0x1234 --input-mask 0x00100000 --output-mask 0x6301049d\n",
+            program,
             program,
             program,
             program,
@@ -221,6 +266,23 @@ static const char* mask_label(speck32_linear_mode_t mode) {
     return (mode == SPECK32_LINEAR_FIXED_INPUT_MASK) ? "input mask" : "output mask";
 }
 
+static void print_plan_pinned(const speck32_linear_options_t* options) {
+    printf("Speck32 exact linear analysis (pinned pair)\n");
+    printf("  input mask:  0x%08" PRIx32 "\n", options->mask);
+    printf("  output mask: 0x%08" PRIx32 "\n", options->pinned_mask);
+    printf("  rounds: %u\n", options->rounds);
+    if (options->key_is_set) {
+        printf("  key: 0x%016" PRIx64 "\n", options->key);
+    } else {
+        printf("  master keys: %zu uniformly random keys\n", options->key_count);
+        printf("  seed: 0x%016" PRIx64 "\n", options->seed);
+        if (options->key_count > 1u) {
+            printf("  aggregation: RMS over keys\n");
+        }
+    }
+    printf("  memory: O(1) - no spectrum buffer, no FWHT\n");
+}
+
 static void print_plan(const speck32_linear_options_t* options,
                        size_t spectrum_bytes,
                        size_t accumulator_bytes,
@@ -296,6 +358,31 @@ static void format_abs_power_of_two(double value, char* buffer, size_t buffer_si
         exponent = 0.0;
     }
     snprintf(buffer, buffer_size, "2^(%.4f)", exponent);
+}
+
+/*
+ * Directly compute C(alpha, beta) for a single fixed (input_mask, output_mask) pair.
+ * No spectrum buffer, no FWHT.
+ *
+ *   C(alpha, beta) = (1/2^32) * sum_{x} (-1)^{ parity(alpha & x)  XOR  parity(beta & E_k(x)) }
+ */
+static double compute_pinned_linear_correlation(const speck32_exact_key_t* schedule,
+                                                uint32_t input_mask,
+                                                uint32_t output_mask) {
+    long long accum = 0;
+    long long x;
+
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(+:accum) schedule(static)
+#endif
+    for (x = 0; x < 4294967296LL; ++x) {
+        const uint32_t pt  = (uint32_t)(unsigned long long)x;
+        const uint32_t ct  = speck32_exact_encrypt_block(schedule, pt);
+        const unsigned int bit = (speck32_exact_hamming_weight(pt & input_mask) & 1u)
+                               ^ (speck32_exact_hamming_weight(ct & output_mask) & 1u);
+        accum += bit ? -1LL : 1LL;
+    }
+    return (double)accum / 4294967296.0;
 }
 
 static int insert_top_entry(speck32_linear_top_entry_t* entries,
@@ -496,12 +583,20 @@ static int parse_options(int argc, char** argv, speck32_linear_options_t* option
             continue;
         }
         if (strcmp(arg, "--output-mask") == 0) {
-            if (++index >= argc || !parse_u32_hex(argv[index], &options->mask)) {
+            uint32_t tmp_mask;
+            if (++index >= argc || !parse_u32_hex(argv[index], &tmp_mask)) {
                 fprintf(stderr, "Error: --output-mask expects a 32-bit hexadecimal value.\n");
                 return -1;
             }
-            options->mode = SPECK32_LINEAR_FIXED_OUTPUT_MASK;
-            options->mode_is_set = true;
+            if (options->mode_is_set && options->mode == SPECK32_LINEAR_FIXED_INPUT_MASK) {
+                /* --input-mask was already given: pin both sides, skip FWHT entirely. */
+                options->pinned_mask = tmp_mask;
+                options->pinned_mask_is_set = true;
+            } else {
+                options->mask = tmp_mask;
+                options->mode = SPECK32_LINEAR_FIXED_OUTPUT_MASK;
+                options->mode_is_set = true;
+            }
             continue;
         }
         if (strcmp(arg, "--top") == 0) {
@@ -529,6 +624,19 @@ static int parse_options(int argc, char** argv, speck32_linear_options_t* option
         }
         if (strcmp(arg, "--allow-any-mask") == 0) {
             options->allow_any_mask = true;
+            continue;
+        }
+        if (strcmp(arg, "--verbose") == 0) {
+            options->verbose = true;
+            continue;
+        }
+        if (strcmp(arg, "--csv-out") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --csv-out expects a file path.\n");
+                return -1;
+            }
+            options->csv_out_path = argv[index];
+            options->csv_out_is_set = true;
             continue;
         }
 
@@ -562,9 +670,230 @@ static int parse_options(int argc, char** argv, speck32_linear_options_t* option
     return 0;
 }
 
+/* -------------------------------------------------------------------------
+ * Distribution summary printed at the end of a pinned-pair multi-key run.
+ * Shows basic statistics and a 20-bin ASCII histogram of the signed
+ * per-key correlation values.
+ * ------------------------------------------------------------------------- */
+#define PINNED_LINEAR_HIST_BINS 20
+
+static void print_pinned_linear_distribution(const double* values,
+                                              size_t count,
+                                              double rms) {
+    double vmin, vmax, vsum, vmean, sq_dev, vstd;
+    size_t hist[PINNED_LINEAR_HIST_BINS];
+    size_t max_count, bar_len, i, j;
+    double bin_width;
+    char rms_buf[64];
+
+    if (count == 0u) {
+        return;
+    }
+
+    vmin = vmax = values[0];
+    vsum = 0.0;
+    for (i = 0u; i < count; ++i) {
+        if (values[i] < vmin) vmin = values[i];
+        if (values[i] > vmax) vmax = values[i];
+        vsum += values[i];
+    }
+    vmean = vsum / (double)count;
+    sq_dev = 0.0;
+    for (i = 0u; i < count; ++i) {
+        const double d = values[i] - vmean;
+        sq_dev += d * d;
+    }
+    vstd = sqrt(sq_dev / (double)count);
+
+    format_abs_power_of_two(rms, rms_buf, sizeof(rms_buf));
+    printf("\nStatistics over %zu keys:\n", count);
+    printf("  min  = %+.4e\n", vmin);
+    printf("  max  = %+.4e\n", vmax);
+    printf("  mean = %+.4e\n", vmean);
+    printf("  std  =  %.4e\n", vstd);
+    printf("  rms  =  %s\n",   rms_buf);
+
+    if (vmax - vmin < 1e-300) {
+        printf("  (all values identical, no histogram)\n");
+        return;
+    }
+
+    memset(hist, 0, sizeof(hist));
+    bin_width = (vmax - vmin) / (double)PINNED_LINEAR_HIST_BINS;
+    for (i = 0u; i < count; ++i) {
+        size_t bin = (size_t)((values[i] - vmin) / bin_width);
+        if (bin >= PINNED_LINEAR_HIST_BINS) bin = PINNED_LINEAR_HIST_BINS - 1u;
+        hist[bin]++;
+    }
+
+    max_count = 0u;
+    for (i = 0u; i < PINNED_LINEAR_HIST_BINS; ++i) {
+        if (hist[i] > max_count) max_count = hist[i];
+    }
+
+    printf("\n  Histogram (signed correlation per key):\n");
+    for (i = 0u; i < PINNED_LINEAR_HIST_BINS; ++i) {
+        const double lo = vmin + (double)i * bin_width;
+        const double hi = lo + bin_width;
+        bar_len = (max_count > 0u) ? (hist[i] * 40u / max_count) : 0u;
+        printf("  [%+.3e, %+.3e) |", lo, hi);
+        for (j = 0u; j < bar_len; ++j) printf("#");
+        for (j = bar_len; j < 40u; ++j) printf(" ");
+        printf("| %3zu\n", hist[i]);
+    }
+}
+
+static void write_pinned_linear_csv(const char* path,
+                                     const speck32_linear_options_t* options,
+                                     const uint64_t* keys,
+                                     const double* values,
+                                     size_t count) {
+    size_t i;
+    FILE* f = fopen(path, "w");
+    if (f == NULL) {
+        fprintf(stderr, "Warning: cannot write CSV to '%s': %s\n",
+                path, strerror(errno));
+        return;
+    }
+    fprintf(f, "# type=Linear rounds=%u input_mask=0x%08" PRIx32
+               " output_mask=0x%08" PRIx32 " seed=0x%016" PRIx64 " keys=%zu\n",
+            options->rounds, options->mask, options->pinned_mask,
+            options->seed, count);
+    fprintf(f, "key_index,key_hex,value\n");
+    for (i = 0u; i < count; ++i) {
+        fprintf(f, "%zu,0x%016" PRIx64 ",%.17g\n",
+                i, keys ? keys[i] : (uint64_t)0u, values[i]);
+    }
+    fclose(f);
+    {
+        char abs_csv[4096];
+        const char* display = realpath(path, abs_csv) ? abs_csv : path;
+        fprintf(stderr, "  CSV saved: %s\n", display);
+        fprintf(stderr, "  Plot with:\n");
+        fprintf(stderr, "    python3 %s %s\n", g_plot_script, display);
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * Pinned-pair path: both input mask and output mask are fixed.
+ * ------------------------------------------------------------------------- */
+static int run_pinned_linear(const speck32_linear_options_t* options) {
+    const size_t effective_key_count = options->key_count_is_set ? options->key_count : 1u;
+    const bool use_rms = options->key_count_is_set && options->key_count > 1u;
+    const bool save_csv = options->csv_out_is_set && use_rms;
+    uint64_t random_state = 0u;
+    double sum_sq = 0.0;
+    double* values = NULL;
+    uint64_t* keys = NULL;
+    size_t key_index;
+    char abs_buf[64];
+    char signed_buf[64];
+    time_t t_start;
+    time_t t_now;
+
+    print_plan_pinned(options);
+    if (options->dry_run) {
+        return 0;
+    }
+
+    if (use_rms) {
+        values = (double*)malloc(effective_key_count * sizeof(*values));
+        if (values == NULL) {
+            fprintf(stderr, "Error: unable to allocate per-key values buffer.\n");
+            return 1;
+        }
+    }
+    if (save_csv) {
+        keys = (uint64_t*)malloc(effective_key_count * sizeof(*keys));
+        if (keys == NULL) {
+            fprintf(stderr, "Error: unable to allocate per-key keys buffer.\n");
+            free(values);
+            return 1;
+        }
+    }
+
+    if (options->key_count_is_set) {
+        random_state = options->seed;
+    }
+
+    t_start = time(NULL);
+
+    for (key_index = 0u; key_index < effective_key_count; ++key_index) {
+        const uint64_t master_key = options->key_is_set
+            ? options->key
+            : splitmix64_next(&random_state);
+        speck32_exact_key_t schedule;
+        double corr;
+
+        if (effective_key_count > 1u) {
+            fprintf(stderr, "  [key %zu/%zu]  %.0f%%\r",
+                    key_index + 1u,
+                    effective_key_count,
+                    100.0 * (double)key_index / (double)effective_key_count);
+            fflush(stderr);
+        }
+
+        if (!speck32_exact_init_key_le64(&schedule, master_key, options->rounds)) {
+            fprintf(stderr, "\nError: unable to initialize the Speck32 key schedule.\n");
+            free(keys);
+            free(values);
+            return 1;
+        }
+
+        corr = compute_pinned_linear_correlation(&schedule,
+                                                 options->mask,
+                                                 options->pinned_mask);
+        if (keys != NULL)   keys[key_index]   = master_key;
+        if (values != NULL) values[key_index] = corr;
+
+        if (use_rms) {
+            sum_sq += corr * corr;
+            if (options->verbose) {
+                format_signed_power_of_two(corr, signed_buf, sizeof(signed_buf));
+                format_abs_power_of_two(corr, abs_buf, sizeof(abs_buf));
+                printf("  key[%zu]=0x%016" PRIx64 "  correlation=%s  abs=%s\n",
+                       key_index, master_key, signed_buf, abs_buf);
+            }
+        } else {
+            format_signed_power_of_two(corr, signed_buf, sizeof(signed_buf));
+            format_abs_power_of_two(corr, abs_buf, sizeof(abs_buf));
+            printf("  key[0]=0x%016" PRIx64 "  correlation=%s  abs=%s\n",
+                   master_key, signed_buf, abs_buf);
+        }
+    }
+
+    if (effective_key_count > 1u) {
+        t_now = time(NULL);
+        fprintf(stderr, "  [key %zu/%zu]  100%%  (%.0f s elapsed)\n",
+                effective_key_count, effective_key_count,
+                difftime(t_now, t_start));
+    }
+
+    if (use_rms) {
+        const double rms = sqrt(sum_sq / (double)effective_key_count);
+        format_abs_power_of_two(rms, abs_buf, sizeof(abs_buf));
+        printf("  rms=%s  (over %zu keys)\n", abs_buf, effective_key_count);
+        print_pinned_linear_distribution(values, effective_key_count, rms);
+    }
+
+    if (save_csv) {
+        write_pinned_linear_csv(options->csv_out_path, options,
+                                keys, values, effective_key_count);
+    } else if (options->csv_out_is_set && !use_rms) {
+        fprintf(stderr,
+                "Note: --csv-out is only written in multi-key RMS mode (--num-keys > 1).\n");
+    }
+
+    free(keys);
+    free(values);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     speck32_linear_options_t options;
     speck32_exact_key_t schedule;
+
+    resolve_plot_script(argv[0]);
     fwht_status_t status;
     size_t spectrum_length;
     size_t spectrum_bytes;
@@ -592,6 +921,12 @@ int main(int argc, char** argv) {
 
     if (!prepare_random_key_seed(&options)) {
         return 1;
+    }
+
+    /* Pinned-pair mode: both input and output mask are fixed.
+     * Skip spectrum allocation and FWHT entirely. */
+    if (options.pinned_mask_is_set) {
+        return run_pinned_linear(&options);
     }
 
     use_rms = options.key_count_is_set && options.key_count > 1u;

@@ -1476,6 +1476,42 @@ bool fwht_gpu_chunked_enabled(void) {
     return g_fwht_chunked_enabled;
 }
 
+fwht_status_t fwht_cuda_select_device(int device_id) {
+    int device_count = 0;
+    int current_device = 0;
+    cudaError_t err;
+
+    if (device_id < 0) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    err = cudaGetDeviceCount(&device_count);
+    if (err == cudaErrorNoDevice || device_count <= 0) {
+        return FWHT_ERROR_BACKEND_UNAVAILABLE;
+    }
+    if (err != cudaSuccess) {
+        return fwht_cuda_report(err, __FILE__, __LINE__);
+    }
+    if (device_id >= device_count) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    err = cudaGetDevice(&current_device);
+    if (err != cudaSuccess) {
+        return fwht_cuda_report(err, __FILE__, __LINE__);
+    }
+
+    if (current_device != device_id) {
+        err = cudaSetDevice(device_id);
+        if (err != cudaSuccess) {
+            return fwht_cuda_report(err, __FILE__, __LINE__);
+        }
+        g_cuda_device_state.initialized = false;
+    }
+
+    return fwht_cuda_ensure_device_state();
+}
+
 /* ============================================================================
  * GPU DEVICE INFO API (NEW)
  * ============================================================================ */
@@ -2180,6 +2216,16 @@ fwht_status_t fwht_batch_i32_cuda_device_async(int32_t* d_data,
     if (n == 0 || (n & (n - 1)) != 0) return FWHT_ERROR_INVALID_SIZE;
     if (batch_size == 0) return FWHT_ERROR_INVALID_ARGUMENT;
     return fwht_execute_cuda_device_async<int32_t>(d_data, n, batch_size, stream);
+}
+
+fwht_status_t fwht_batch_f64_cuda_device_async(double* d_data,
+                                                size_t n,
+                                                size_t batch_size,
+                                                cudaStream_t stream) {
+    if (d_data == NULL) return FWHT_ERROR_NULL_POINTER;
+    if (n == 0 || (n & (n - 1)) != 0) return FWHT_ERROR_INVALID_SIZE;
+    if (batch_size == 0) return FWHT_ERROR_INVALID_ARGUMENT;
+    return fwht_execute_cuda_device_async<double>(d_data, n, batch_size, stream);
 }
 
 fwht_status_t fwht_batch_f32_cuda_device(float* d_data, size_t n, size_t batch_size) {

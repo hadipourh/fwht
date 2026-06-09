@@ -95,6 +95,51 @@ fwht_status_t speck32_exact_dl_input_spectrum_from_output_difference(const speck
                                                                      double* spectrum,
                                                                      size_t spectrum_length);
 
+typedef struct {
+    uint32_t mask;
+    double value;
+    double score;
+} speck32_exact_top_entry_t;
+
+typedef struct speck32_exact_gpu_context speck32_exact_gpu_context_t;
+
+speck32_exact_gpu_context_t* speck32_exact_gpu_context_create(size_t spectrum_length,
+                                                              size_t max_chunk_size,
+                                                              size_t max_top_k,
+                                                              int gpu_device);
+void speck32_exact_gpu_context_destroy(speck32_exact_gpu_context_t* ctx);
+
+fwht_status_t speck32_exact_gpu_linear_sweep_chunk_topk(speck32_exact_gpu_context_t* ctx,
+                                                         unsigned int rounds,
+                                                         const uint64_t* master_keys,
+                                                         size_t key_count,
+                                                         int fixed_input_side,
+                                                         const uint32_t* fixed_masks,
+                                                         size_t mask_count,
+                                                         int use_codebook,
+                                                         size_t top_k,
+                                                         speck32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t speck32_exact_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* ctx,
+                                                     unsigned int rounds,
+                                                     const uint64_t* master_keys,
+                                                     size_t key_count,
+                                                     const uint32_t* input_differences,
+                                                     size_t difference_count,
+                                                     int use_codebook,
+                                                     size_t top_k,
+                                                     speck32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t speck32_exact_gpu_dl_pinned_coefficients(speck32_exact_gpu_context_t* ctx,
+                                                        unsigned int rounds,
+                                                        const uint64_t* master_keys,
+                                                        size_t key_count,
+                                                        uint32_t input_difference,
+                                                        uint32_t output_mask,
+                                                        double* out_values,
+                                                        double* out_rms,
+                                                        int gpu_device);
+
 void speck32_exact_accumulate_squared_values(double* sum_squared,
                                              const double* values,
                                              size_t length);

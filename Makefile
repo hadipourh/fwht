@@ -164,7 +164,7 @@ endif
 
 ifeq ($(UNAME_S),Darwin)
     # macOS
-    SHARED_FLAGS = -dynamiclib
+    SHARED_FLAGS = -dynamiclib -install_name @rpath/libfwht.so
     SHARED_EXT = .dylib
     # OpenMP on macOS (Homebrew)
     ifneq ($(NO_OPENMP),1)

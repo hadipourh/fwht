@@ -64,6 +64,11 @@ fwht_status_t fwht_batch_i32_cuda_device_async(int32_t* d_data,
 											   size_t n,
 											   size_t batch_size,
 											   cudaStream_t stream);
+fwht_status_t fwht_batch_f64_cuda_device_async(double* d_data,
+							   size_t n,
+							   size_t batch_size,
+							   cudaStream_t stream);
+fwht_status_t fwht_cuda_select_device(int device_id);
 fwht_status_t fwht_boolean_packed_cuda(const uint64_t* packed_bits,
 											 int32_t* wht_out,
 											 size_t n);

@@ -286,6 +286,14 @@ fwht_status_t fwht_batch_f32_cuda(float* data, size_t n, size_t batch_size);
 fwht_status_t fwht_batch_i32_cuda_device(int32_t* d_data, size_t n, size_t batch_size);
 fwht_status_t fwht_batch_f64_cuda_device(double* d_data, size_t n, size_t batch_size);
 fwht_status_t fwht_batch_f32_cuda_device(float* d_data, size_t n, size_t batch_size);
+fwht_status_t fwht_batch_i32_cuda_device_async(int32_t* d_data,
+                                               size_t n,
+                                               size_t batch_size,
+                                               cudaStream_t stream);
+fwht_status_t fwht_batch_f64_cuda_device_async(double* d_data,
+                                               size_t n,
+                                               size_t batch_size,
+                                               cudaStream_t stream);
 
 /* 
  * FP16 Tensor Core accelerated batch transform (SM 7.0+ required).

@@ -13,6 +13,9 @@ typedef struct {
     size_t key_count;
     size_t requested_chunk_size;
     size_t chunk_size;
+    fwht_backend_t backend;
+    int num_threads;
+    int gpu_device;
     bool key_is_set;
     bool key_count_is_set;
     bool seed_is_set;
@@ -39,6 +42,9 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "  --csv-output <path>   Output CSV file path.\n"
             "  --top <n>             Top results to store per fixed input difference (default: 5).\n"
             "  --chunk-size <n>      Fixed input differences to keep in memory at once. Default: auto.\n"
+            "  --backend <name>      WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
+            "  --threads <n>         OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
+            "  --gpu-device <id>     CUDA device id for GPU backend selection (default: 0).\n"
             "  --codebook            Precompute one forward codebook per key and reuse it across the chunk.\n"
             "  --dry-run             Print the planned analysis and memory estimate, then exit.\n"
             "  --force               Execute after the memory warning.\n"
@@ -70,8 +76,14 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
         (uint64_t)codebook_bytes;
 
     printf("Speck32 exact differential-linear sweep\n");
-    printf("  mode: fixed input differences -> all output masks\n");
     printf("  rounds: %u\n", options->rounds);
+    printf("  transform backend: %s\n", fwht_backend_name(options->backend));
+    if (options->num_threads > 0) {
+        printf("  OpenMP threads: %d\n", options->num_threads);
+    }
+    if (fwht_has_gpu()) {
+        printf("  GPU device: %d\n", options->gpu_device);
+    }
     printf("  total fixed input differences: %zu\n", selector_count);
     if (options->key_is_set) {
         printf("  key: 0x%016" PRIx64 "\n", options->key);
@@ -80,13 +92,18 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
         if (options->key_count > 1u) {
             printf("  aggregation: RMS over keys\n");
-            printf("  note: the same random key sample is reused for every fixed input difference\n");
+            printf("  note: the same random key sample is reused for every input difference\n");
         }
     }
     if (options->requested_chunk_size == 0u) {
         printf("  chunk size: %zu (auto)\n", options->chunk_size);
     } else {
         printf("  chunk size: %zu\n", options->chunk_size);
+    }
+    if (options->requested_chunk_size == 0u &&
+        (options->backend == FWHT_BACKEND_GPU ||
+         (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
+        printf("  note: auto chunking uses one spectrum for GPU-capable backends; increase --chunk-size manually only if device memory allows it.\n");
     }
     printf("  chunk spectrum memory: %.2f GiB\n",
            speck32_sweep_bytes_to_gib((uint64_t)options->chunk_size * (uint64_t)spectrum_bytes));
@@ -112,18 +129,16 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
     printf("  csv output: %s\n", options->csv_output_path);
 }
 
-static fwht_status_t speck32_dl_sweep_compute_spectrum(const speck32_exact_key_t* schedule,
-                                                       uint32_t input_difference,
-                                                       const uint32_t* codebook,
-                                                       fwht_context_t* ctx,
-                                                       double* spectrum,
-                                                       size_t spectrum_length) {
-    return speck32_exact_dl_output_spectrum_from_input_difference(schedule,
-                                                                  input_difference,
-                                                                  codebook,
-                                                                  ctx,
-                                                                  spectrum,
-                                                                  spectrum_length);
+static fwht_status_t speck32_dl_sweep_fill_spectrum(const speck32_exact_key_t* schedule,
+                                                    uint32_t input_difference,
+                                                    const uint32_t* codebook,
+                                                    double* spectrum,
+                                                    size_t spectrum_length) {
+    return speck32_exact_fill_dl_output_histogram_from_input_difference(schedule,
+                                                                        input_difference,
+                                                                        codebook,
+                                                                        spectrum,
+                                                                        spectrum_length);
 }
 
 static void speck32_dl_sweep_write_csv_header(FILE* output) {
@@ -202,6 +217,73 @@ static void speck32_dl_sweep_write_rows(FILE* output,
     }
 }
 
+static void speck32_dl_sweep_write_rows_from_top(FILE* output,
+                                                 const speck32_dl_sweep_options_t* options,
+                                                 const uint32_t* input_differences,
+                                                 const speck32_exact_top_entry_t* top_entries,
+                                                 size_t chunk_size) {
+    const bool use_rms = options->key_count_is_set && options->key_count > 1u;
+    const char* metric_name = use_rms ? "rms" : "coefficient";
+    char key_hex_buffer[32];
+    char num_keys_buffer[32];
+    char seed_hex_buffer[32];
+    const char* key_hex = "";
+    const char* num_keys_text = "";
+    const char* seed_hex = "";
+    size_t chunk_index;
+
+    if (options->key_is_set) {
+        snprintf(key_hex_buffer, sizeof(key_hex_buffer), "0x%016" PRIx64, options->key);
+        key_hex = key_hex_buffer;
+    }
+    if (options->key_count_is_set) {
+        snprintf(num_keys_buffer, sizeof(num_keys_buffer), "%zu", options->key_count);
+        snprintf(seed_hex_buffer, sizeof(seed_hex_buffer), "0x%016" PRIx64, options->seed);
+        num_keys_text = num_keys_buffer;
+        seed_hex = seed_hex_buffer;
+    }
+
+    for (chunk_index = 0u; chunk_index < chunk_size; ++chunk_index) {
+        const uint32_t input_difference = input_differences[chunk_index];
+        const speck32_exact_top_entry_t* entries = top_entries + chunk_index * options->top_k;
+        size_t rank;
+
+        for (rank = 0u; rank < options->top_k; ++rank) {
+            char metric_buffer[64];
+            char abs_buffer[64];
+
+            if (entries[rank].score < 0.0) {
+                break;
+            }
+
+            speck32_sweep_format_abs_power_of_two(entries[rank].value, abs_buffer, sizeof(abs_buffer));
+            if (use_rms) {
+                strncpy(metric_buffer, abs_buffer, sizeof(metric_buffer));
+                metric_buffer[sizeof(metric_buffer) - 1u] = '\0';
+            } else {
+                speck32_sweep_format_signed_power_of_two(entries[rank].value,
+                                                         metric_buffer,
+                                                         sizeof(metric_buffer));
+            }
+
+            fprintf(output,
+                    "%u,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s\n",
+                    options->rounds,
+                    speck32_dl_sweep_key_mode_name(options),
+                    key_hex,
+                    num_keys_text,
+                    seed_hex,
+                    input_difference,
+                    speck32_exact_hamming_weight(input_difference),
+                    rank + 1u,
+                    entries[rank].mask,
+                    metric_name,
+                    metric_buffer,
+                    abs_buffer);
+        }
+    }
+}
+
 static int speck32_dl_sweep_parse_options(int argc,
                                           char** argv,
                                           speck32_dl_sweep_options_t* options) {
@@ -209,6 +291,7 @@ static int speck32_dl_sweep_parse_options(int argc,
 
     memset(options, 0, sizeof(*options));
     options->top_k = 5u;
+    options->backend = FWHT_BACKEND_AUTO;
 
     for (index = 1; index < argc; ++index) {
         const char* arg = argv[index];
@@ -276,6 +359,27 @@ static int speck32_dl_sweep_parse_options(int argc,
             }
             continue;
         }
+        if (strcmp(arg, "--backend") == 0) {
+            if (++index >= argc || !speck32_sweep_parse_backend(argv[index], &options->backend)) {
+                fprintf(stderr, "Error: --backend expects auto, cpu, openmp, or gpu.\n");
+                return -1;
+            }
+            continue;
+        }
+        if (strcmp(arg, "--threads") == 0) {
+            if (++index >= argc || !speck32_sweep_parse_nonnegative_int(argv[index], &options->num_threads)) {
+                fprintf(stderr, "Error: --threads expects a non-negative integer.\n");
+                return -1;
+            }
+            continue;
+        }
+        if (strcmp(arg, "--gpu-device") == 0) {
+            if (++index >= argc || !speck32_sweep_parse_nonnegative_int(argv[index], &options->gpu_device)) {
+                fprintf(stderr, "Error: --gpu-device expects a non-negative integer.\n");
+                return -1;
+            }
+            continue;
+        }
         if (strcmp(arg, "--codebook") == 0) {
             options->use_codebook = true;
             continue;
@@ -313,6 +417,14 @@ static int speck32_dl_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --rounds must be in [1, 22].\n");
         return -1;
     }
+    if (options->backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) {
+        fprintf(stderr, "Error: --backend openmp requested but the OpenMP backend is unavailable.\n");
+        return -1;
+    }
+    if (options->backend == FWHT_BACKEND_GPU && !fwht_has_gpu()) {
+        fprintf(stderr, "Error: --backend gpu requested but the GPU backend is unavailable.\n");
+        return -1;
+    }
 
     return 0;
 }
@@ -321,6 +433,7 @@ int main(int argc, char** argv) {
     speck32_dl_sweep_options_t options;
     speck32_exact_key_t schedule;
     fwht_context_t* ctx = NULL;
+    speck32_exact_gpu_context_t* gpu_ctx = NULL;
     fwht_config_t config;
     fwht_status_t status;
     uint32_t* input_differences = NULL;
@@ -328,6 +441,7 @@ int main(int argc, char** argv) {
     uint64_t* master_keys = NULL;
     double* spectra = NULL;
     double* sum_squared = NULL;
+    speck32_exact_top_entry_t* gpu_top_entries = NULL;
     speck32_sweep_top_entry_t* entries = NULL;
     FILE* output = NULL;
     size_t selector_count;
@@ -342,6 +456,7 @@ int main(int argc, char** argv) {
     uint64_t total_bytes;
     int parse_status;
     bool use_rms;
+    bool use_gpu_pipeline;
 
     parse_status = speck32_dl_sweep_parse_options(argc, argv, &options);
     if (parse_status > 0) {
@@ -373,12 +488,20 @@ int main(int argc, char** argv) {
                                                selector_bytes,
                                                codebook_bytes,
                                                SPECK32_DL_SWEEP_AUTO_CHUNK_CAP);
+    if (options.requested_chunk_size == 0u &&
+        (options.backend == FWHT_BACKEND_GPU ||
+         (options.backend == FWHT_BACKEND_AUTO && fwht_has_gpu())) &&
+        options.chunk_size > 1u) {
+        options.chunk_size = 1u;
+    }
     if (options.chunk_size > selector_count) {
         options.chunk_size = selector_count;
     }
 
     total_bytes = (uint64_t)options.chunk_size * (uint64_t)selector_bytes + (uint64_t)codebook_bytes;
     physical_memory_bytes = speck32_sweep_detect_physical_memory_bytes();
+    use_gpu_pipeline = (options.backend == FWHT_BACKEND_GPU) ||
+        (options.backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
 
     speck32_dl_sweep_print_plan(&options,
                                 selector_count,
@@ -393,7 +516,10 @@ int main(int argc, char** argv) {
                 "Refusing to run without --force because the exact Speck32 differential-linear sweep needs huge buffers.\n");
         return 2;
     }
-    if (physical_memory_bytes != 0u && total_bytes > physical_memory_bytes && !options.unsafe_memory) {
+    if (!use_gpu_pipeline &&
+        physical_memory_bytes != 0u &&
+        total_bytes > physical_memory_bytes &&
+        !options.unsafe_memory) {
         fprintf(stderr,
                 "Refusing to run because the requested memory (%.2f GiB) exceeds detected physical memory (%.2f GiB).\n"
                 "Use --dry-run to inspect the plan, or add --unsafe-memory if you intentionally want to oversubscribe RAM.\n",
@@ -411,6 +537,124 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Error: unable to enumerate the input differences.\n");
         free(input_differences);
         return 1;
+    }
+
+    if (use_gpu_pipeline) {
+        output = fopen(options.csv_output_path, "w");
+        if (output == NULL) {
+            fprintf(stderr,
+                    "Error: unable to open %s for writing (%s).\n",
+                    options.csv_output_path,
+                    strerror(errno));
+            free(input_differences);
+            return 1;
+        }
+        speck32_dl_sweep_write_csv_header(output);
+
+        if (options.key_count_is_set) {
+            size_t key_index;
+            uint64_t random_state = options.seed;
+
+            master_keys = (uint64_t*)malloc(effective_key_count * sizeof(*master_keys));
+            if (master_keys == NULL) {
+                fprintf(stderr, "Error: unable to allocate the master-key list (%s).\n", strerror(errno));
+                fclose(output);
+                free(input_differences);
+                return 1;
+            }
+
+            for (key_index = 0u; key_index < effective_key_count; ++key_index) {
+                master_keys[key_index] = speck32_sweep_splitmix64_next(&random_state);
+            }
+        }
+
+        gpu_top_entries = (speck32_exact_top_entry_t*)malloc(options.chunk_size * options.top_k * sizeof(*gpu_top_entries));
+        if (gpu_top_entries == NULL) {
+            fprintf(stderr, "Error: unable to allocate the GPU top-k buffer (%s).\n", strerror(errno));
+            free(master_keys);
+            fclose(output);
+            free(input_differences);
+            return 1;
+        }
+
+        gpu_ctx = speck32_exact_gpu_context_create(spectrum_length,
+                                                   options.chunk_size,
+                                                   options.top_k,
+                                                   options.gpu_device);
+        if (gpu_ctx == NULL) {
+            fprintf(stderr,
+                    "Error: unable to create the Speck32 GPU context."
+                    " Check CUDA availability and device memory.\n");
+            free(gpu_top_entries);
+            free(master_keys);
+            fclose(output);
+            free(input_differences);
+            return 1;
+        }
+
+        for (chunk_start = 0u; chunk_start < selector_count; chunk_start += options.chunk_size) {
+            const size_t current_chunk = (selector_count - chunk_start < options.chunk_size)
+                ? (selector_count - chunk_start)
+                : options.chunk_size;
+
+            fprintf(stderr,
+                    "[input-difference %zu-%zu/%zu]\n",
+                    chunk_start + 1u,
+                    chunk_start + current_chunk,
+                    selector_count);
+
+            if (effective_key_count == 1u) {
+                const uint64_t single_key = options.key_is_set ? options.key : master_keys[0u];
+
+                status = speck32_exact_gpu_dl_sweep_chunk_topk(
+                    gpu_ctx,
+                    options.rounds,
+                    &single_key,
+                    1u,
+                    input_differences + chunk_start,
+                    current_chunk,
+                    options.use_codebook ? 1 : 0,
+                    options.top_k,
+                    gpu_top_entries);
+            } else {
+                status = speck32_exact_gpu_dl_sweep_chunk_topk(
+                    gpu_ctx,
+                    options.rounds,
+                    master_keys,
+                    effective_key_count,
+                    input_differences + chunk_start,
+                    current_chunk,
+                    options.use_codebook ? 1 : 0,
+                    options.top_k,
+                    gpu_top_entries);
+            }
+
+            if (status != FWHT_SUCCESS) {
+                fprintf(stderr,
+                        "Error: GPU differential-linear sweep failed: %s.\n",
+                        fwht_error_string(status));
+                speck32_exact_gpu_context_destroy(gpu_ctx);
+                free(gpu_top_entries);
+                free(master_keys);
+                fclose(output);
+                free(input_differences);
+                return 1;
+            }
+
+            speck32_dl_sweep_write_rows_from_top(output,
+                                                 &options,
+                                                 input_differences + chunk_start,
+                                                 gpu_top_entries,
+                                                 current_chunk);
+        }
+
+        speck32_exact_gpu_context_destroy(gpu_ctx);
+        free(gpu_top_entries);
+        free(master_keys);
+        fclose(output);
+        free(input_differences);
+        printf("wrote %s\n", options.csv_output_path);
+        return 0;
     }
 
     spectra = (double*)malloc(options.chunk_size * spectrum_bytes);
@@ -497,10 +741,21 @@ int main(int argc, char** argv) {
     }
 
     config = fwht_default_config();
-    if (fwht_has_openmp()) {
-        config.backend = FWHT_BACKEND_OPENMP;
-    }
+    config.backend = options.backend;
+    config.num_threads = options.num_threads;
+    config.gpu_device = options.gpu_device;
     ctx = fwht_create_context(&config);
+    if (ctx == NULL) {
+        fprintf(stderr, "Error: unable to create the FWHT context.\n");
+        free(master_keys);
+        fclose(output);
+        free(entries);
+        free(codebook);
+        free(sum_squared);
+        free(spectra);
+        free(input_differences);
+        return 1;
+    }
 
     if (effective_key_count == 1u) {
         const uint64_t master_key = options.key_is_set ? options.key : master_keys[0u];
@@ -547,12 +802,11 @@ int main(int argc, char** argv) {
                     selector_count);
 
             for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
-                status = speck32_dl_sweep_compute_spectrum(&schedule,
-                                                           input_differences[chunk_start + chunk_index],
-                                                           codebook,
-                                                           ctx,
-                                                           spectra + chunk_index * spectrum_length,
-                                                           spectrum_length);
+                status = speck32_dl_sweep_fill_spectrum(&schedule,
+                                                        input_differences[chunk_start + chunk_index],
+                                                        codebook,
+                                                        spectra + chunk_index * spectrum_length,
+                                                        spectrum_length);
                 if (status != FWHT_SUCCESS) {
                     fprintf(stderr, "Error: differential-linear analysis failed: %s.\n", fwht_error_string(status));
                     fwht_destroy_context(ctx);
@@ -565,6 +819,20 @@ int main(int argc, char** argv) {
                     free(input_differences);
                     return 1;
                 }
+            }
+
+            status = speck32_sweep_transform_chunk_f64(ctx, spectra, spectrum_length, current_chunk);
+            if (status != FWHT_SUCCESS) {
+                fprintf(stderr, "Error: differential-linear FWHT transform failed: %s.\n", fwht_error_string(status));
+                fwht_destroy_context(ctx);
+                free(master_keys);
+                fclose(output);
+                free(entries);
+                free(codebook);
+                free(sum_squared);
+                free(spectra);
+                free(input_differences);
+                return 1;
             }
 
             speck32_dl_sweep_write_rows(output,
@@ -622,15 +890,11 @@ int main(int argc, char** argv) {
                 }
 
                 for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
-                    double* spectrum = spectra + chunk_index * spectrum_length;
-                    double* squared = sum_squared + chunk_index * spectrum_length;
-
-                    status = speck32_dl_sweep_compute_spectrum(&schedule,
-                                                               input_differences[chunk_start + chunk_index],
-                                                               codebook,
-                                                               ctx,
-                                                               spectrum,
-                                                               spectrum_length);
+                    status = speck32_dl_sweep_fill_spectrum(&schedule,
+                                                            input_differences[chunk_start + chunk_index],
+                                                            codebook,
+                                                            spectra + chunk_index * spectrum_length,
+                                                            spectrum_length);
                     if (status != FWHT_SUCCESS) {
                         fprintf(stderr, "Error: differential-linear analysis failed: %s.\n", fwht_error_string(status));
                         fwht_destroy_context(ctx);
@@ -643,7 +907,25 @@ int main(int argc, char** argv) {
                         free(input_differences);
                         return 1;
                     }
+                }
 
+                status = speck32_sweep_transform_chunk_f64(ctx, spectra, spectrum_length, current_chunk);
+                if (status != FWHT_SUCCESS) {
+                    fprintf(stderr, "Error: differential-linear FWHT transform failed: %s.\n", fwht_error_string(status));
+                    fwht_destroy_context(ctx);
+                    free(master_keys);
+                    fclose(output);
+                    free(entries);
+                    free(codebook);
+                    free(sum_squared);
+                    free(spectra);
+                    free(input_differences);
+                    return 1;
+                }
+
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    double* spectrum = spectra + chunk_index * spectrum_length;
+                    double* squared = sum_squared + chunk_index * spectrum_length;
                     speck32_exact_accumulate_squared_values(squared, spectrum, spectrum_length);
                 }
             }

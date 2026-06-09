@@ -3,12 +3,15 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#include "../include/fwht.h"
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -25,6 +28,29 @@ typedef struct {
     double value;
     double score;
 } speck32_sweep_top_entry_t;
+
+static int speck32_sweep_parse_backend(const char* text, fwht_backend_t* out_backend) {
+    if (text == NULL || out_backend == NULL) {
+        return 0;
+    }
+    if (strcmp(text, "auto") == 0) {
+        *out_backend = FWHT_BACKEND_AUTO;
+        return 1;
+    }
+    if (strcmp(text, "cpu") == 0) {
+        *out_backend = FWHT_BACKEND_CPU;
+        return 1;
+    }
+    if (strcmp(text, "openmp") == 0) {
+        *out_backend = FWHT_BACKEND_OPENMP;
+        return 1;
+    }
+    if (strcmp(text, "gpu") == 0) {
+        *out_backend = FWHT_BACKEND_GPU;
+        return 1;
+    }
+    return 0;
+}
 
 static int speck32_sweep_parse_u64_hex(const char* text, uint64_t* out_value) {
     char* end = NULL;
@@ -59,6 +85,20 @@ static int speck32_sweep_parse_unsigned_size(const char* text, size_t* out_value
     }
 
     *out_value = (size_t)parsed;
+    return 1;
+}
+
+static int speck32_sweep_parse_nonnegative_int(const char* text, int* out_value) {
+    size_t parsed;
+
+    if (text == NULL || out_value == NULL) {
+        return 0;
+    }
+    if (!speck32_sweep_parse_unsigned_size(text, &parsed) || parsed > (size_t)INT_MAX) {
+        return 0;
+    }
+
+    *out_value = (int)parsed;
     return 1;
 }
 
@@ -171,6 +211,47 @@ static size_t speck32_sweep_choose_auto_chunk_size(size_t selector_count,
         chunk_size = auto_cap;
     }
     return chunk_size;
+}
+
+static void speck32_sweep_normalize_f64_contiguous(double* spectra,
+                                                   size_t spectrum_length,
+                                                   size_t batch_size) {
+    const double normalization = 1.0 / 4294967296.0;
+    const size_t total_length = spectrum_length * batch_size;
+    long long index;
+
+    if (spectra == NULL) {
+        return;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (total_length >= (size_t)(1u << 20))
+#endif
+    for (index = 0; index < (long long)total_length; ++index) {
+        spectra[(size_t)index] *= normalization;
+    }
+}
+
+static fwht_status_t speck32_sweep_transform_chunk_f64(fwht_context_t* ctx,
+                                                       double* spectra,
+                                                       size_t spectrum_length,
+                                                       size_t batch_size) {
+    fwht_status_t status;
+
+    if (spectra == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    if (batch_size == 0u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    status = fwht_batch_f64_contiguous(ctx, spectra, spectrum_length, (int)batch_size);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    speck32_sweep_normalize_f64_contiguous(spectra, spectrum_length, batch_size);
+    return FWHT_SUCCESS;
 }
 
 static void speck32_sweep_format_signed_power_of_two(double value,

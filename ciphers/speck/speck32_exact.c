@@ -615,3 +615,167 @@ void speck32_exact_finish_rms(double* out_rms,
         out_rms[(size_t)index] = sqrt(sum_squared[(size_t)index] / (double)key_count);
     }
 }
+
+#ifdef USE_CUDA
+extern speck32_exact_gpu_context_t* fwht_speck32_gpu_context_create(size_t spectrum_length,
+                                                                     size_t max_chunk_size,
+                                                                     size_t max_top_k,
+                                                                     int gpu_device);
+extern void fwht_speck32_gpu_context_destroy(speck32_exact_gpu_context_t* ctx);
+extern fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_topk(speck32_exact_gpu_context_t* ctx,
+                                                               unsigned int rounds,
+                                                               const uint64_t* master_keys,
+                                                               size_t key_count,
+                                                               int fixed_input_side,
+                                                               const uint32_t* fixed_masks,
+                                                               size_t mask_count,
+                                                               int use_codebook,
+                                                               size_t top_k,
+                                                               speck32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* ctx,
+                                                           unsigned int rounds,
+                                                           const uint64_t* master_keys,
+                                                           size_t key_count,
+                                                           const uint32_t* input_differences,
+                                                           size_t difference_count,
+                                                           int use_codebook,
+                                                           size_t top_k,
+                                                           speck32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_speck32_gpu_dl_pinned_coefficients(speck32_exact_gpu_context_t* ctx,
+                                                              unsigned int rounds,
+                                                              const uint64_t* master_keys,
+                                                              size_t key_count,
+                                                              uint32_t input_difference,
+                                                              uint32_t output_mask,
+                                                              double* out_values,
+                                                              double* out_rms,
+                                                              int gpu_device);
+#endif
+
+speck32_exact_gpu_context_t* speck32_exact_gpu_context_create(size_t spectrum_length,
+                                                              size_t max_chunk_size,
+                                                              size_t max_top_k,
+                                                              int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_speck32_gpu_context_create(spectrum_length,
+                                           max_chunk_size,
+                                           max_top_k,
+                                           gpu_device);
+#else
+    (void)spectrum_length;
+    (void)max_chunk_size;
+    (void)max_top_k;
+    (void)gpu_device;
+    return NULL;
+#endif
+}
+
+void speck32_exact_gpu_context_destroy(speck32_exact_gpu_context_t* ctx) {
+#ifdef USE_CUDA
+    fwht_speck32_gpu_context_destroy(ctx);
+#else
+    (void)ctx;
+#endif
+}
+
+fwht_status_t speck32_exact_gpu_linear_sweep_chunk_topk(speck32_exact_gpu_context_t* ctx,
+                                                         unsigned int rounds,
+                                                         const uint64_t* master_keys,
+                                                         size_t key_count,
+                                                         int fixed_input_side,
+                                                         const uint32_t* fixed_masks,
+                                                         size_t mask_count,
+                                                         int use_codebook,
+                                                         size_t top_k,
+                                                         speck32_exact_top_entry_t* out_top_entries) {
+#ifdef USE_CUDA
+    return fwht_speck32_gpu_linear_sweep_chunk_topk(ctx,
+                                                     rounds,
+                                                     master_keys,
+                                                     key_count,
+                                                     fixed_input_side,
+                                                     fixed_masks,
+                                                     mask_count,
+                                                     use_codebook,
+                                                     top_k,
+                                                     out_top_entries);
+#else
+    (void)ctx;
+    (void)rounds;
+    (void)master_keys;
+    (void)key_count;
+    (void)fixed_input_side;
+    (void)fixed_masks;
+    (void)mask_count;
+    (void)use_codebook;
+    (void)top_k;
+    (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t speck32_exact_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* ctx,
+                                                     unsigned int rounds,
+                                                     const uint64_t* master_keys,
+                                                     size_t key_count,
+                                                     const uint32_t* input_differences,
+                                                     size_t difference_count,
+                                                     int use_codebook,
+                                                     size_t top_k,
+                                                     speck32_exact_top_entry_t* out_top_entries) {
+#ifdef USE_CUDA
+    return fwht_speck32_gpu_dl_sweep_chunk_topk(ctx,
+                                                 rounds,
+                                                 master_keys,
+                                                 key_count,
+                                                 input_differences,
+                                                 difference_count,
+                                                 use_codebook,
+                                                 top_k,
+                                                 out_top_entries);
+#else
+    (void)ctx;
+    (void)rounds;
+    (void)master_keys;
+    (void)key_count;
+    (void)input_differences;
+    (void)difference_count;
+    (void)use_codebook;
+    (void)top_k;
+    (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t speck32_exact_gpu_dl_pinned_coefficients(speck32_exact_gpu_context_t* ctx,
+                                                        unsigned int rounds,
+                                                        const uint64_t* master_keys,
+                                                        size_t key_count,
+                                                        uint32_t input_difference,
+                                                        uint32_t output_mask,
+                                                        double* out_values,
+                                                        double* out_rms,
+                                                        int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_speck32_gpu_dl_pinned_coefficients(ctx,
+                                                    rounds,
+                                                    master_keys,
+                                                    key_count,
+                                                    input_difference,
+                                                    output_mask,
+                                                    out_values,
+                                                    out_rms,
+                                                    gpu_device);
+#else
+    (void)ctx;
+    (void)rounds;
+    (void)master_keys;
+    (void)key_count;
+    (void)input_difference;
+    (void)output_mask;
+    (void)out_values;
+    (void)out_rms;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}

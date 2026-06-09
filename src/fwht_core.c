@@ -1565,6 +1565,7 @@ struct fwht_context {
     fwht_gpu_context_t* gpu_ctx;
     size_t gpu_ctx_max_n;
     size_t gpu_ctx_max_batch_size;
+    int gpu_ctx_device;
 #endif
 };
 
@@ -1621,11 +1622,19 @@ static fwht_status_t fwht_context_ensure_gpu_capacity(fwht_context_t* ctx,
                                                       size_t n,
                                                       size_t batch_size) {
     fwht_gpu_context_t* next_ctx;
+    fwht_status_t status;
 
     if (ctx == NULL) {
         return FWHT_ERROR_NULL_POINTER;
     }
+
+    status = fwht_cuda_select_device(ctx->config.gpu_device);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
     if (ctx->gpu_ctx != NULL &&
+        ctx->gpu_ctx_device == ctx->config.gpu_device &&
         ctx->gpu_ctx_max_n >= n &&
         ctx->gpu_ctx_max_batch_size >= batch_size) {
         return FWHT_SUCCESS;
@@ -1640,6 +1649,7 @@ static fwht_status_t fwht_context_ensure_gpu_capacity(fwht_context_t* ctx,
     ctx->gpu_ctx = next_ctx;
     ctx->gpu_ctx_max_n = n;
     ctx->gpu_ctx_max_batch_size = batch_size;
+    ctx->gpu_ctx_device = ctx->config.gpu_device;
     return FWHT_SUCCESS;
 }
 #endif
