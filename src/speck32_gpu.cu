@@ -53,6 +53,9 @@ struct speck32_exact_gpu_context {
     double* d_spectra;
     size_t d_spectra_capacity;
 
+    uint32_t* d_dl_pair_counts;
+    size_t d_dl_pair_counts_capacity;
+
     double* d_rms_accum;
     size_t d_rms_accum_capacity;
 
@@ -77,6 +80,7 @@ constexpr unsigned int kThreadsPerBlock = 256u;
 constexpr unsigned int kTopKMax = 64u;
 constexpr unsigned int kDlSharedHashSize = 4096u;
 constexpr double kNormalization = 1.0 / 4294967296.0;
+constexpr uint64_t kSpeckBlockDomainSize = UINT64_C(1) << 32;
 
 static fwht_status_t speck32_gpu_report(cudaError_t err, const char* file, int line) {
     fprintf(stderr, "Speck32 GPU error at %s:%d: %s\n", file, line, cudaGetErrorString(err));
@@ -270,17 +274,19 @@ __global__ void speck32_dl_histogram_kernel(const uint16_t* round_keys,
                                             const uint32_t* codebook,
                                             const uint32_t* input_differences,
                                             uint64_t n,
-                                            double* histograms) {
+                                            uint32_t* pair_histograms) {
     __shared__ uint32_t local_keys[kDlSharedHashSize];
     __shared__ uint32_t local_counts[kDlSharedHashSize];
 
     const size_t spectrum_index = static_cast<size_t>(blockIdx.y);
     const uint32_t input_difference = input_differences[spectrum_index];
-    double* histogram = histograms + spectrum_index * static_cast<size_t>(n);
+    uint32_t* pair_histogram = pair_histograms + spectrum_index * static_cast<size_t>(n);
+    const uint64_t pair_count_64 = n >> 1u;
+    const uint32_t pair_count = static_cast<uint32_t>(pair_count_64);
 
     if (input_difference == 0u) {
         if (blockIdx.x == 0u && threadIdx.x == 0u) {
-            histogram[0] = static_cast<double>(n);
+            pair_histogram[0] = pair_count;
         }
         return;
     }
@@ -291,12 +297,11 @@ __global__ void speck32_dl_histogram_kernel(const uint16_t* round_keys,
     }
     __syncthreads();
 
-    const uint64_t pair_count = n >> 1u;
     const unsigned int split_bit = static_cast<unsigned int>(__ffs(static_cast<int>(input_difference)) - 1);
     uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
 
-    while (pair_index < pair_count) {
+    while (pair_index < pair_count_64) {
         const uint64_t left_point = speck32_expand_zero_bit_device(pair_index, split_bit);
         const uint64_t right_point = left_point ^ static_cast<uint64_t>(input_difference);
 
@@ -314,14 +319,14 @@ __global__ void speck32_dl_histogram_kernel(const uint16_t* round_keys,
             const uint32_t slot = (hash_seed + probe) & (kDlSharedHashSize - 1u);
             const uint32_t prev = atomicCAS(&local_keys[slot], 0xFFFFFFFFu, derivative);
             if (prev == 0xFFFFFFFFu || prev == derivative) {
-                atomicAdd(&local_counts[slot], 2u);
+                atomicAdd(&local_counts[slot], 1u);
                 inserted = true;
                 break;
             }
         }
 
         if (!inserted) {
-            atomicAdd(histogram + static_cast<size_t>(derivative), 2.0);
+            atomicAdd(pair_histogram + static_cast<size_t>(derivative), 1u);
         }
 
         pair_index += stride;
@@ -332,8 +337,28 @@ __global__ void speck32_dl_histogram_kernel(const uint16_t* round_keys,
     for (unsigned int i = threadIdx.x; i < kDlSharedHashSize; i += blockDim.x) {
         const uint32_t key = local_keys[i];
         if (key != 0xFFFFFFFFu) {
-            atomicAdd(histogram + static_cast<size_t>(key), static_cast<double>(local_counts[i]));
+            atomicAdd(pair_histogram + static_cast<size_t>(key), local_counts[i]);
         }
+    }
+}
+
+__global__ void speck32_dl_expand_pair_counts_kernel(const uint32_t* pair_histograms,
+                                                      uint64_t n,
+                                                      size_t batch,
+                                                      double* histograms) {
+    const size_t spectrum_index = static_cast<size_t>(blockIdx.y);
+    if (spectrum_index >= batch) {
+        return;
+    }
+
+    const uint32_t* src = pair_histograms + spectrum_index * static_cast<size_t>(n);
+    double* dst = histograms + spectrum_index * static_cast<size_t>(n);
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (idx < n) {
+        dst[static_cast<size_t>(idx)] = 2.0 * static_cast<double>(src[static_cast<size_t>(idx)]);
+        idx += stride;
     }
 }
 
@@ -381,7 +406,8 @@ __global__ void speck32_finalize_rms_kernel(double* spectra,
                                             const double* accum,
                                             uint64_t n,
                                             size_t batch,
-                                            double inv_key_count) {
+                                            double inv_key_count,
+                                            double output_scale) {
     const size_t spectrum_index = static_cast<size_t>(blockIdx.y);
     if (spectrum_index >= batch) {
         return;
@@ -393,7 +419,7 @@ __global__ void speck32_finalize_rms_kernel(double* spectra,
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
 
     while (idx < n) {
-        dst[static_cast<size_t>(idx)] = sqrt(src[static_cast<size_t>(idx)] * inv_key_count);
+        dst[static_cast<size_t>(idx)] = sqrt(src[static_cast<size_t>(idx)] * inv_key_count) * output_scale;
         idx += stride;
     }
 }
@@ -831,7 +857,8 @@ static fwht_status_t speck32_copy_topk_to_host(speck32_exact_gpu_context_t* ctx,
 static fwht_status_t speck32_prepare_common_buffers(speck32_exact_gpu_context_t* ctx,
                                                     size_t batch,
                                                     size_t top_k,
-                                                    bool need_rms_accum) {
+                                                    bool need_rms_accum,
+                                                    bool need_dl_pair_counts) {
     fwht_status_t status;
     const size_t spectrum_elements = batch * ctx->spectrum_length;
 
@@ -852,6 +879,15 @@ static fwht_status_t speck32_prepare_common_buffers(speck32_exact_gpu_context_t*
     if (need_rms_accum) {
         status = speck32_reserve_device_buffer(&ctx->d_rms_accum,
                                                &ctx->d_rms_accum_capacity,
+                                               spectrum_elements);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+
+    if (need_dl_pair_counts) {
+        status = speck32_reserve_device_buffer(&ctx->d_dl_pair_counts,
+                                               &ctx->d_dl_pair_counts_capacity,
                                                spectrum_elements);
         if (status != FWHT_SUCCESS) {
             return status;
@@ -902,6 +938,9 @@ speck32_exact_gpu_context_t* fwht_speck32_gpu_context_create(size_t spectrum_len
     if (!speck32_is_power_of_2(spectrum_length) || spectrum_length == 0u) {
         return NULL;
     }
+    if (static_cast<uint64_t>(spectrum_length) > kSpeckBlockDomainSize) {
+        return NULL;
+    }
     if (max_chunk_size == 0u || max_top_k == 0u || max_top_k > kTopKMax) {
         return NULL;
     }
@@ -940,7 +979,7 @@ speck32_exact_gpu_context_t* fwht_speck32_gpu_context_create(size_t spectrum_len
         cudaGetLastError();
     }
 
-    status = speck32_prepare_common_buffers(ctx, max_chunk_size, max_top_k, false);
+    status = speck32_prepare_common_buffers(ctx, max_chunk_size, max_top_k, false, false);
     if (status != FWHT_SUCCESS) {
         fwht_speck32_gpu_context_destroy(ctx);
         return NULL;
@@ -970,6 +1009,9 @@ void fwht_speck32_gpu_context_destroy(speck32_exact_gpu_context_t* ctx) {
     }
     if (ctx->d_spectra != NULL) {
         cudaFree(ctx->d_spectra);
+    }
+    if (ctx->d_dl_pair_counts != NULL) {
+        cudaFree(ctx->d_dl_pair_counts);
     }
     if (ctx->d_rms_accum != NULL) {
         cudaFree(ctx->d_rms_accum);
@@ -1022,7 +1064,7 @@ fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_topk(speck32_exact_gpu_context
         return status;
     }
 
-    status = speck32_prepare_common_buffers(ctx, mask_count, top_k, use_rms);
+    status = speck32_prepare_common_buffers(ctx, mask_count, top_k, use_rms, false);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -1112,15 +1154,6 @@ fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_topk(speck32_exact_gpu_context
             return status;
         }
 
-        speck32_scale_kernel<<<dim3(grid_x, static_cast<unsigned int>(mask_count)),
-                               kThreadsPerBlock,
-                               0,
-                               ctx->stream>>>(ctx->d_spectra,
-                                              n,
-                                              mask_count,
-                                              kNormalization);
-        SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
-
         if (use_rms) {
             speck32_accumulate_squared_kernel<<<dim3(grid_x, static_cast<unsigned int>(mask_count)),
                                                 kThreadsPerBlock,
@@ -1129,6 +1162,15 @@ fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_topk(speck32_exact_gpu_context
                                                                ctx->d_spectra,
                                                                n,
                                                                mask_count);
+            SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+        } else {
+            speck32_scale_kernel<<<dim3(grid_x, static_cast<unsigned int>(mask_count)),
+                                   kThreadsPerBlock,
+                                   0,
+                                   ctx->stream>>>(ctx->d_spectra,
+                                                  n,
+                                                  mask_count,
+                                                  kNormalization);
             SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
         }
     }
@@ -1142,7 +1184,8 @@ fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_topk(speck32_exact_gpu_context
                                                      ctx->d_rms_accum,
                                                      n,
                                                      mask_count,
-                                                     inv_key_count);
+                                                     inv_key_count,
+                                                     kNormalization);
         SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
     }
 
@@ -1180,13 +1223,16 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
     if (difference_count > ctx->max_chunk_size || top_k == 0u || top_k > ctx->max_top_k || top_k > kTopKMax) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
+    if (static_cast<uint64_t>(ctx->spectrum_length) > kSpeckBlockDomainSize) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
 
     status = fwht_cuda_select_device(0);
     if (status != FWHT_SUCCESS) {
         return status;
     }
 
-    status = speck32_prepare_common_buffers(ctx, difference_count, top_k, use_rms);
+    status = speck32_prepare_common_buffers(ctx, difference_count, top_k, use_rms, true);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -1217,9 +1263,9 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
             }
         }
 
-        SPECK32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_spectra,
+        SPECK32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_dl_pair_counts,
                                                0,
-                                               difference_count * ctx->spectrum_length * sizeof(double),
+                               difference_count * ctx->spectrum_length * sizeof(uint32_t),
                                                ctx->stream));
 
         if (use_codebook) {
@@ -1231,7 +1277,7 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
                                                               ctx->d_codebook,
                                                               ctx->d_fixed_values,
                                                               n,
-                                                              ctx->d_spectra);
+                                                              ctx->d_dl_pair_counts);
         } else {
             speck32_dl_histogram_kernel<false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
                                                 kThreadsPerBlock,
@@ -1241,9 +1287,18 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
                                                                NULL,
                                                                ctx->d_fixed_values,
                                                                n,
-                                                               ctx->d_spectra);
+                                                               ctx->d_dl_pair_counts);
         }
 
+        SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+
+        speck32_dl_expand_pair_counts_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                kThreadsPerBlock,
+                                                0,
+                                                ctx->stream>>>(ctx->d_dl_pair_counts,
+                                                               n,
+                                                               difference_count,
+                                                               ctx->d_spectra);
         SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
 
         status = fwht_batch_f64_cuda_device_async(ctx->d_spectra,
@@ -1254,15 +1309,6 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
             return status;
         }
 
-        speck32_scale_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
-                               kThreadsPerBlock,
-                               0,
-                               ctx->stream>>>(ctx->d_spectra,
-                                              n,
-                                              difference_count,
-                                              kNormalization);
-        SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
-
         if (use_rms) {
             speck32_accumulate_squared_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
                                                 kThreadsPerBlock,
@@ -1271,6 +1317,15 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
                                                                ctx->d_spectra,
                                                                n,
                                                                difference_count);
+            SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+        } else {
+            speck32_scale_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                   kThreadsPerBlock,
+                                   0,
+                                   ctx->stream>>>(ctx->d_spectra,
+                                                  n,
+                                                  difference_count,
+                                                  kNormalization);
             SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
         }
     }
@@ -1284,7 +1339,8 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
                                                      ctx->d_rms_accum,
                                                      n,
                                                      difference_count,
-                                                     inv_key_count);
+                                                     inv_key_count,
+                                                     kNormalization);
         SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
     }
 
