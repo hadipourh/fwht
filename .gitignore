@@ -37,7 +37,11 @@ python/RELEASE.md
 python/examples/benchmark_pyfwht_vs_daolib.txt
 todos.txt
 bench/tmp/
-draft/
+draft/*
+!draft/paper/
+draft/paper/*
+!draft/paper/figures/
+!draft/paper/figures/*.pdf
 
 # LaTeX build artifacts (draft/ and root)
 *.aux
@@ -52,6 +56,7 @@ draft/
 *.synctex.gz
 *.synctex(busy)
 *.pdf
+!draft/paper/figures/*.pdf
 *.dvi
 
 # Python virtual environment

@@ -154,7 +154,7 @@ def _pow2_ticks_positive(x_max, n_ticks=5):
 
 # ── main plotting routine ─────────────────────────────────────────────────────
 
-def plot(csv_path, out_base=None, bins=30, kde=True):
+def plot(csv_path, out_base=None, bins=45, kde=True):
     meta = _parse_header(csv_path)
 
     # Read data rows
@@ -323,8 +323,8 @@ def main():
     parser.add_argument("--out", metavar="BASE",
                         help="Output base path (without extension). "
                              "Defaults to CSV basename.")
-    parser.add_argument("--bins", type=int, default=30,
-                        help="Number of histogram bins (default: 30).")
+    parser.add_argument("--bins", type=int, default=45,
+                        help="Number of histogram bins (default: 45).")
     parser.add_argument("--no-kde", dest="kde", action="store_false",
                         help="Disable KDE overlay.")
     args = parser.parse_args()
