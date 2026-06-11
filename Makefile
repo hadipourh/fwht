@@ -126,6 +126,18 @@ SPECK32_LINEAR_SRC = $(TOOLS_DIR)/speck32_linear.c
 SPECK32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/speck32_linear_sweep.c
 SPECK32_DL_SRC = $(TOOLS_DIR)/speck32_dl.c
 SPECK32_DL_SWEEP_SRC = $(TOOLS_DIR)/speck32_dl_sweep.c
+SIMON32_CIPHER_DIR = ciphers/simon
+SIMON32_TEST_BIN = $(BUILD_DIR)/test_simon32_exact
+SIMON32_LINEAR_BIN = $(BUILD_DIR)/simon32_linear
+SIMON32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/simon32_linear_sweep
+SIMON32_DL_BIN = $(BUILD_DIR)/simon32_dl
+SIMON32_DL_SWEEP_BIN = $(BUILD_DIR)/simon32_dl_sweep
+SIMON32_MODULE_SRC = $(SIMON32_CIPHER_DIR)/simon32_exact.c
+SIMON32_TEST_SRC = $(SIMON32_CIPHER_DIR)/test_simon32_exact.c
+SIMON32_LINEAR_SRC = $(TOOLS_DIR)/simon32_linear.c
+SIMON32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/simon32_linear_sweep.c
+SIMON32_DL_SRC = $(TOOLS_DIR)/simon32_dl.c
+SIMON32_DL_SWEEP_SRC = $(TOOLS_DIR)/simon32_dl_sweep.c
 
 # Source files (CPU)
 SRCS = $(wildcard $(SRC_DIR)/*.c)
@@ -223,7 +235,7 @@ endif
 # Build Targets
 # ============================================================================
 
-.PHONY: all clean test install lib static shared directories bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep FORCE
+.PHONY: all clean test install lib static shared directories bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -468,6 +480,34 @@ speck32-dl-sweep: directories lib
 	$(CC) $(CFLAGS) $(SPECK32_DL_SWEEP_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(SPECK32_DL_SWEEP_BIN) --help"
 
+test-simon32: directories lib
+	@echo "Building Simon32 exact self-test..."
+	$(CC) $(CFLAGS) $(SIMON32_TEST_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running Simon32 exact self-test..."
+	@$(SIMON32_TEST_BIN)
+
+simon32-linear: directories lib
+	@echo "Building Simon32 linear-analysis tool..."
+	$(CC) $(CFLAGS) $(SIMON32_LINEAR_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SIMON32_LINEAR_BIN) --help"
+	@$(MAKE) simon32-linear-sweep NO_CUDA=$(NO_CUDA)
+
+simon32-linear-sweep: directories lib
+	@echo "Building Simon32 linear sweep backend..."
+	$(CC) $(CFLAGS) $(SIMON32_LINEAR_SWEEP_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SIMON32_LINEAR_SWEEP_BIN) --help"
+
+simon32-dl: directories lib
+	@echo "Building Simon32 differential-linear tool..."
+	$(CC) $(CFLAGS) $(SIMON32_DL_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SIMON32_DL_BIN) --help"
+	@$(MAKE) simon32-dl-sweep NO_CUDA=$(NO_CUDA)
+
+simon32-dl-sweep: directories lib
+	@echo "Building Simon32 differential-linear sweep backend..."
+	$(CC) $(CFLAGS) $(SIMON32_DL_SWEEP_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SIMON32_DL_SWEEP_BIN) --help"
+
 # Build and run GPU callback tests
 test-gpu-callbacks: directories lib
 	@echo "Building GPU callback test suite..."
@@ -570,6 +610,9 @@ help:
 	@echo "  test-speck32 - Build and run the Speck32 exact self-test"
 	@echo "  speck32-linear - Build the Speck32 exact linear-analysis tool"
 	@echo "  speck32-dl - Build the Speck32 exact differential-linear tool"
+	@echo "  test-simon32 - Build and run the Simon32 exact self-test"
+	@echo "  simon32-linear - Build the Simon32 exact linear-analysis tool"
+	@echo "  simon32-dl - Build the Simon32 exact differential-linear tool"
 	@echo "  cli       - Build the fwht_cli command-line tool"
 	@echo "  sbox-bench - Generate random S-boxes and benchmark LAT"
 	@echo "  examples  - Build example programs under $(EXAMPLES_DIR)/"
