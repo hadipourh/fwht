@@ -15,6 +15,7 @@ typedef struct {
     size_t chunk_size;
     fwht_backend_t backend;
     int num_threads;
+    unsigned int max_hw;
     bool key_is_set;
     bool key_count_is_set;
     bool seed_is_set;
@@ -43,6 +44,7 @@ static void byte2_dl_sweep_print_usage(const char* program) {
             "  --chunk-size <n>      Fixed input differences to keep in memory at once. Default: auto.\n"
             "  --backend <name>      WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>         OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
+            "  --max-hw <n>          Maximum Hamming weight of input differences to sweep (default: 2, max: 16).\n"
             "  --codebook            Precompute one forward codebook per key and reuse it across the chunk.\n"
             "  --dry-run             Print the planned analysis and memory estimate, then exit.\n"
             "  --force               Execute after the memory warning.\n"
@@ -50,7 +52,7 @@ static void byte2_dl_sweep_print_usage(const char* program) {
             "  --help                Show this message.\n"
             "\n"
             "Notes:\n"
-            "  This backend sweeps all Hamming-weight 1 and 2 input differences in one process.\n"
+            "  This backend sweeps all input differences up to the maximum Hamming weight in one process.\n"
             "  It keeps a small chunk of full 2^16 spectra resident so that one key schedule and one\n"
             "  optional forward codebook can be reused across multiple fixed input differences before\n"
             "  moving on.\n"
@@ -82,6 +84,7 @@ static void byte2_dl_sweep_print_plan(const byte2_dl_sweep_options_t* options,
     if (fwht_has_gpu()) {
         printf("  GPU device: 0 (fixed)\n");
     }
+    printf("  max input difference Hamming weight: %u\n", options->max_hw);
     printf("  total fixed input differences: %zu\n", selector_count);
     if (options->key_is_set) {
         printf("  key: 0x%016" PRIx64 "\n", options->key);
@@ -290,6 +293,7 @@ static int byte2_dl_sweep_parse_options(int argc,
     memset(options, 0, sizeof(*options));
     options->top_k = 5u;
     options->backend = FWHT_BACKEND_AUTO;
+    options->max_hw = 2u;
 
     for (index = 1; index < argc; ++index) {
         const char* arg = argv[index];
@@ -369,6 +373,17 @@ static int byte2_dl_sweep_parse_options(int argc,
                 fprintf(stderr, "Error: --threads expects a non-negative integer.\n");
                 return -1;
             }
+            continue;
+        }
+        if (strcmp(arg, "--max-hw") == 0) {
+            size_t parsed;
+            if (++index >= argc ||
+                !byte2_sweep_parse_unsigned_size(argv[index], &parsed) ||
+                parsed < 1u || parsed > 16u) {
+                fprintf(stderr, "Error: --max-hw expects an integer in [1, 16].\n");
+                return -1;
+            }
+            options->max_hw = (unsigned int)parsed;
             continue;
         }
         if (strcmp(arg, "--codebook") == 0) {
@@ -465,7 +480,7 @@ int main(int argc, char** argv) {
         options.seed_is_set = true;
     }
 
-    selector_count = byte2_exact_hamming_weight_one_two_count();
+    selector_count = byte2_sweep_hamming_weight_upto_count(options.max_hw);
     spectrum_length = byte2_exact_domain_size();
     spectrum_bytes = byte2_exact_required_spectrum_bytes();
     effective_key_count = options.key_count_is_set ? options.key_count : 1u;
@@ -524,7 +539,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Error: unable to allocate the input-difference list (%s).\n", strerror(errno));
         return 1;
     }
-    if (byte2_exact_enumerate_hamming_weight_one_two(input_differences, selector_count) != selector_count) {
+    if (byte2_sweep_enumerate_hamming_weight_upto(options.max_hw, input_differences, selector_count) != selector_count) {
         fprintf(stderr, "Error: unable to enumerate the input differences.\n");
         free(input_differences);
         return 1;

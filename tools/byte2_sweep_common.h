@@ -353,6 +353,30 @@ static void byte2_sweep_merge_top_entries(byte2_sweep_top_entry_t* dst,
     }
 }
 
+static size_t byte2_sweep_hamming_weight_upto_count(unsigned int max_hw) {
+    size_t count = 0u;
+    uint32_t v;
+    for (v = 1u; v <= 0xffffu; ++v) {
+        if ((unsigned int)__builtin_popcount(v) <= max_hw) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+static size_t byte2_sweep_enumerate_hamming_weight_upto(unsigned int max_hw,
+                                                         uint16_t* out,
+                                                         size_t capacity) {
+    size_t count = 0u;
+    uint32_t v;
+    for (v = 1u; v <= 0xffffu && count < capacity; ++v) {
+        if ((unsigned int)__builtin_popcount(v) <= max_hw) {
+            out[count++] = (uint16_t)v;
+        }
+    }
+    return count;
+}
+
 static void byte2_sweep_collect_top_entries(const double* values,
                                               size_t value_count,
                                               size_t top_k,
