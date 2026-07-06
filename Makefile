@@ -138,6 +138,30 @@ SIMON32_LINEAR_SRC = $(TOOLS_DIR)/simon32_linear.c
 SIMON32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/simon32_linear_sweep.c
 SIMON32_DL_SRC = $(TOOLS_DIR)/simon32_dl.c
 SIMON32_DL_SWEEP_SRC = $(TOOLS_DIR)/simon32_dl_sweep.c
+BYTE2_CIPHER_DIR = ciphers/byte2
+BYTE2_TEST_BIN = $(BUILD_DIR)/test_byte2_exact
+BYTE2_LINEAR_BIN = $(BUILD_DIR)/byte2_linear
+BYTE2_LINEAR_SWEEP_BIN = $(BUILD_DIR)/byte2_linear_sweep
+BYTE2_DL_BIN = $(BUILD_DIR)/byte2_dl
+BYTE2_DL_SWEEP_BIN = $(BUILD_DIR)/byte2_dl_sweep
+BYTE2_MODULE_SRC = $(BYTE2_CIPHER_DIR)/byte2_exact.c
+BYTE2_TEST_SRC = $(BYTE2_CIPHER_DIR)/test_byte2_exact.c
+BYTE2_LINEAR_SRC = $(TOOLS_DIR)/byte2_linear.c
+BYTE2_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/byte2_linear_sweep.c
+BYTE2_DL_SRC = $(TOOLS_DIR)/byte2_dl.c
+BYTE2_DL_SWEEP_SRC = $(TOOLS_DIR)/byte2_dl_sweep.c
+BYTE4_CIPHER_DIR = ciphers/byte4
+BYTE4_TEST_BIN = $(BUILD_DIR)/test_byte4_exact
+BYTE4_LINEAR_BIN = $(BUILD_DIR)/byte4_linear
+BYTE4_LINEAR_SWEEP_BIN = $(BUILD_DIR)/byte4_linear_sweep
+BYTE4_DL_BIN = $(BUILD_DIR)/byte4_dl
+BYTE4_DL_SWEEP_BIN = $(BUILD_DIR)/byte4_dl_sweep
+BYTE4_MODULE_SRC = $(BYTE4_CIPHER_DIR)/byte4_exact.c
+BYTE4_TEST_SRC = $(BYTE4_CIPHER_DIR)/test_byte4_exact.c
+BYTE4_LINEAR_SRC = $(TOOLS_DIR)/byte4_linear.c
+BYTE4_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/byte4_linear_sweep.c
+BYTE4_DL_SRC = $(TOOLS_DIR)/byte4_dl.c
+BYTE4_DL_SWEEP_SRC = $(TOOLS_DIR)/byte4_dl_sweep.c
 
 # Source files (CPU)
 SRCS = $(wildcard $(SRC_DIR)/*.c)
@@ -235,7 +259,7 @@ endif
 # Build Targets
 # ============================================================================
 
-.PHONY: all clean test install lib static shared directories bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep FORCE
+.PHONY: all clean test install lib static shared directories bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -508,6 +532,62 @@ simon32-dl-sweep: directories lib
 	$(CC) $(CFLAGS) $(SIMON32_DL_SWEEP_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(SIMON32_DL_SWEEP_BIN) --help"
 
+test-byte2: directories lib
+	@echo "Building byte2 exact self-test..."
+	$(CC) $(CFLAGS) $(BYTE2_TEST_SRC) $(BYTE2_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE2_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running byte2 exact self-test..."
+	@$(BYTE2_TEST_BIN)
+
+byte2-linear: directories lib
+	@echo "Building byte2 linear-analysis tool..."
+	$(CC) $(CFLAGS) $(BYTE2_LINEAR_SRC) $(BYTE2_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE2_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BYTE2_LINEAR_BIN) --help"
+	@$(MAKE) byte2-linear-sweep NO_CUDA=$(NO_CUDA)
+
+byte2-linear-sweep: directories lib
+	@echo "Building byte2 linear sweep backend..."
+	$(CC) $(CFLAGS) $(BYTE2_LINEAR_SWEEP_SRC) $(BYTE2_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE2_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BYTE2_LINEAR_SWEEP_BIN) --help"
+
+byte2-dl: directories lib
+	@echo "Building byte2 differential-linear tool..."
+	$(CC) $(CFLAGS) $(BYTE2_DL_SRC) $(BYTE2_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE2_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BYTE2_DL_BIN) --help"
+	@$(MAKE) byte2-dl-sweep NO_CUDA=$(NO_CUDA)
+
+byte2-dl-sweep: directories lib
+	@echo "Building byte2 differential-linear sweep backend..."
+	$(CC) $(CFLAGS) $(BYTE2_DL_SWEEP_SRC) $(BYTE2_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE2_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BYTE2_DL_SWEEP_BIN) --help"
+
+test-byte4: directories lib
+	@echo "Building byte4 exact self-test..."
+	$(CC) $(CFLAGS) $(BYTE4_TEST_SRC) $(BYTE4_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE4_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running byte4 exact self-test..."
+	@$(BYTE4_TEST_BIN)
+
+byte4-linear: directories lib
+	@echo "Building byte4 linear-analysis tool..."
+	$(CC) $(CFLAGS) $(BYTE4_LINEAR_SRC) $(BYTE4_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE4_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BYTE4_LINEAR_BIN) --help"
+	@$(MAKE) byte4-linear-sweep NO_CUDA=$(NO_CUDA)
+
+byte4-linear-sweep: directories lib
+	@echo "Building byte4 linear sweep backend..."
+	$(CC) $(CFLAGS) $(BYTE4_LINEAR_SWEEP_SRC) $(BYTE4_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE4_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BYTE4_LINEAR_SWEEP_BIN) --help"
+
+byte4-dl: directories lib
+	@echo "Building byte4 differential-linear tool..."
+	$(CC) $(CFLAGS) $(BYTE4_DL_SRC) $(BYTE4_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE4_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BYTE4_DL_BIN) --help"
+	@$(MAKE) byte4-dl-sweep NO_CUDA=$(NO_CUDA)
+
+byte4-dl-sweep: directories lib
+	@echo "Building byte4 differential-linear sweep backend..."
+	$(CC) $(CFLAGS) $(BYTE4_DL_SWEEP_SRC) $(BYTE4_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE4_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BYTE4_DL_SWEEP_BIN) --help"
+
 # Build and run GPU callback tests
 test-gpu-callbacks: directories lib
 	@echo "Building GPU callback test suite..."
@@ -613,6 +693,12 @@ help:
 	@echo "  test-simon32 - Build and run the Simon32 exact self-test"
 	@echo "  simon32-linear - Build the Simon32 exact linear-analysis tool"
 	@echo "  simon32-dl - Build the Simon32 exact differential-linear tool"
+	@echo "  test-byte2 - Build and run the byte2 exact self-test"
+	@echo "  byte2-linear - Build the byte2 exact linear-analysis tool"
+	@echo "  byte2-dl - Build the byte2 exact differential-linear tool"
+	@echo "  test-byte4 - Build and run the byte4 exact self-test"
+	@echo "  byte4-linear - Build the byte4 exact linear-analysis tool"
+	@echo "  byte4-dl - Build the byte4 exact differential-linear tool"
 	@echo "  cli       - Build the fwht_cli command-line tool"
 	@echo "  sbox-bench - Generate random S-boxes and benchmark LAT"
 	@echo "  examples  - Build example programs under $(EXAMPLES_DIR)/"
