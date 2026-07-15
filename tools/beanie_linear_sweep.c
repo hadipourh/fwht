@@ -13,12 +13,18 @@ typedef struct {
     unsigned int rounds;
     uint8_t key_K[16];
     uint8_t key_T[16];
+    uint8_t key_T2[16];
     uint64_t seed;
     const char* csv_output_path;
     size_t top_k;
     size_t key_count;
     size_t requested_chunk_size;
     size_t chunk_size;
+    /* U-shape attacker model (beanie_cipher.pdf): U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)).
+       Enabled when any of --key-T2/--rounds-r1/--rounds-r2 is given; otherwise
+       this tool behaves exactly as before (plain single-schedule analysis). */
+    unsigned int rounds_r1;
+    unsigned int rounds_r2;
     fwht_backend_t backend;
     int num_threads;
     beanie_linear_sweep_mode_t mode;
@@ -30,7 +36,84 @@ typedef struct {
     bool force;
     bool unsafe_memory;
     bool dry_run;
+    bool key_T2_is_set;
+    bool rounds_r1_is_set;
+    bool rounds_r2_is_set;
+    bool ushape_mode;
 } beanie_linear_sweep_options_t;
+
+/* Wraps either a plain single-key schedule or a U-shape schedule pair so the
+   rest of the tool can stay agnostic to which mode is active. */
+typedef struct {
+    bool is_ushape;
+    beanie_exact_key_t single;
+    beanie_exact_ushape_key_t ushape;
+} beanie_cipher_ctx_t;
+
+/* Draws one 16-byte tweak from the same splitmix64-derived stream used for
+   master keys, so U-shape random multi-key mode gets an independent,
+   reproducible T2. Uses beanie_sweep's own RNG helper for the master key draw
+   and mirrors its byte-unrolling style for the extra tweak draw. */
+static void beanie_linear_sweep_generate_random_tweak(uint64_t* state,
+                                                      uint8_t out_tweak[BEANIE_EXACT_TWEAKEY_HALF_BYTES]) {
+    int i;
+    for (i = 0; i < 2; ++i) {
+        const uint64_t v = beanie_sweep_splitmix64_next(state);
+        out_tweak[i * 8 + 0] = (uint8_t)(v >> 56);
+        out_tweak[i * 8 + 1] = (uint8_t)(v >> 48);
+        out_tweak[i * 8 + 2] = (uint8_t)(v >> 40);
+        out_tweak[i * 8 + 3] = (uint8_t)(v >> 32);
+        out_tweak[i * 8 + 4] = (uint8_t)(v >> 24);
+        out_tweak[i * 8 + 5] = (uint8_t)(v >> 16);
+        out_tweak[i * 8 + 6] = (uint8_t)(v >>  8);
+        out_tweak[i * 8 + 7] = (uint8_t)(v      );
+    }
+}
+
+/* Resolves T2 for one key sample: fixed-key mode uses --key-T2 (or T1 if not
+   given), random mode draws an independent tweak from the RNG stream. */
+static void beanie_linear_sweep_resolve_tweak_T2(const beanie_linear_sweep_options_t* options,
+                                                 uint64_t* random_state,
+                                                 uint8_t out_tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES]) {
+    if (options->key_is_set) {
+        memcpy(out_tweak_T2,
+               options->key_T2_is_set ? options->key_T2 : options->key_T,
+               BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+    } else {
+        beanie_linear_sweep_generate_random_tweak(random_state, out_tweak_T2);
+    }
+}
+
+static int beanie_cipher_ctx_init(beanie_cipher_ctx_t* ctx,
+                                  const beanie_linear_sweep_options_t* options,
+                                  const uint8_t master_key[BEANIE_EXACT_KEY_BYTES],
+                                  const uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES]) {
+    if (!options->ushape_mode) {
+        ctx->is_ushape = false;
+        return beanie_exact_init_key(&ctx->single, master_key, options->rounds);
+    }
+    ctx->is_ushape = true;
+    return beanie_exact_ushape_init_key(&ctx->ushape,
+                                       master_key,
+                                       master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                                       tweak_T2,
+                                       options->rounds_r1,
+                                       options->rounds_r2);
+}
+
+static fwht_status_t beanie_cipher_ctx_build_codebook(const beanie_cipher_ctx_t* ctx,
+                                                      bool inverse,
+                                                      uint32_t* codebook,
+                                                      size_t codebook_length) {
+    if (ctx->is_ushape) {
+        beanie_exact_ushape_key_t schedule = ctx->ushape;
+        if (inverse) beanie_exact_ushape_invert(&schedule, &schedule);
+        return beanie_exact_ushape_build_codebook(&schedule, codebook, codebook_length);
+    }
+    return inverse
+        ? beanie_exact_build_inverse_codebook(&ctx->single, codebook, codebook_length)
+        : beanie_exact_build_forward_codebook(&ctx->single, codebook, codebook_length);
+}
 
 static const char* beanie_linear_sweep_mode_name(beanie_linear_sweep_mode_t mode) {
     return (mode == BEANIE_LINEAR_SWEEP_FIXED_INPUT_MASK)
@@ -52,10 +135,15 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "--fixed-side <input|output> --csv-output <path> [options]\n"
             "\n"
             "Options:\n"
-            "  --rounds <n>           Number of BEANIE rounds (3-9).\n"
+            "  --rounds <n>           Number of BEANIE rounds (3-9). Default R1/R2 in U-shape mode.\n"
             "  --key-K <hex128>       128-bit cipher key K in hexadecimal (32 hex chars).\n"
-            "  --key-T <hex128>       128-bit tweak T in hexadecimal (32 hex chars).\n"
+            "  --key-T <hex128>       128-bit tweak T1 in hexadecimal (32 hex chars).\n"
+            "  --key-T2 <hex128>      U-shape mode: second tweak T2 (defaults to --key-T).\n"
+            "                         Only valid together with --key-K/--key-T. Requires --backend cpu/openmp.\n"
+            "  --rounds-r1 <n>        U-shape mode: forward round count R1 (defaults to --rounds).\n"
+            "  --rounds-r2 <n>        U-shape mode: backward round count R2 (defaults to --rounds).\n"
             "  --num-keys <n>         Use n uniformly random (K, T) pairs and report RMS over keys.\n"
+            "                         In U-shape mode, T2 is independently sampled per key.\n"
             "  --seed <u64>           Seed for the random master-key generator in multi-key mode.\n"
             "  --fixed-side <side>    Sweep fixed masks on the input or output side.\n"
             "  --csv-output <path>    Output CSV file path.\n"
@@ -72,11 +160,31 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "Notes:\n"
             "  This backend sweeps all Hamming-weight 1 and 2 masks in one process.\n"
             "  Each spectrum is 2^32 doubles (~32 GiB); use --chunk-size 1 unless memory permits more.\n"
+            "  U-shape mode (beanie_cipher.pdf): giving --key-T2 and/or --rounds-r1/--rounds-r2 sweeps\n"
+            "  U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)) instead of a plain R-round encryption/decryption.\n"
+            "  U-shape mode requires --backend cpu or --backend openmp (the GPU pipeline is single-schedule only).\n"
             "\n"
             "Examples:\n"
             "  %s --rounds 5 --key-K 0x00...00 --key-T 0x00...00 --fixed-side output --csv-output linear.csv --dry-run\n"
-            "  %s --rounds 5 --num-keys 4 --seed 0x1234 --fixed-side input --csv-output linear.csv --dry-run\n",
-            program, program, program);
+            "  %s --rounds 5 --num-keys 4 --seed 0x1234 --fixed-side input --csv-output linear.csv --dry-run\n"
+            "  %s --rounds-r1 3 --rounds-r2 4 --key-K 0x00...00 --key-T 0x00...00 --key-T2 0x11...11"
+            " --fixed-side output --csv-output linear.csv --backend cpu --dry-run\n",
+            program, program, program, program);
+}
+
+static void beanie_linear_sweep_print_plan_ushape(const beanie_linear_sweep_options_t* options) {
+    char t2_buf[36];
+    if (!options->ushape_mode) return;
+    printf("  U-shape mode: U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P))\n");
+    printf("    R1 (forward/encrypt): %u\n", options->rounds_r1);
+    printf("    R2 (backward/decrypt): %u\n", options->rounds_r2);
+    if (options->key_is_set) {
+        beanie_sweep_format_u128_hex(options->key_T2_is_set ? options->key_T2 : options->key_T,
+                                     t2_buf, sizeof(t2_buf));
+        printf("    key-T2: %s\n", t2_buf);
+    } else {
+        printf("    key-T2: independently sampled per key\n");
+    }
 }
 
 static void beanie_linear_sweep_print_plan(const beanie_linear_sweep_options_t* options,
@@ -92,7 +200,7 @@ static void beanie_linear_sweep_print_plan(const beanie_linear_sweep_options_t* 
 
     printf("BEANIE exact linear sweep\n");
     printf("  mode: %s\n", beanie_linear_sweep_mode_name(options->mode));
-    printf("  rounds: %u\n", options->rounds);
+    if (!options->ushape_mode) printf("  rounds: %u\n", options->rounds);
     printf("  transform backend: %s\n", fwht_backend_name(options->backend));
     if (options->num_threads > 0) printf("  OpenMP threads: %d\n", options->num_threads);
     if (fwht_has_gpu()) printf("  GPU device: 0 (fixed)\n");
@@ -101,7 +209,7 @@ static void beanie_linear_sweep_print_plan(const beanie_linear_sweep_options_t* 
         beanie_sweep_format_u128_hex(options->key_K, k_buf, sizeof(k_buf));
         beanie_sweep_format_u128_hex(options->key_T, t_buf, sizeof(t_buf));
         printf("  key-K: %s\n", k_buf);
-        printf("  key-T: %s\n", t_buf);
+        printf("  key-T1: %s\n", t_buf);
     } else {
         printf("  master keys: %zu uniformly random (K, T) pairs\n", options->key_count);
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
@@ -110,6 +218,7 @@ static void beanie_linear_sweep_print_plan(const beanie_linear_sweep_options_t* 
             printf("  note: the same random key sample is reused for every fixed mask\n");
         }
     }
+    beanie_linear_sweep_print_plan_ushape(options);
     if (options->requested_chunk_size == 0u) {
         printf("  chunk size: %zu (auto)\n", options->chunk_size);
     } else {
@@ -141,24 +250,33 @@ static void beanie_linear_sweep_print_plan(const beanie_linear_sweep_options_t* 
 }
 
 static fwht_status_t beanie_linear_sweep_fill_spectrum(
-    const beanie_exact_key_t* schedule,
+    const beanie_cipher_ctx_t* ctx,
     const beanie_linear_sweep_options_t* options,
     uint32_t fixed_mask,
     const uint32_t* codebook,
     double* spectrum,
     size_t spectrum_length) {
-    if (options->mode == BEANIE_LINEAR_SWEEP_FIXED_INPUT_MASK) {
-        return beanie_exact_fill_linear_output_truth_table(schedule, fixed_mask, codebook,
-                                                           spectrum, spectrum_length);
+    /* FIXED_INPUT_MASK sweeps the input side, so the truth table is built
+       over the *output* domain (ciphertext -> plaintext direction). */
+    const bool inverse_direction = (options->mode == BEANIE_LINEAR_SWEEP_FIXED_INPUT_MASK);
+
+    if (ctx->is_ushape) {
+        beanie_exact_ushape_key_t schedule = ctx->ushape;
+        if (inverse_direction) beanie_exact_ushape_invert(&schedule, &schedule);
+        return beanie_exact_ushape_fill_truth_table(&schedule, fixed_mask, codebook,
+                                                    spectrum, spectrum_length);
     }
-    return beanie_exact_fill_linear_input_truth_table(schedule, fixed_mask, codebook,
-                                                      spectrum, spectrum_length);
+    return inverse_direction
+        ? beanie_exact_fill_linear_output_truth_table(&ctx->single, fixed_mask, codebook,
+                                                      spectrum, spectrum_length)
+        : beanie_exact_fill_linear_input_truth_table(&ctx->single, fixed_mask, codebook,
+                                                     spectrum, spectrum_length);
 }
 
 static void beanie_linear_sweep_write_csv_header(FILE* output) {
     fputs("rounds,key_mode,key_K_hex,key_T_hex,num_keys,seed_hex,"
           "fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,"
-          "metric_name,metric_pow2,abs_metric_pow2\n",
+          "metric_name,metric_pow2,abs_metric_pow2,rounds_r1,rounds_r2,key_T2_hex\n",
           output);
 }
 
@@ -174,10 +292,12 @@ static void beanie_linear_sweep_write_rows(FILE* output,
     const char* fixed_side = beanie_linear_sweep_fixed_side_name(options->mode);
     char key_K_hex_buffer[36];
     char key_T_hex_buffer[36];
+    char key_T2_hex_buffer[36];
     char num_keys_buffer[32];
     char seed_hex_buffer[32];
     const char* key_K_hex = "";
     const char* key_T_hex = "";
+    const char* key_T2_hex = "";
     const char* num_keys_text = "";
     const char* seed_hex = "";
     size_t chunk_index;
@@ -187,6 +307,11 @@ static void beanie_linear_sweep_write_rows(FILE* output,
         beanie_sweep_format_u128_hex(options->key_T, key_T_hex_buffer, sizeof(key_T_hex_buffer));
         key_K_hex = key_K_hex_buffer;
         key_T_hex = key_T_hex_buffer;
+        if (options->ushape_mode) {
+            beanie_sweep_format_u128_hex(options->key_T2_is_set ? options->key_T2 : options->key_T,
+                                         key_T2_hex_buffer, sizeof(key_T2_hex_buffer));
+            key_T2_hex = key_T2_hex_buffer;
+        }
     }
     if (options->key_count_is_set) {
         snprintf(num_keys_buffer, sizeof(num_keys_buffer), "%zu", options->key_count);
@@ -218,7 +343,7 @@ static void beanie_linear_sweep_write_rows(FILE* output,
             }
 
             fprintf(output,
-                    "%u,%s,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s\n",
+                    "%u,%s,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%u,%u,%s\n",
                     options->rounds,
                     beanie_linear_sweep_key_mode_name(options),
                     key_K_hex,
@@ -232,7 +357,10 @@ static void beanie_linear_sweep_write_rows(FILE* output,
                     entries[rank].mask,
                     metric_name,
                     metric_buffer,
-                    abs_buffer);
+                    abs_buffer,
+                    options->rounds_r1,
+                    options->rounds_r2,
+                    key_T2_hex);
         }
     }
 }
@@ -289,7 +417,7 @@ static void beanie_linear_sweep_write_rows_from_top(FILE* output,
             }
 
             fprintf(output,
-                    "%u,%s,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s\n",
+                    "%u,%s,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%u,%u,%s\n",
                     options->rounds,
                     beanie_linear_sweep_key_mode_name(options),
                     key_K_hex,
@@ -303,7 +431,12 @@ static void beanie_linear_sweep_write_rows_from_top(FILE* output,
                     entries[rank].mask,
                     metric_name,
                     metric_buffer,
-                    abs_buffer);
+                    abs_buffer,
+                    /* GPU path is never reached in U-shape mode (validated at
+                       parse time), so rounds_r1/r2 always equal rounds here. */
+                    options->rounds,
+                    options->rounds,
+                    "");
         }
     }
 }
@@ -347,6 +480,30 @@ static int beanie_linear_sweep_parse_options(int argc,
                 return -1;
             }
             key_T_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--key-T2") == 0) {
+            if (++index >= argc || !beanie_sweep_parse_u128_hex(argv[index], options->key_T2)) {
+                fprintf(stderr, "Error: --key-T2 expects a 128-bit hexadecimal value.\n");
+                return -1;
+            }
+            options->key_T2_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--rounds-r1") == 0) {
+            if (++index >= argc || !beanie_sweep_parse_rounds(argv[index], &options->rounds_r1)) {
+                fprintf(stderr, "Error: --rounds-r1 expects an integer in [3, 9].\n");
+                return -1;
+            }
+            options->rounds_r1_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--rounds-r2") == 0) {
+            if (++index >= argc || !beanie_sweep_parse_rounds(argv[index], &options->rounds_r2)) {
+                fprintf(stderr, "Error: --rounds-r2 expects an integer in [3, 9].\n");
+                return -1;
+            }
+            options->rounds_r2_is_set = true;
             continue;
         }
         if (strcmp(arg, "--num-keys") == 0) {
@@ -446,6 +603,10 @@ static int beanie_linear_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --seed is only valid together with --num-keys.\n");
         return -1;
     }
+    if (options->key_T2_is_set && !options->key_is_set) {
+        fprintf(stderr, "Error: --key-T2 is only valid together with --key-K and --key-T.\n");
+        return -1;
+    }
     if (!options->mode_is_set) {
         fprintf(stderr, "Error: --fixed-side is required.\n");
         return -1;
@@ -454,10 +615,30 @@ static int beanie_linear_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --csv-output is required.\n");
         return -1;
     }
-    if (!beanie_exact_rounds_supported(options->rounds)) {
-        fprintf(stderr, "Error: --rounds must be in [1, 5].\n");
-        return -1;
+
+    /* --rounds is the shared default for R1/R2 in U-shape mode; it is only
+       mandatory on its own when the corresponding --rounds-rN was not given. */
+    options->ushape_mode = options->key_T2_is_set || options->rounds_r1_is_set || options->rounds_r2_is_set;
+    if (options->ushape_mode) {
+        if (!options->rounds_r1_is_set) options->rounds_r1 = options->rounds;
+        if (!options->rounds_r2_is_set) options->rounds_r2 = options->rounds;
+        if (!beanie_exact_rounds_supported(options->rounds_r1)) {
+            fprintf(stderr, "Error: --rounds-r1 (or --rounds as its fallback) must be in [3, 9].\n");
+            return -1;
+        }
+        if (!beanie_exact_rounds_supported(options->rounds_r2)) {
+            fprintf(stderr, "Error: --rounds-r2 (or --rounds as its fallback) must be in [3, 9].\n");
+            return -1;
+        }
+    } else {
+        if (!beanie_exact_rounds_supported(options->rounds)) {
+            fprintf(stderr, "Error: --rounds must be in [3, 9].\n");
+            return -1;
+        }
+        options->rounds_r1 = options->rounds;
+        options->rounds_r2 = options->rounds;
     }
+
     if (options->backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) {
         fprintf(stderr, "Error: --backend openmp requested but the OpenMP backend is unavailable.\n");
         return -1;
@@ -466,13 +647,24 @@ static int beanie_linear_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --backend gpu requested but the GPU backend is unavailable.\n");
         return -1;
     }
+    if (options->ushape_mode &&
+        (options->backend == FWHT_BACKEND_GPU ||
+         (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
+        /* The GPU sweep pipeline dispatches cipher evaluation itself
+           (beanie_exact_gpu_linear_sweep_chunk_topk), which is single-schedule
+           only; unlike beanie_dl's non-pinned path, there is no GPU-agnostic
+           CPU loop to fall back to here. */
+        fprintf(stderr,
+                "Error: U-shape mode does not support the GPU backend; pass --backend cpu or --backend openmp.\n");
+        return -1;
+    }
 
     return 0;
 }
 
 int main(int argc, char** argv) {
     beanie_linear_sweep_options_t options;
-    beanie_exact_key_t schedule;
+    beanie_cipher_ctx_t cipher_ctx;
     fwht_context_t* ctx = NULL;
     beanie_exact_gpu_context_t* gpu_ctx = NULL;
     fwht_config_t config;
@@ -480,6 +672,7 @@ int main(int argc, char** argv) {
     uint32_t* fixed_masks = NULL;
     uint32_t* codebook = NULL;
     uint8_t* master_keys = NULL;
+    uint8_t* tweak_T2s = NULL;
     double* spectra = NULL;
     double* sum_squared = NULL;
     beanie_exact_top_entry_t* gpu_top_entries = NULL;
@@ -576,16 +769,28 @@ int main(int argc, char** argv) {
         free(fixed_masks);
         return 1;
     }
+    /* tweak_T2s stride is BEANIE_EXACT_TWEAKEY_HALF_BYTES = 16; only meaningful
+       in U-shape mode, but always allocated/filled for simplicity (negligible size). */
+    tweak_T2s = (uint8_t*)malloc(effective_key_count * BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+    if (tweak_T2s == NULL) {
+        fprintf(stderr, "Error: unable to allocate the T2 tweak list (%s).\n", strerror(errno));
+        free(master_keys);
+        free(fixed_masks);
+        return 1;
+    }
     if (options.key_count_is_set) {
         size_t key_index;
         uint64_t random_state = options.seed;
         for (key_index = 0u; key_index < effective_key_count; ++key_index) {
             beanie_sweep_generate_random_key(&random_state,
                                              master_keys + key_index * BEANIE_EXACT_KEY_BYTES);
+            beanie_linear_sweep_resolve_tweak_T2(&options, &random_state,
+                                                 tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES);
         }
     } else {
         memcpy(master_keys,      options.key_K, 16u);
         memcpy(master_keys + 16, options.key_T, 16u);
+        beanie_linear_sweep_resolve_tweak_T2(&options, NULL, tweak_T2s);
     }
 
     if (use_gpu_pipeline) {
@@ -594,6 +799,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Error: unable to open %s for writing (%s).\n",
                     options.csv_output_path, strerror(errno));
             free(master_keys);
+            free(tweak_T2s);
             free(fixed_masks);
             return 1;
         }
@@ -606,6 +812,7 @@ int main(int argc, char** argv) {
                     strerror(errno));
             fclose(output);
             free(master_keys);
+            free(tweak_T2s);
             free(fixed_masks);
             return 1;
         }
@@ -619,6 +826,7 @@ int main(int argc, char** argv) {
             free(gpu_top_entries);
             fclose(output);
             free(master_keys);
+            free(tweak_T2s);
             free(fixed_masks);
             return 1;
         }
@@ -651,6 +859,7 @@ int main(int argc, char** argv) {
                 free(gpu_top_entries);
                 fclose(output);
                 free(master_keys);
+                free(tweak_T2s);
                 free(fixed_masks);
                 return 1;
             }
@@ -664,6 +873,7 @@ int main(int argc, char** argv) {
         free(gpu_top_entries);
         fclose(output);
         free(master_keys);
+        free(tweak_T2s);
         free(fixed_masks);
         printf("wrote %s\n", options.csv_output_path);
         return 0;
@@ -677,6 +887,7 @@ int main(int argc, char** argv) {
                 beanie_sweep_bytes_to_gib((uint64_t)options.chunk_size * (uint64_t)spectrum_bytes),
                 strerror(errno));
         free(master_keys);
+        free(tweak_T2s);
         free(fixed_masks);
         return 1;
     }
@@ -691,6 +902,7 @@ int main(int argc, char** argv) {
                     strerror(errno));
             free(spectra);
             free(master_keys);
+            free(tweak_T2s);
             free(fixed_masks);
             return 1;
         }
@@ -706,6 +918,7 @@ int main(int argc, char** argv) {
             free(sum_squared);
             free(spectra);
             free(master_keys);
+            free(tweak_T2s);
             free(fixed_masks);
             return 1;
         }
@@ -718,6 +931,7 @@ int main(int argc, char** argv) {
         free(sum_squared);
         free(spectra);
         free(master_keys);
+        free(tweak_T2s);
         free(fixed_masks);
         return 1;
     }
@@ -731,6 +945,7 @@ int main(int argc, char** argv) {
         free(sum_squared);
         free(spectra);
         free(master_keys);
+        free(tweak_T2s);
         free(fixed_masks);
         return 1;
     }
@@ -748,12 +963,13 @@ int main(int argc, char** argv) {
         free(sum_squared);
         free(spectra);
         free(master_keys);
+        free(tweak_T2s);
         free(fixed_masks);
         return 1;
     }
 
     if (effective_key_count == 1u) {
-        if (!beanie_exact_init_key(&schedule, master_keys, options.rounds)) {
+        if (!beanie_cipher_ctx_init(&cipher_ctx, &options, master_keys, tweak_T2s)) {
             fprintf(stderr, "Error: unable to initialize the BEANIE key schedule.\n");
             fwht_destroy_context(ctx);
             fclose(output);
@@ -762,16 +978,15 @@ int main(int argc, char** argv) {
             free(sum_squared);
             free(spectra);
             free(master_keys);
+            free(tweak_T2s);
             free(fixed_masks);
             return 1;
         }
 
         if (options.use_codebook) {
-            if (options.mode == BEANIE_LINEAR_SWEEP_FIXED_INPUT_MASK) {
-                status = beanie_exact_build_inverse_codebook(&schedule, codebook, spectrum_length);
-            } else {
-                status = beanie_exact_build_forward_codebook(&schedule, codebook, spectrum_length);
-            }
+            status = beanie_cipher_ctx_build_codebook(&cipher_ctx,
+                                                      options.mode == BEANIE_LINEAR_SWEEP_FIXED_INPUT_MASK,
+                                                      codebook, spectrum_length);
             if (status != FWHT_SUCCESS) {
                 fprintf(stderr, "Error: codebook construction failed: %s.\n",
                         fwht_error_string(status));
@@ -782,6 +997,7 @@ int main(int argc, char** argv) {
                 free(sum_squared);
                 free(spectra);
                 free(master_keys);
+                free(tweak_T2s);
                 free(fixed_masks);
                 return 1;
             }
@@ -798,7 +1014,7 @@ int main(int argc, char** argv) {
                     chunk_start + 1u, chunk_start + current_chunk, selector_count);
 
             for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
-                status = beanie_linear_sweep_fill_spectrum(&schedule, &options,
+                status = beanie_linear_sweep_fill_spectrum(&cipher_ctx, &options,
                                                            fixed_masks[chunk_start + chunk_index],
                                                            codebook,
                                                            spectra + chunk_index * spectrum_length,
@@ -813,6 +1029,7 @@ int main(int argc, char** argv) {
                     free(sum_squared);
                     free(spectra);
                     free(master_keys);
+                    free(tweak_T2s);
                     free(fixed_masks);
                     return 1;
                 }
@@ -829,6 +1046,7 @@ int main(int argc, char** argv) {
                 free(sum_squared);
                 free(spectra);
                 free(master_keys);
+                free(tweak_T2s);
                 free(fixed_masks);
                 return 1;
             }
@@ -851,9 +1069,10 @@ int main(int argc, char** argv) {
 
             for (key_index = 0u; key_index < effective_key_count; ++key_index) {
                 const uint8_t* mk = master_keys + key_index * BEANIE_EXACT_KEY_BYTES;
+                const uint8_t* t2 = tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES;
                 size_t chunk_index;
 
-                if (!beanie_exact_init_key(&schedule, mk, options.rounds)) {
+                if (!beanie_cipher_ctx_init(&cipher_ctx, &options, mk, t2)) {
                     fprintf(stderr, "Error: unable to initialize the BEANIE key schedule.\n");
                     fwht_destroy_context(ctx);
                     fclose(output);
@@ -862,18 +1081,15 @@ int main(int argc, char** argv) {
                     free(sum_squared);
                     free(spectra);
                     free(master_keys);
+                    free(tweak_T2s);
                     free(fixed_masks);
                     return 1;
                 }
 
                 if (options.use_codebook) {
-                    if (options.mode == BEANIE_LINEAR_SWEEP_FIXED_INPUT_MASK) {
-                        status = beanie_exact_build_inverse_codebook(&schedule, codebook,
-                                                                      spectrum_length);
-                    } else {
-                        status = beanie_exact_build_forward_codebook(&schedule, codebook,
-                                                                      spectrum_length);
-                    }
+                    status = beanie_cipher_ctx_build_codebook(
+                        &cipher_ctx, options.mode == BEANIE_LINEAR_SWEEP_FIXED_INPUT_MASK,
+                        codebook, spectrum_length);
                     if (status != FWHT_SUCCESS) {
                         fprintf(stderr, "Error: codebook construction failed: %s.\n",
                                 fwht_error_string(status));
@@ -884,6 +1100,7 @@ int main(int argc, char** argv) {
                         free(sum_squared);
                         free(spectra);
                         free(master_keys);
+                        free(tweak_T2s);
                         free(fixed_masks);
                         return 1;
                     }
@@ -891,7 +1108,7 @@ int main(int argc, char** argv) {
 
                 for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
                     status = beanie_linear_sweep_fill_spectrum(
-                        &schedule, &options,
+                        &cipher_ctx, &options,
                         fixed_masks[chunk_start + chunk_index],
                         codebook,
                         spectra + chunk_index * spectrum_length,
@@ -906,6 +1123,7 @@ int main(int argc, char** argv) {
                         free(sum_squared);
                         free(spectra);
                         free(master_keys);
+                        free(tweak_T2s);
                         free(fixed_masks);
                         return 1;
                     }
@@ -923,6 +1141,7 @@ int main(int argc, char** argv) {
                     free(sum_squared);
                     free(spectra);
                     free(master_keys);
+                    free(tweak_T2s);
                     free(fixed_masks);
                     return 1;
                 }
@@ -955,6 +1174,7 @@ int main(int argc, char** argv) {
     free(sum_squared);
     free(spectra);
     free(master_keys);
+    free(tweak_T2s);
     free(fixed_masks);
     printf("wrote %s\n", options.csv_output_path);
     return 0;

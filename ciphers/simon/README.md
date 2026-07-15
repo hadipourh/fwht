@@ -7,7 +7,7 @@ Files:
 - `simon32_exact.h`: public API
 - `simon32_exact.c`: exact linear and differential-linear core
 - `test_simon32_exact.c`: self-test
-- `simon32_linear_sweep.py`: sweep fixed input masks, fixed output masks, or one selected side
+- `simon32_linear_sweep.py`: sweep fixed input and output masks
 - `simon32_dl_sweep.py`: sweep fixed input differences
 
 ## Cipher
@@ -150,23 +150,10 @@ python3 ciphers/simon/simon32_linear_sweep.py \
   --output-dir ./build/simon_runs
 ```
 
-By default this runs both the fixed-input-mask sweep and the fixed-output-mask sweep.
 Each CSV row is one top result for one fixed mask. This writes:
 
 - `simon32_5r_key_1918111009080100_linear_fixed_input_masks_top5.csv`
 - `simon32_5r_key_1918111009080100_linear_fixed_output_masks_top5.csv`
-
-If you only want one side, add `--fixed-side input` or `--fixed-side output`.
-For example, this runs only the fixed-output-mask sweep:
-
-```bash
-python3 ciphers/simon/simon32_linear_sweep.py \
-  --rounds 5 \
-  --key 0x1918111009080100 \
-  --fixed-side output \
-  --chunk-size 2 \
-  --output-dir ./build/simon_runs
-```
 
 Many-key linear sweep:
 
@@ -179,7 +166,7 @@ python3 ciphers/simon/simon32_linear_sweep.py \
   --output-dir ./build/simon_runs
 ```
 
-This uses the same random key sample for every fixed mask in the sweep. By default it writes both:
+This uses the same random key sample for every fixed mask in the sweep. It writes:
 
 - `simon32_5r_256keys_seed_0000000000001234_linear_fixed_input_masks_top5.csv`
 - `simon32_5r_256keys_seed_0000000000001234_linear_fixed_output_masks_top5.csv`

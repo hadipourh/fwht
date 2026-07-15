@@ -75,11 +75,17 @@ typedef struct {
     unsigned int rounds;
     uint8_t key_K[16];
     uint8_t key_T[16];
+    uint8_t key_T2[16];
     uint64_t seed;
     uint32_t difference;
     uint32_t output_mask;
     size_t top_k;
     size_t key_count;
+    /* U-shape attacker model (beanie_cipher.pdf): U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)).
+       Enabled when any of --key-T2/--rounds-r1/--rounds-r2 is given; otherwise
+       this tool behaves exactly as before (plain single-schedule analysis). */
+    unsigned int rounds_r1;
+    unsigned int rounds_r2;
     fwht_backend_t backend;
     int num_threads;
     beanie_dl_mode_t mode;
@@ -94,9 +100,21 @@ typedef struct {
     bool dry_run;
     bool allow_any_difference;
     bool verbose;
+    bool key_T2_is_set;
+    bool rounds_r1_is_set;
+    bool rounds_r2_is_set;
+    bool ushape_mode;
     const char* csv_out_path;
     bool csv_out_is_set;
 } beanie_dl_options_t;
+
+/* Wraps either a plain single-key schedule or a U-shape schedule pair so the
+   rest of the tool can stay agnostic to which mode is active. */
+typedef struct {
+    bool is_ushape;
+    beanie_exact_key_t single;
+    beanie_exact_ushape_key_t ushape;
+} beanie_cipher_ctx_t;
 
 typedef struct {
     uint32_t mask;
@@ -111,10 +129,15 @@ static void print_usage(const char* program) {
             " | --input-difference <hex32> --output-mask <hex32>) [options]\n"
             "\n"
             "Options:\n"
-            "  --rounds <n>                 Number of BEANIE rounds (3-9).\n"
+            "  --rounds <n>                 Number of BEANIE rounds (3-9). Default R1/R2 in U-shape mode.\n"
             "  --key-K <hex128>             128-bit cipher key K in hexadecimal (32 hex chars).\n"
-            "  --key-T <hex128>             128-bit tweak T in hexadecimal (32 hex chars).\n"
+            "  --key-T <hex128>             128-bit tweak T1 in hexadecimal (32 hex chars).\n"
+            "  --key-T2 <hex128>            U-shape mode: second tweak T2 (defaults to --key-T).\n"
+            "                               Only valid together with --key-K/--key-T.\n"
+            "  --rounds-r1 <n>              U-shape mode: forward round count R1 (defaults to --rounds).\n"
+            "  --rounds-r2 <n>              U-shape mode: backward round count R2 (defaults to --rounds).\n"
             "  --num-keys <n>               Use n uniformly random (K, T) pairs and report RMS.\n"
+            "                               In U-shape mode, T2 is independently sampled per key.\n"
             "  --seed <u64>                 Seed for the random master-key generator.\n"
             "  --input-difference <hex32>   Fix one input difference and compute all output-mask coefficients.\n"
             "  --output-difference <hex32>  Fix one output difference and compute all input-mask coefficients.\n"
@@ -137,12 +160,17 @@ static void print_usage(const char* program) {
             "  Multi-key RMS mode needs one more 2^32 double accumulator (~32 GiB).\n"
             "  Without --force the tool only reports the plan and exits safely.\n"
             "  Pinned-pair mode (--input-difference + --output-mask) skips the spectrum but iterates 2^32 values.\n"
+            "  U-shape mode (beanie_cipher.pdf): giving --key-T2 and/or --rounds-r1/--rounds-r2 analyzes\n"
+            "  U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)) instead of a plain R-round encryption/decryption.\n"
+            "  U-shape pinned-pair mode (--input-difference + --output-mask) does not support --backend gpu.\n"
             "\n"
             "Examples:\n"
             "  %s --rounds 5 --key-K 0x0000...0000 --key-T 0x0000...0000 --input-difference 0x00000001 --dry-run\n"
             "  %s --rounds 5 --num-keys 8 --seed 0x1234 --input-difference 0x00000001 --top 8 --dry-run\n"
-            "  %s --rounds 5 --key-K 0x0000...0000 --key-T 0x0000...0000 --input-difference 0x00000001 --output-mask 0x00000001\n",
-            program, program, program, program);
+            "  %s --rounds 5 --key-K 0x0000...0000 --key-T 0x0000...0000 --input-difference 0x00000001 --output-mask 0x00000001\n"
+            "  %s --rounds-r1 3 --rounds-r2 4 --key-K 0x00...00 --key-T 0x00...00 --key-T2 0x11...11"
+            " --input-difference 0x00000001 --dry-run\n",
+            program, program, program, program, program);
 }
 
 static int parse_hex_nibble(char c) {
@@ -254,6 +282,106 @@ static void generate_random_key(uint64_t* state, uint8_t out_key[BEANIE_EXACT_KE
     }
 }
 
+/* Draws one 16-byte tweak from the same splitmix64 stream used for master
+   keys, so U-shape random multi-key mode gets an independent, reproducible T2. */
+static void generate_random_tweak(uint64_t* state, uint8_t out_tweak[BEANIE_EXACT_TWEAKEY_HALF_BYTES]) {
+    int i;
+    for (i = 0; i < 2; ++i) {
+        const uint64_t v = splitmix64_next(state);
+        out_tweak[i * 8 + 0] = (uint8_t)(v >> 56);
+        out_tweak[i * 8 + 1] = (uint8_t)(v >> 48);
+        out_tweak[i * 8 + 2] = (uint8_t)(v >> 40);
+        out_tweak[i * 8 + 3] = (uint8_t)(v >> 32);
+        out_tweak[i * 8 + 4] = (uint8_t)(v >> 24);
+        out_tweak[i * 8 + 5] = (uint8_t)(v >> 16);
+        out_tweak[i * 8 + 6] = (uint8_t)(v >>  8);
+        out_tweak[i * 8 + 7] = (uint8_t)(v      );
+    }
+}
+
+/* Resolves T2 for one key sample: fixed-key mode uses --key-T2 (or T1 if not
+   given), random mode draws an independent tweak from the RNG stream. */
+static void resolve_tweak_T2(const beanie_dl_options_t* options,
+                             const uint8_t master_key[BEANIE_EXACT_KEY_BYTES],
+                             uint64_t* random_state,
+                             uint8_t out_tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES]) {
+    if (options->key_is_set) {
+        memcpy(out_tweak_T2,
+               options->key_T2_is_set ? options->key_T2 : options->key_T,
+               BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+    } else {
+        (void)master_key;
+        generate_random_tweak(random_state, out_tweak_T2);
+    }
+}
+
+static int cipher_ctx_init(beanie_cipher_ctx_t* ctx,
+                            const beanie_dl_options_t* options,
+                            const uint8_t master_key[BEANIE_EXACT_KEY_BYTES],
+                            const uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES]) {
+    if (!options->ushape_mode) {
+        ctx->is_ushape = false;
+        return beanie_exact_init_key(&ctx->single, master_key, options->rounds);
+    }
+    ctx->is_ushape = true;
+    return beanie_exact_ushape_init_key(&ctx->ushape,
+                                       master_key,
+                                       master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                                       tweak_T2,
+                                       options->rounds_r1,
+                                       options->rounds_r2);
+}
+
+static uint32_t cipher_ctx_apply_forward(const beanie_cipher_ctx_t* ctx, uint32_t plaintext) {
+    return ctx->is_ushape
+        ? beanie_exact_ushape_apply(&ctx->ushape, plaintext)
+        : beanie_exact_encrypt_block(&ctx->single, plaintext);
+}
+
+static fwht_status_t cipher_ctx_build_codebook(const beanie_cipher_ctx_t* ctx,
+                                               bool inverse,
+                                               uint32_t* codebook,
+                                               size_t codebook_length) {
+    if (ctx->is_ushape) {
+        beanie_exact_ushape_key_t schedule = ctx->ushape;
+        if (inverse) beanie_exact_ushape_invert(&schedule, &schedule);
+        return beanie_exact_ushape_build_codebook(&schedule, codebook, codebook_length);
+    }
+    return inverse
+        ? beanie_exact_build_inverse_codebook(&ctx->single, codebook, codebook_length)
+        : beanie_exact_build_forward_codebook(&ctx->single, codebook, codebook_length);
+}
+
+static fwht_status_t cipher_ctx_dl_output_spectrum_from_input_difference(const beanie_cipher_ctx_t* ctx,
+                                                                          uint32_t input_difference,
+                                                                          const uint32_t* forward_codebook,
+                                                                          fwht_context_t* fwht_ctx,
+                                                                          double* spectrum,
+                                                                          size_t spectrum_length) {
+    if (ctx->is_ushape) {
+        return beanie_exact_ushape_dl_spectrum(&ctx->ushape, input_difference, forward_codebook,
+                                               fwht_ctx, spectrum, spectrum_length);
+    }
+    return beanie_exact_dl_output_spectrum_from_input_difference(&ctx->single, input_difference, forward_codebook,
+                                                                  fwht_ctx, spectrum, spectrum_length);
+}
+
+static fwht_status_t cipher_ctx_dl_input_spectrum_from_output_difference(const beanie_cipher_ctx_t* ctx,
+                                                                          uint32_t output_difference,
+                                                                          const uint32_t* inverse_codebook,
+                                                                          fwht_context_t* fwht_ctx,
+                                                                          double* spectrum,
+                                                                          size_t spectrum_length) {
+    if (ctx->is_ushape) {
+        beanie_exact_ushape_key_t inverted;
+        beanie_exact_ushape_invert(&ctx->ushape, &inverted);
+        return beanie_exact_ushape_dl_spectrum(&inverted, output_difference, inverse_codebook,
+                                               fwht_ctx, spectrum, spectrum_length);
+    }
+    return beanie_exact_dl_input_spectrum_from_output_difference(&ctx->single, output_difference, inverse_codebook,
+                                                                  fwht_ctx, spectrum, spectrum_length);
+}
+
 static int prepare_random_key_seed(beanie_dl_options_t* options) {
     if (options == NULL || !options->key_count_is_set) return 1;
     if (options->seed_is_set) return 1;
@@ -304,22 +432,37 @@ static const char* difference_label(beanie_dl_mode_t mode) {
     return (mode == BEANIE_DL_FIXED_INPUT_DIFFERENCE) ? "input difference" : "output difference";
 }
 
+static void print_plan_ushape(const beanie_dl_options_t* options) {
+    char t2_buf[36];
+    if (!options->ushape_mode) return;
+    printf("  U-shape mode: U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P))\n");
+    printf("    R1 (forward/encrypt): %u\n", options->rounds_r1);
+    printf("    R2 (backward/decrypt): %u\n", options->rounds_r2);
+    if (options->key_is_set) {
+        format_u128_hex(options->key_T2_is_set ? options->key_T2 : options->key_T, t2_buf, sizeof(t2_buf));
+        printf("    key-T2: %s\n", t2_buf);
+    } else {
+        printf("    key-T2: independently sampled per key\n");
+    }
+}
+
 static void print_plan_pinned(const beanie_dl_options_t* options) {
     char k_buf[36], t_buf[36];
     printf("BEANIE exact differential-linear analysis (pinned pair)\n");
     printf("  input difference: 0x%08" PRIx32 "\n", options->difference);
     printf("  output mask:      0x%08" PRIx32 "\n", options->output_mask);
-    printf("  rounds: %u\n", options->rounds);
+    if (!options->ushape_mode) printf("  rounds: %u\n", options->rounds);
     if (options->key_is_set) {
         format_u128_hex(options->key_K, k_buf, sizeof(k_buf));
         format_u128_hex(options->key_T, t_buf, sizeof(t_buf));
         printf("  key-K: %s\n", k_buf);
-        printf("  key-T: %s\n", t_buf);
+        printf("  key-T1: %s\n", t_buf);
     } else {
         printf("  master keys: %zu uniformly random (K, T) pairs\n", options->key_count);
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
         if (options->key_count > 1u) printf("  aggregation: RMS over keys\n");
     }
+    print_plan_ushape(options);
     printf("  memory: O(1) - no spectrum buffer, no FWHT (but iterates 2^32 values per key)\n");
 }
 
@@ -334,17 +477,18 @@ static void print_plan(const beanie_dl_options_t* options,
 
     printf("BEANIE exact differential-linear analysis\n");
     printf("  mode: %s\n", mode_name(options->mode));
-    printf("  rounds: %u\n", options->rounds);
+    if (!options->ushape_mode) printf("  rounds: %u\n", options->rounds);
     if (options->key_is_set) {
         format_u128_hex(options->key_K, k_buf, sizeof(k_buf));
         format_u128_hex(options->key_T, t_buf, sizeof(t_buf));
         printf("  key-K: %s\n", k_buf);
-        printf("  key-T: %s\n", t_buf);
+        printf("  key-T1: %s\n", t_buf);
     } else {
         printf("  master keys: %zu uniformly random (K, T) pairs\n", options->key_count);
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
         if (options->key_count > 1u) printf("  aggregation: RMS over keys\n");
     }
+    print_plan_ushape(options);
     printf("  %s: 0x%08" PRIx32 "\n", difference_label(options->mode), options->difference);
     printf("  spectrum memory: %.2f GiB\n", bytes_to_gib((uint64_t)spectrum_bytes));
     if (accumulator_bytes != 0u) {
@@ -404,7 +548,7 @@ static uint64_t pinned_dl_expand_zero_bit(uint64_t compressed_value, unsigned in
     return lower | (upper << 1u);
 }
 
-static double compute_pinned_dl_coefficient(const beanie_exact_key_t* schedule,
+static double compute_pinned_dl_coefficient(const beanie_cipher_ctx_t* ctx,
                                              uint32_t input_difference,
                                              uint32_t output_mask) {
     long long accum = 0;
@@ -422,8 +566,8 @@ static double compute_pinned_dl_coefficient(const beanie_exact_key_t* schedule,
     for (pair_index = 0; pair_index < pair_count; ++pair_index) {
         const uint64_t pt0 = pinned_dl_expand_zero_bit((uint64_t)pair_index, split_bit);
         const uint64_t pt1 = pt0 ^ (uint64_t)input_difference;
-        const uint32_t ct0 = beanie_exact_encrypt_block(schedule, (uint32_t)pt0);
-        const uint32_t ct1 = beanie_exact_encrypt_block(schedule, (uint32_t)pt1);
+        const uint32_t ct0 = cipher_ctx_apply_forward(ctx, (uint32_t)pt0);
+        const uint32_t ct1 = cipher_ctx_apply_forward(ctx, (uint32_t)pt1);
         const uint32_t deriv = ct0 ^ ct1;
         const unsigned int bit = beanie_exact_hamming_weight(deriv & output_mask) & 1u;
         /* Each unordered pair {x, x^delta} appears twice in the full 2^32 sum. */
@@ -588,6 +732,30 @@ static int parse_options(int argc, char** argv, beanie_dl_options_t* options) {
             key_T_is_set = true;
             continue;
         }
+        if (strcmp(arg, "--key-T2") == 0) {
+            if (++index >= argc || !parse_u128_hex(argv[index], options->key_T2)) {
+                fprintf(stderr, "Error: --key-T2 expects a 128-bit hexadecimal value.\n");
+                return -1;
+            }
+            options->key_T2_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--rounds-r1") == 0) {
+            if (++index >= argc || !parse_rounds(argv[index], &options->rounds_r1)) {
+                fprintf(stderr, "Error: --rounds-r1 expects an integer in [3, 9].\n");
+                return -1;
+            }
+            options->rounds_r1_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--rounds-r2") == 0) {
+            if (++index >= argc || !parse_rounds(argv[index], &options->rounds_r2)) {
+                fprintf(stderr, "Error: --rounds-r2 expects an integer in [3, 9].\n");
+                return -1;
+            }
+            options->rounds_r2_is_set = true;
+            continue;
+        }
         if (strcmp(arg, "--num-keys") == 0) {
             if (++index >= argc || !parse_unsigned_size(argv[index], &options->key_count)
                     || options->key_count == 0u) {
@@ -704,20 +872,55 @@ static int parse_options(int argc, char** argv, beanie_dl_options_t* options) {
         fprintf(stderr, "Error: --seed is only valid together with --num-keys.\n");
         return -1;
     }
+    if (options->key_T2_is_set && !options->key_is_set) {
+        fprintf(stderr, "Error: --key-T2 is only valid together with --key-K and --key-T.\n");
+        return -1;
+    }
     if (!options->mode_is_set) {
         fprintf(stderr, "Error: choose exactly one of --input-difference or --output-difference.\n");
         return -1;
     }
-    if (!beanie_exact_rounds_supported(options->rounds)) {
-        fprintf(stderr, "Error: --rounds must be in [1, 5].\n");
-        return -1;
+
+    /* --rounds is the shared default for R1/R2 in U-shape mode; it is only
+       mandatory on its own when the corresponding --rounds-rN was not given. */
+    options->ushape_mode = options->key_T2_is_set || options->rounds_r1_is_set || options->rounds_r2_is_set;
+    if (options->ushape_mode) {
+        if (!options->rounds_r1_is_set) options->rounds_r1 = options->rounds;
+        if (!options->rounds_r2_is_set) options->rounds_r2 = options->rounds;
+        if (!beanie_exact_rounds_supported(options->rounds_r1)) {
+            fprintf(stderr, "Error: --rounds-r1 (or --rounds as its fallback) must be in [3, 9].\n");
+            return -1;
+        }
+        if (!beanie_exact_rounds_supported(options->rounds_r2)) {
+            fprintf(stderr, "Error: --rounds-r2 (or --rounds as its fallback) must be in [3, 9].\n");
+            return -1;
+        }
+    } else {
+        if (!beanie_exact_rounds_supported(options->rounds)) {
+            fprintf(stderr, "Error: --rounds must be in [3, 9].\n");
+            return -1;
+        }
+        options->rounds_r1 = options->rounds;
+        options->rounds_r2 = options->rounds;
     }
+
     if (options->backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) {
         fprintf(stderr, "Error: --backend openmp requested but the OpenMP backend is unavailable.\n");
         return -1;
     }
     if (options->backend == FWHT_BACKEND_GPU && !fwht_has_gpu()) {
         fprintf(stderr, "Error: --backend gpu requested but the GPU backend is unavailable.\n");
+        return -1;
+    }
+    if (options->ushape_mode && options->output_mask_is_set &&
+        (options->backend == FWHT_BACKEND_GPU ||
+         (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
+        /* Only the pinned-pair path dispatches to the beanie-specific GPU
+           kernel (single-schedule only); the main spectrum path only uses
+           the backend for the generic WHT transform, which is ushape-agnostic. */
+        fprintf(stderr,
+                "Error: U-shape pinned-pair mode does not support the GPU backend; "
+                "pass --backend cpu or --backend openmp.\n");
         return -1;
     }
     if (!options->allow_any_difference &&
@@ -795,6 +998,9 @@ static void print_pinned_dl_distribution(const double* values, size_t count, dou
     }
 }
 
+/* keys stride: BEANIE_EXACT_KEY_BYTES (K||T1) + BEANIE_EXACT_TWEAKEY_HALF_BYTES (T2, ushape only). */
+#define PINNED_DL_KEY_STRIDE (BEANIE_EXACT_KEY_BYTES + BEANIE_EXACT_TWEAKEY_HALF_BYTES)
+
 static void write_pinned_dl_csv(const char* path,
                                  const beanie_dl_options_t* options,
                                  const uint8_t* keys,
@@ -802,26 +1008,36 @@ static void write_pinned_dl_csv(const char* path,
                                  size_t count) {
     size_t i;
     FILE* f = fopen(path, "w");
-    char k_buf[36], t_buf[36];
+    char k_buf[36], t_buf[36], t2_buf[36];
 
     if (f == NULL) {
         fprintf(stderr, "Warning: cannot write CSV to '%s': %s\n", path, strerror(errno));
         return;
     }
-    fprintf(f, "# type=DL rounds=%u input_difference=0x%08" PRIx32
+    fprintf(f, "# type=DL rounds=%u rounds_r1=%u rounds_r2=%u ushape=%d input_difference=0x%08" PRIx32
                " output_mask=0x%08" PRIx32 " seed=0x%016" PRIx64 " keys=%zu\n",
-            options->rounds, options->difference, options->output_mask, options->seed, count);
-    fprintf(f, "key_index,key_K_hex,key_T_hex,value\n");
+            options->rounds, options->rounds_r1, options->rounds_r2, options->ushape_mode ? 1 : 0,
+            options->difference, options->output_mask, options->seed, count);
+    fprintf(f, "key_index,key_K_hex,key_T_hex,value,key_T2_hex\n");
     for (i = 0u; i < count; ++i) {
-        const uint8_t* k = keys ? (keys + i * BEANIE_EXACT_KEY_BYTES) : NULL;
+        /* GPU path stores plain BEANIE_EXACT_KEY_BYTES-stride keys (ushape mode never
+           reaches the GPU path); the CPU path uses PINNED_DL_KEY_STRIDE. */
+        const size_t stride = options->ushape_mode ? PINNED_DL_KEY_STRIDE : BEANIE_EXACT_KEY_BYTES;
+        const uint8_t* k = keys ? (keys + i * stride) : NULL;
         if (k) {
             format_u128_hex(k,      k_buf, sizeof(k_buf));
             format_u128_hex(k + 16, t_buf, sizeof(t_buf));
+            if (options->ushape_mode) {
+                format_u128_hex(k + BEANIE_EXACT_KEY_BYTES, t2_buf, sizeof(t2_buf));
+            } else {
+                strncpy(t2_buf, "", sizeof(t2_buf));
+            }
         } else {
             strncpy(k_buf, "0x00000000000000000000000000000000", sizeof(k_buf));
             strncpy(t_buf, "0x00000000000000000000000000000000", sizeof(t_buf));
+            strncpy(t2_buf, "", sizeof(t2_buf));
         }
-        fprintf(f, "%zu,%s,%s,%.17g\n", i, k_buf, t_buf, values[i]);
+        fprintf(f, "%zu,%s,%s,%.17g,%s\n", i, k_buf, t_buf, values[i], t2_buf);
     }
     fclose(f);
     {
@@ -949,7 +1165,7 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
         uint8_t* keys_buf = NULL;
 
         if (save_csv) {
-            keys_buf = (uint8_t*)malloc(effective_key_count * BEANIE_EXACT_KEY_BYTES);
+            keys_buf = (uint8_t*)malloc(effective_key_count * PINNED_DL_KEY_STRIDE);
             if (keys_buf == NULL) {
                 fprintf(stderr, "Error: unable to allocate per-key keys buffer.\n");
                 free(values);
@@ -963,7 +1179,8 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
             double sum_sq = 0.0;
             for (key_index = 0u; key_index < effective_key_count; ++key_index) {
                 uint8_t master_key[BEANIE_EXACT_KEY_BYTES];
-                beanie_exact_key_t schedule;
+                uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES];
+                beanie_cipher_ctx_t ctx;
                 double coeff;
 
                 if (options->key_is_set) {
@@ -971,6 +1188,9 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
                     memcpy(master_key + 16, options->key_T, 16u);
                 } else {
                     generate_random_key(&random_state, master_key);
+                }
+                if (options->ushape_mode) {
+                    resolve_tweak_T2(options, master_key, &random_state, tweak_T2);
                 }
 
                 if (effective_key_count > 1u) {
@@ -980,19 +1200,23 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
                     fflush(stderr);
                 }
 
-                if (!beanie_exact_init_key(&schedule, master_key, options->rounds)) {
+                if (!cipher_ctx_init(&ctx, options, master_key, tweak_T2)) {
                     fprintf(stderr, "\nError: unable to initialize the BEANIE key schedule.\n");
                     free(keys_buf);
                     free(values);
                     return 1;
                 }
 
-                coeff = compute_pinned_dl_coefficient(&schedule,
+                coeff = compute_pinned_dl_coefficient(&ctx,
                                                        options->difference,
                                                        options->output_mask);
                 if (keys_buf != NULL) {
-                    memcpy(keys_buf + key_index * BEANIE_EXACT_KEY_BYTES, master_key,
+                    memcpy(keys_buf + key_index * PINNED_DL_KEY_STRIDE, master_key,
                            BEANIE_EXACT_KEY_BYTES);
+                    if (options->ushape_mode) {
+                        memcpy(keys_buf + key_index * PINNED_DL_KEY_STRIDE + BEANIE_EXACT_KEY_BYTES,
+                               tweak_T2, BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+                    }
                 }
                 if (values != NULL) values[key_index] = coeff;
 
@@ -1048,7 +1272,7 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
 
 int main(int argc, char** argv) {
     beanie_dl_options_t options;
-    beanie_exact_key_t schedule;
+    beanie_cipher_ctx_t cipher_ctx;
     fwht_context_t* ctx = NULL;
     fwht_config_t config;
     fwht_status_t status;
@@ -1156,6 +1380,7 @@ int main(int argc, char** argv) {
 
     for (key_index = 0u; key_index < effective_key_count; ++key_index) {
         uint8_t master_key[BEANIE_EXACT_KEY_BYTES];
+        uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES];
 
         if (options.key_is_set) {
             memcpy(master_key,      options.key_K, 16u);
@@ -1163,8 +1388,11 @@ int main(int argc, char** argv) {
         } else {
             generate_random_key(&random_state, master_key);
         }
+        if (options.ushape_mode) {
+            resolve_tweak_T2(&options, master_key, &random_state, tweak_T2);
+        }
 
-        if (!beanie_exact_init_key(&schedule, master_key, options.rounds)) {
+        if (!cipher_ctx_init(&cipher_ctx, &options, master_key, tweak_T2)) {
             fprintf(stderr, "Error: unable to initialize the BEANIE key schedule.\n");
             fwht_destroy_context(ctx);
             free(codebook); free(sum_squared); free(spectrum);
@@ -1172,11 +1400,9 @@ int main(int argc, char** argv) {
         }
 
         if (options.use_codebook) {
-            if (options.mode == BEANIE_DL_FIXED_INPUT_DIFFERENCE) {
-                status = beanie_exact_build_forward_codebook(&schedule, codebook, spectrum_length);
-            } else {
-                status = beanie_exact_build_inverse_codebook(&schedule, codebook, spectrum_length);
-            }
+            status = cipher_ctx_build_codebook(&cipher_ctx,
+                                               options.mode != BEANIE_DL_FIXED_INPUT_DIFFERENCE,
+                                               codebook, spectrum_length);
             if (status != FWHT_SUCCESS) {
                 fprintf(stderr, "Error: codebook construction failed: %s.\n",
                         fwht_error_string(status));
@@ -1187,19 +1413,19 @@ int main(int argc, char** argv) {
         }
 
         if (options.mode == BEANIE_DL_FIXED_INPUT_DIFFERENCE) {
-            status = beanie_exact_dl_output_spectrum_from_input_difference(&schedule,
-                                                                            options.difference,
-                                                                            codebook,
-                                                                            ctx,
-                                                                            spectrum,
-                                                                            spectrum_length);
+            status = cipher_ctx_dl_output_spectrum_from_input_difference(&cipher_ctx,
+                                                                         options.difference,
+                                                                         codebook,
+                                                                         ctx,
+                                                                         spectrum,
+                                                                         spectrum_length);
         } else {
-            status = beanie_exact_dl_input_spectrum_from_output_difference(&schedule,
-                                                                            options.difference,
-                                                                            codebook,
-                                                                            ctx,
-                                                                            spectrum,
-                                                                            spectrum_length);
+            status = cipher_ctx_dl_input_spectrum_from_output_difference(&cipher_ctx,
+                                                                         options.difference,
+                                                                         codebook,
+                                                                         ctx,
+                                                                         spectrum,
+                                                                         spectrum_length);
         }
         if (status != FWHT_SUCCESS) {
             fprintf(stderr, "Error: differential-linear analysis failed: %s.\n",
