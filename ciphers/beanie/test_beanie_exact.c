@@ -143,6 +143,117 @@ int main(void) {
         }
     }
 
+    /* U-shape attacker model: U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)). */
+    {
+        static const uint8_t kZeroTweak[BEANIE_EXACT_TWEAKEY_HALF_BYTES] = {0};
+        const uint8_t* key_K = kReferenceKey;
+        const uint8_t* tweak_T1 = kReferenceKey + BEANIE_EXACT_TWEAKEY_HALF_BYTES;
+        beanie_exact_ushape_key_t ushape;
+
+        /* Same tweak on both branches must cancel out: decrypting an
+           encryption performed with an identical schedule is the identity. */
+        if (!check_true("ushape init (T1 == T2)",
+                        beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, tweak_T1, 6u, 6u))) {
+            return 1;
+        }
+        if (!check_equal_u32("ushape identity when T1 == T2, R1 == R2",
+                             beanie_exact_ushape_apply(&ushape, tv2_plaintext),
+                             tv2_plaintext)) {
+            return 1;
+        }
+
+        /* Distinct tweaks, equal round counts: the midpoint (the
+           intermediate ciphertext C' the U-shape attacker never observes
+           directly) must equal the plain TV2 encryption, and the final
+           output must match manually composing the two single-key
+           primitives. */
+        if (!check_true("ushape init (T1 != T2, R1 == R2)",
+                        beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, kZeroTweak, 6u, 6u))) {
+            return 1;
+        }
+        if (!check_equal_u32("ushape midpoint matches single-key encrypt",
+                             beanie_exact_ushape_midpoint(&ushape, tv2_plaintext),
+                             tv2_ciphertext)) {
+            return 1;
+        }
+        {
+            beanie_exact_key_t sched_fwd;
+            beanie_exact_key_t sched_bwd;
+            uint32_t expected;
+
+            if (!beanie_exact_init_key_kt(&sched_fwd, key_K, tweak_T1, 6u) ||
+                !beanie_exact_init_key_kt(&sched_bwd, key_K, kZeroTweak, 6u)) {
+                return 1;
+            }
+            expected = beanie_exact_decrypt_block(&sched_bwd,
+                                                  beanie_exact_encrypt_block(&sched_fwd, tv2_plaintext));
+            if (!check_equal_u32("ushape apply matches manual composition (R1 == R2)",
+                                 beanie_exact_ushape_apply(&ushape, tv2_plaintext),
+                                 expected)) {
+                return 1;
+            }
+        }
+
+        /* Distinct tweaks and distinct round counts (R1 != R2). */
+        if (!check_true("ushape init (T1 != T2, R1 != R2)",
+                        beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, kZeroTweak, 5u, 7u))) {
+            return 1;
+        }
+        {
+            beanie_exact_key_t sched_fwd;
+            beanie_exact_key_t sched_bwd;
+            uint32_t expected;
+
+            if (!beanie_exact_init_key_kt(&sched_fwd, key_K, tweak_T1, 5u) ||
+                !beanie_exact_init_key_kt(&sched_bwd, key_K, kZeroTweak, 7u)) {
+                return 1;
+            }
+            expected = beanie_exact_decrypt_block(&sched_bwd,
+                                                  beanie_exact_encrypt_block(&sched_fwd, tv2_plaintext));
+            if (!check_equal_u32("ushape apply matches manual composition (R1 != R2)",
+                                 beanie_exact_ushape_apply(&ushape, tv2_plaintext),
+                                 expected)) {
+                return 1;
+            }
+        }
+
+        /* beanie_exact_ushape_invert() must produce the functional inverse:
+           applying it to U(P) must recover P, both via a separate output
+           struct and via in-place (aliased) inversion. */
+        {
+            beanie_exact_ushape_key_t inverted;
+            beanie_exact_ushape_key_t aliased;
+            const uint32_t mid_ct = beanie_exact_ushape_apply(&ushape, tv2_plaintext);
+
+            beanie_exact_ushape_invert(&ushape, &inverted);
+            if (!check_equal_u32("ushape invert (separate struct) recovers plaintext",
+                                 beanie_exact_ushape_apply(&inverted, mid_ct),
+                                 tv2_plaintext)) {
+                return 1;
+            }
+
+            aliased = ushape;
+            beanie_exact_ushape_invert(&aliased, &aliased);
+            if (!check_equal_u32("ushape invert (in-place/aliased) recovers plaintext",
+                                 beanie_exact_ushape_apply(&aliased, mid_ct),
+                                 tv2_plaintext)) {
+                return 1;
+            }
+        }
+
+        /* Out-of-range round counts on either branch must be rejected. */
+        if (!check_true("ushape rejects invalid R1",
+                        !beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, kZeroTweak,
+                                                      BEANIE_EXACT_MAX_ROUNDS + 1u, 6u))) {
+            return 1;
+        }
+        if (!check_true("ushape rejects invalid R2",
+                        !beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, kZeroTweak,
+                                                      6u, BEANIE_EXACT_MIN_ROUNDS - 1u))) {
+            return 1;
+        }
+    }
+
     /* Hamming-weight selector enumeration. */
     selector_count = beanie_exact_enumerate_hamming_weight_one_two(selectors, 528u);
     if (!check_true("selector count", selector_count == beanie_exact_hamming_weight_one_two_count())) {

@@ -398,6 +398,66 @@ uint32_t beanie_exact_decrypt_block(const beanie_exact_key_t* schedule, uint32_t
     return beanie_exact_decrypt_with_keys(schedule->round_keys, schedule->rounds, ciphertext);
 }
 
+static fwht_status_t beanie_exact_ushape_validate_schedule(const beanie_exact_ushape_key_t* schedule) {
+    fwht_status_t status;
+
+    if (schedule == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = beanie_exact_validate_schedule(&schedule->forward);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return beanie_exact_validate_schedule(&schedule->backward);
+}
+
+int beanie_exact_ushape_init_key(beanie_exact_ushape_key_t* schedule,
+                                 const uint8_t key_K[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                 const uint8_t tweak_T1[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                 const uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                 unsigned int rounds_r1,
+                                 unsigned int rounds_r2) {
+    if (schedule == NULL) {
+        return 0;
+    }
+    if (!beanie_exact_init_key_kt(&schedule->forward, key_K, tweak_T1, rounds_r1)) {
+        return 0;
+    }
+    if (!beanie_exact_init_key_kt(&schedule->backward, key_K, tweak_T2, rounds_r2)) {
+        return 0;
+    }
+    return 1;
+}
+
+uint32_t beanie_exact_ushape_midpoint(const beanie_exact_ushape_key_t* schedule, uint32_t plaintext) {
+    if (schedule == NULL) {
+        return 0u;
+    }
+    return beanie_exact_encrypt_block(&schedule->forward, plaintext);
+}
+
+uint32_t beanie_exact_ushape_apply(const beanie_exact_ushape_key_t* schedule, uint32_t plaintext) {
+    if (schedule == NULL) {
+        return 0u;
+    }
+    return beanie_exact_decrypt_block(&schedule->backward, beanie_exact_encrypt_block(&schedule->forward, plaintext));
+}
+
+void beanie_exact_ushape_invert(const beanie_exact_ushape_key_t* schedule,
+                                beanie_exact_ushape_key_t* inverted) {
+    if (schedule == NULL || inverted == NULL) {
+        return;
+    }
+    if (inverted == schedule) {
+        const beanie_exact_key_t tmp = inverted->forward;
+        inverted->forward = inverted->backward;
+        inverted->backward = tmp;
+        return;
+    }
+    inverted->forward = schedule->backward;
+    inverted->backward = schedule->forward;
+}
+
 unsigned int beanie_exact_hamming_weight(uint32_t value) {
 #if defined(__GNUC__) || defined(__clang__)
     return (unsigned int)__builtin_popcount(value);
@@ -544,6 +604,153 @@ fwht_status_t beanie_exact_build_inverse_codebook(const beanie_exact_key_t* sche
         codebook[(size_t)value] = beanie_exact_decrypt_block(schedule, (uint32_t)(uint64_t)value);
     }
     return FWHT_SUCCESS;
+}
+
+fwht_status_t beanie_exact_ushape_build_codebook(const beanie_exact_ushape_key_t* schedule,
+                                                uint32_t* codebook,
+                                                size_t codebook_length) {
+    fwht_status_t status;
+    long long value;
+
+    status = beanie_exact_ushape_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (codebook == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = beanie_exact_validate_full_length(codebook_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (codebook_length >= (size_t)(1u << 20))
+#endif
+    for (value = 0; value < (long long)codebook_length; ++value) {
+        codebook[(size_t)value] = beanie_exact_ushape_apply(schedule, (uint32_t)(uint64_t)value);
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t beanie_exact_ushape_fill_truth_table(const beanie_exact_ushape_key_t* schedule,
+                                                   uint32_t mask,
+                                                   const uint32_t* codebook,
+                                                   double* truth_table,
+                                                   size_t truth_table_length) {
+    fwht_status_t status;
+    long long value;
+
+    status = beanie_exact_ushape_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (truth_table == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = beanie_exact_validate_full_length(truth_table_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (truth_table_length >= (size_t)(1u << 20))
+#endif
+    for (value = 0; value < (long long)truth_table_length; ++value) {
+        const uint32_t output = (codebook != NULL)
+            ? codebook[(size_t)value]
+            : beanie_exact_ushape_apply(schedule, (uint32_t)(uint64_t)value);
+
+        truth_table[(size_t)value] = (beanie_exact_hamming_weight(output & mask) & 1u) ? -1.0 : 1.0;
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t beanie_exact_ushape_linear_spectrum(const beanie_exact_ushape_key_t* schedule,
+                                                  uint32_t mask,
+                                                  const uint32_t* codebook,
+                                                  fwht_context_t* ctx,
+                                                  double* spectrum,
+                                                  size_t spectrum_length) {
+    fwht_status_t status = beanie_exact_ushape_fill_truth_table(schedule, mask, codebook,
+                                                                spectrum, spectrum_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return beanie_exact_transform_and_normalize(ctx, spectrum, spectrum_length);
+}
+
+fwht_status_t beanie_exact_ushape_fill_dl_output_histogram(const beanie_exact_ushape_key_t* schedule,
+                                                           uint32_t input_difference,
+                                                           const uint32_t* codebook,
+                                                           double* histogram,
+                                                           size_t histogram_length) {
+    fwht_status_t status;
+    const uint64_t domain_length = (uint64_t)histogram_length;
+
+    status = beanie_exact_ushape_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (histogram == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = beanie_exact_validate_full_length(histogram_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    memset(histogram, 0, histogram_length * sizeof(*histogram));
+    if (input_difference == 0u) {
+        histogram[0] = (double)domain_length;
+        return FWHT_SUCCESS;
+    }
+
+    {
+        const unsigned int split_bit = beanie_exact_lowest_set_bit_index(input_difference);
+        const long long pair_count = (long long)(domain_length >> 1u);
+        long long pair_index;
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (pair_count >= (long long)(1u << 20))
+#endif
+        for (pair_index = 0; pair_index < pair_count; ++pair_index) {
+            const uint64_t value = beanie_exact_expand_zero_bit((uint64_t)pair_index, split_bit);
+            const uint64_t paired = value ^ (uint64_t)input_difference;
+            uint32_t left;
+            uint32_t right;
+            uint32_t derivative;
+
+            left = (codebook != NULL)
+                ? codebook[(size_t)value]
+                : beanie_exact_ushape_apply(schedule, (uint32_t)value);
+            right = (codebook != NULL)
+                ? codebook[(size_t)paired]
+                : beanie_exact_ushape_apply(schedule, (uint32_t)paired);
+            derivative = left ^ right;
+
+#ifdef _OPENMP
+            #pragma omp atomic update
+#endif
+            histogram[(size_t)derivative] += 2.0;
+        }
+    }
+
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t beanie_exact_ushape_dl_spectrum(const beanie_exact_ushape_key_t* schedule,
+                                              uint32_t input_difference,
+                                              const uint32_t* codebook,
+                                              fwht_context_t* ctx,
+                                              double* spectrum,
+                                              size_t spectrum_length) {
+    fwht_status_t status = beanie_exact_ushape_fill_dl_output_histogram(schedule, input_difference, codebook,
+                                                                        spectrum, spectrum_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return beanie_exact_transform_and_normalize(ctx, spectrum, spectrum_length);
 }
 
 fwht_status_t beanie_exact_fill_linear_input_truth_table(const beanie_exact_key_t* schedule,
