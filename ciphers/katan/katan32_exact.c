@@ -1,0 +1,619 @@
+#include "katan32_exact.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+static const uint8_t kKatan32ExactIr[KATAN32_EXACT_MAX_ROUNDS] = {
+    1, 1, 1, 1, 1, 1, 1, 0, 0, 0,
+    1, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0,
+    0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0,
+    0, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 1,
+    0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1, 1, 0, 1, 1, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1,
+    1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 1, 1, 0, 1, 1, 0, 1, 1, 1,
+    1, 0, 0, 1, 0, 1, 1, 0, 1, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 0, 1, 0, 0,
+    0, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1, 1, 1, 0, 1, 0, 1, 1, 0, 0,
+    0, 0, 0, 1, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1,
+    0, 0, 1, 0,
+};
+
+static const double kKatan32ExactNormalization = 1.0 / 4294967296.0;
+
+static uint32_t katan32_exact_mask_bits(unsigned int bit_count) {
+    return bit_count == 32u ? UINT32_MAX : ((UINT32_C(1) << bit_count) - 1u);
+}
+
+static unsigned int katan32_exact_lowest_set_bit_index(uint32_t value) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned int)__builtin_ctz(value);
+#else
+    unsigned int index = 0u;
+
+    while ((value & 1u) == 0u) {
+        value >>= 1u;
+        ++index;
+    }
+    return index;
+#endif
+}
+
+static uint64_t katan32_exact_expand_zero_bit(uint64_t compressed_value,
+                                               unsigned int zero_bit_index) {
+    const uint64_t lower_mask = zero_bit_index == 0u
+        ? 0u
+        : ((UINT64_C(1) << zero_bit_index) - 1u);
+    const uint64_t lower = compressed_value & lower_mask;
+    const uint64_t upper = compressed_value & ~lower_mask;
+
+    return lower | (upper << 1u);
+}
+
+static uint32_t katan32_exact_bit(uint32_t value, unsigned int bit_index) {
+    return (value >> bit_index) & 1u;
+}
+
+static void katan32_exact_encrypt_round(const katan32_exact_key_t* schedule,
+                                        unsigned int round_index,
+                                        uint32_t* l1,
+                                        uint32_t* l2) {
+    const uint32_t fa = katan32_exact_bit(*l1, 12u) ^
+                        katan32_exact_bit(*l1, 7u) ^
+                        (katan32_exact_bit(*l1, 8u) & katan32_exact_bit(*l1, 5u)) ^
+                        (katan32_exact_bit(*l1, 3u) & kKatan32ExactIr[round_index]) ^
+                        schedule->round_key_bits[2u * round_index];
+    const uint32_t fb = katan32_exact_bit(*l2, 18u) ^
+                        katan32_exact_bit(*l2, 7u) ^
+                        (katan32_exact_bit(*l2, 12u) & katan32_exact_bit(*l2, 10u)) ^
+                        (katan32_exact_bit(*l2, 8u) & katan32_exact_bit(*l2, 3u)) ^
+                        schedule->round_key_bits[2u * round_index + 1u];
+
+    *l1 = ((*l1 << 1u) & katan32_exact_mask_bits(13u)) | fb;
+    *l2 = ((*l2 << 1u) & katan32_exact_mask_bits(19u)) | fa;
+}
+
+static void katan32_exact_decrypt_round(const katan32_exact_key_t* schedule,
+                                        unsigned int round_index,
+                                        uint32_t* l1,
+                                        uint32_t* l2) {
+    const uint32_t next_l1 = *l1 & katan32_exact_mask_bits(13u);
+    const uint32_t next_l2 = *l2 & katan32_exact_mask_bits(19u);
+    const uint32_t prev_l1 = next_l1 >> 1u;
+    const uint32_t prev_l2 = next_l2 >> 1u;
+    const uint32_t prev_l1_high = (next_l2 & 1u) ^
+                                  katan32_exact_bit(prev_l1, 7u) ^
+                                  (katan32_exact_bit(prev_l1, 8u) & katan32_exact_bit(prev_l1, 5u)) ^
+                                  (katan32_exact_bit(prev_l1, 3u) & kKatan32ExactIr[round_index]) ^
+                                  schedule->round_key_bits[2u * round_index];
+    const uint32_t prev_l2_high = (next_l1 & 1u) ^
+                                  katan32_exact_bit(prev_l2, 7u) ^
+                                  (katan32_exact_bit(prev_l2, 12u) & katan32_exact_bit(prev_l2, 10u)) ^
+                                  (katan32_exact_bit(prev_l2, 8u) & katan32_exact_bit(prev_l2, 3u)) ^
+                                  schedule->round_key_bits[2u * round_index + 1u];
+
+    *l1 = prev_l1 | (prev_l1_high << 12u);
+    *l2 = prev_l2 | (prev_l2_high << 18u);
+}
+
+static fwht_status_t katan32_exact_validate_schedule(const katan32_exact_key_t* schedule) {
+    if (schedule == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    if (!katan32_exact_round_window_supported(schedule->start_round, schedule->rounds)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t katan32_exact_validate_full_length(size_t length) {
+    const size_t domain_size = katan32_exact_domain_size();
+
+    if (domain_size == 0u || length != domain_size) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t katan32_exact_transform_and_normalize(fwht_context_t* ctx,
+                                                            double* spectrum,
+                                                            size_t spectrum_length) {
+    fwht_status_t status;
+    long long index;
+
+    status = ctx != NULL
+        ? fwht_transform_f64(ctx, spectrum, spectrum_length)
+        : fwht_f64(spectrum, spectrum_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (spectrum_length >= (size_t)(1u << 20))
+#endif
+    for (index = 0; index < (long long)spectrum_length; ++index) {
+        spectrum[(size_t)index] *= kKatan32ExactNormalization;
+    }
+    return FWHT_SUCCESS;
+}
+
+int katan32_exact_round_window_supported(unsigned int start_round, unsigned int rounds) {
+    return rounds >= 1u && start_round < KATAN32_EXACT_MAX_ROUNDS &&
+           rounds <= KATAN32_EXACT_MAX_ROUNDS - start_round;
+}
+
+int katan32_exact_init_key(katan32_exact_key_t* schedule,
+                           const uint8_t master_key[KATAN32_EXACT_KEY_BYTES],
+                           unsigned int start_round,
+                           unsigned int rounds) {
+    unsigned int index;
+
+    if (schedule == NULL || master_key == NULL ||
+        !katan32_exact_round_window_supported(start_round, rounds)) {
+        return 0;
+    }
+
+    memset(schedule, 0, sizeof(*schedule));
+    schedule->start_round = start_round;
+    schedule->rounds = rounds;
+    for (index = 0u; index < KATAN32_EXACT_KEY_BITS; ++index) {
+        schedule->round_key_bits[index] = (uint8_t)((master_key[index >> 3u] >> (index & 7u)) & 1u);
+    }
+    for (index = KATAN32_EXACT_KEY_BITS; index < KATAN32_EXACT_ROUND_KEY_BITS; ++index) {
+        schedule->round_key_bits[index] = (uint8_t)(
+            schedule->round_key_bits[index - 80u] ^
+            schedule->round_key_bits[index - 61u] ^
+            schedule->round_key_bits[index - 50u] ^
+            schedule->round_key_bits[index - 13u]);
+    }
+
+    return 1;
+}
+
+uint32_t katan32_exact_encrypt_block(const katan32_exact_key_t* schedule, uint32_t plaintext) {
+    uint32_t l1;
+    uint32_t l2;
+    unsigned int round_offset;
+
+    if (katan32_exact_validate_schedule(schedule) != FWHT_SUCCESS) {
+        return 0u;
+    }
+
+    l1 = plaintext >> 19u;
+    l2 = plaintext & katan32_exact_mask_bits(19u);
+    for (round_offset = 0u; round_offset < schedule->rounds; ++round_offset) {
+        katan32_exact_encrypt_round(schedule, schedule->start_round + round_offset, &l1, &l2);
+    }
+    return (l1 << 19u) | l2;
+}
+
+uint32_t katan32_exact_decrypt_block(const katan32_exact_key_t* schedule, uint32_t ciphertext) {
+    uint32_t l1;
+    uint32_t l2;
+    unsigned int round_offset;
+
+    if (katan32_exact_validate_schedule(schedule) != FWHT_SUCCESS) {
+        return 0u;
+    }
+
+    l1 = ciphertext >> 19u;
+    l2 = ciphertext & katan32_exact_mask_bits(19u);
+    for (round_offset = schedule->rounds; round_offset > 0u; --round_offset) {
+        katan32_exact_decrypt_round(schedule,
+                                    schedule->start_round + round_offset - 1u,
+                                    &l1,
+                                    &l2);
+    }
+    return (l1 << 19u) | l2;
+}
+
+unsigned int katan32_exact_hamming_weight(uint32_t value) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned int)__builtin_popcount(value);
+#else
+    unsigned int weight = 0u;
+
+    while (value != 0u) {
+        value &= value - 1u;
+        ++weight;
+    }
+    return weight;
+#endif
+}
+
+int katan32_exact_has_hamming_weight_one_or_two(uint32_t value) {
+    const unsigned int weight = katan32_exact_hamming_weight(value);
+
+    return weight == 1u || weight == 2u;
+}
+
+size_t katan32_exact_hamming_weight_one_two_count(void) {
+    return 32u + (32u * 31u) / 2u;
+}
+
+size_t katan32_exact_enumerate_hamming_weight_one_two(uint32_t* out_values, size_t capacity) {
+    size_t index = 0u;
+    unsigned int first_bit;
+    unsigned int second_bit;
+
+    for (first_bit = 0u; first_bit < KATAN32_EXACT_BLOCK_BITS; ++first_bit) {
+        if (out_values != NULL && index < capacity) {
+            out_values[index] = UINT32_C(1) << first_bit;
+        }
+        ++index;
+    }
+
+    for (first_bit = 0u; first_bit < KATAN32_EXACT_BLOCK_BITS; ++first_bit) {
+        for (second_bit = first_bit + 1u; second_bit < KATAN32_EXACT_BLOCK_BITS; ++second_bit) {
+            if (out_values != NULL && index < capacity) {
+                out_values[index] = (UINT32_C(1) << first_bit) | (UINT32_C(1) << second_bit);
+            }
+            ++index;
+        }
+    }
+
+    return index;
+}
+
+size_t katan32_exact_domain_size(void) {
+    if (sizeof(size_t) < sizeof(uint64_t)) {
+        return 0u;
+    }
+    return ((size_t)1u) << KATAN32_EXACT_BLOCK_BITS;
+}
+
+size_t katan32_exact_required_codebook_bytes(void) {
+    const size_t domain_size = katan32_exact_domain_size();
+
+    if (domain_size == 0u || domain_size > SIZE_MAX / sizeof(uint32_t)) {
+        return 0u;
+    }
+    return domain_size * sizeof(uint32_t);
+}
+
+size_t katan32_exact_required_spectrum_bytes(void) {
+    const size_t domain_size = katan32_exact_domain_size();
+
+    if (domain_size == 0u || domain_size > SIZE_MAX / sizeof(double)) {
+        return 0u;
+    }
+    return domain_size * sizeof(double);
+}
+
+fwht_status_t katan32_exact_build_forward_codebook(const katan32_exact_key_t* schedule,
+                                                    uint32_t* codebook,
+                                                    size_t codebook_length) {
+    fwht_status_t status;
+    long long value;
+
+    status = katan32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (codebook == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = katan32_exact_validate_full_length(codebook_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (codebook_length >= (size_t)(1u << 20))
+#endif
+    for (value = 0; value < (long long)codebook_length; ++value) {
+        codebook[(size_t)value] = katan32_exact_encrypt_block(schedule, (uint32_t)(uint64_t)value);
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t katan32_exact_build_inverse_codebook(const katan32_exact_key_t* schedule,
+                                                    uint32_t* codebook,
+                                                    size_t codebook_length) {
+    fwht_status_t status;
+    long long value;
+
+    status = katan32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (codebook == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = katan32_exact_validate_full_length(codebook_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (codebook_length >= (size_t)(1u << 20))
+#endif
+    for (value = 0; value < (long long)codebook_length; ++value) {
+        codebook[(size_t)value] = katan32_exact_decrypt_block(schedule, (uint32_t)(uint64_t)value);
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t katan32_exact_fill_linear_input_truth_table(const katan32_exact_key_t* schedule,
+                                                           uint32_t output_mask,
+                                                           const uint32_t* forward_codebook,
+                                                           double* truth_table,
+                                                           size_t truth_table_length) {
+    fwht_status_t status;
+    long long value;
+
+    status = katan32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (truth_table == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = katan32_exact_validate_full_length(truth_table_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (truth_table_length >= (size_t)(1u << 20))
+#endif
+    for (value = 0; value < (long long)truth_table_length; ++value) {
+        const uint32_t output = forward_codebook != NULL
+            ? forward_codebook[(size_t)value]
+            : katan32_exact_encrypt_block(schedule, (uint32_t)(uint64_t)value);
+
+        truth_table[(size_t)value] = (katan32_exact_hamming_weight(output & output_mask) & 1u) ? -1.0 : 1.0;
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t katan32_exact_fill_linear_output_truth_table(const katan32_exact_key_t* schedule,
+                                                            uint32_t input_mask,
+                                                            const uint32_t* inverse_codebook,
+                                                            double* truth_table,
+                                                            size_t truth_table_length) {
+    fwht_status_t status;
+    long long value;
+
+    status = katan32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (truth_table == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = katan32_exact_validate_full_length(truth_table_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (truth_table_length >= (size_t)(1u << 20))
+#endif
+    for (value = 0; value < (long long)truth_table_length; ++value) {
+        const uint32_t input = inverse_codebook != NULL
+            ? inverse_codebook[(size_t)value]
+            : katan32_exact_decrypt_block(schedule, (uint32_t)(uint64_t)value);
+
+        truth_table[(size_t)value] = (katan32_exact_hamming_weight(input & input_mask) & 1u) ? -1.0 : 1.0;
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t katan32_exact_linear_input_spectrum_from_output_mask(const katan32_exact_key_t* schedule,
+                                                                    uint32_t output_mask,
+                                                                    const uint32_t* forward_codebook,
+                                                                    fwht_context_t* ctx,
+                                                                    double* spectrum,
+                                                                    size_t spectrum_length) {
+    fwht_status_t status = katan32_exact_fill_linear_input_truth_table(schedule,
+                                                                        output_mask,
+                                                                        forward_codebook,
+                                                                        spectrum,
+                                                                        spectrum_length);
+
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return katan32_exact_transform_and_normalize(ctx, spectrum, spectrum_length);
+}
+
+fwht_status_t katan32_exact_linear_output_spectrum_from_input_mask(const katan32_exact_key_t* schedule,
+                                                                     uint32_t input_mask,
+                                                                     const uint32_t* inverse_codebook,
+                                                                     fwht_context_t* ctx,
+                                                                     double* spectrum,
+                                                                     size_t spectrum_length) {
+    fwht_status_t status = katan32_exact_fill_linear_output_truth_table(schedule,
+                                                                         input_mask,
+                                                                         inverse_codebook,
+                                                                         spectrum,
+                                                                         spectrum_length);
+
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return katan32_exact_transform_and_normalize(ctx, spectrum, spectrum_length);
+}
+
+fwht_status_t katan32_exact_fill_dl_output_histogram_from_input_difference(
+    const katan32_exact_key_t* schedule,
+    uint32_t input_difference,
+    const uint32_t* forward_codebook,
+    double* histogram,
+    size_t histogram_length) {
+    fwht_status_t status;
+    const uint64_t domain_length = (uint64_t)histogram_length;
+
+    status = katan32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (histogram == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = katan32_exact_validate_full_length(histogram_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    memset(histogram, 0, histogram_length * sizeof(*histogram));
+    if (input_difference == 0u) {
+        histogram[0] = (double)domain_length;
+        return FWHT_SUCCESS;
+    }
+
+    {
+        const unsigned int split_bit = katan32_exact_lowest_set_bit_index(input_difference);
+        const long long pair_count = (long long)(domain_length >> 1u);
+        long long pair_index;
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (pair_count >= (long long)(1u << 20))
+#endif
+        for (pair_index = 0; pair_index < pair_count; ++pair_index) {
+            const uint64_t value = katan32_exact_expand_zero_bit((uint64_t)pair_index, split_bit);
+            const uint64_t paired = value ^ (uint64_t)input_difference;
+            const uint32_t left = forward_codebook != NULL
+                ? forward_codebook[(size_t)value]
+                : katan32_exact_encrypt_block(schedule, (uint32_t)value);
+            const uint32_t right = forward_codebook != NULL
+                ? forward_codebook[(size_t)paired]
+                : katan32_exact_encrypt_block(schedule, (uint32_t)paired);
+
+#ifdef _OPENMP
+            #pragma omp atomic update
+#endif
+            histogram[(size_t)(left ^ right)] += 2.0;
+        }
+    }
+
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t katan32_exact_fill_dl_input_histogram_from_output_difference(
+    const katan32_exact_key_t* schedule,
+    uint32_t output_difference,
+    const uint32_t* inverse_codebook,
+    double* histogram,
+    size_t histogram_length) {
+    fwht_status_t status;
+    const uint64_t domain_length = (uint64_t)histogram_length;
+
+    status = katan32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (histogram == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = katan32_exact_validate_full_length(histogram_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    memset(histogram, 0, histogram_length * sizeof(*histogram));
+    if (output_difference == 0u) {
+        histogram[0] = (double)domain_length;
+        return FWHT_SUCCESS;
+    }
+
+    {
+        const unsigned int split_bit = katan32_exact_lowest_set_bit_index(output_difference);
+        const long long pair_count = (long long)(domain_length >> 1u);
+        long long pair_index;
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (pair_count >= (long long)(1u << 20))
+#endif
+        for (pair_index = 0; pair_index < pair_count; ++pair_index) {
+            const uint64_t value = katan32_exact_expand_zero_bit((uint64_t)pair_index, split_bit);
+            const uint64_t paired = value ^ (uint64_t)output_difference;
+            const uint32_t left = inverse_codebook != NULL
+                ? inverse_codebook[(size_t)value]
+                : katan32_exact_decrypt_block(schedule, (uint32_t)value);
+            const uint32_t right = inverse_codebook != NULL
+                ? inverse_codebook[(size_t)paired]
+                : katan32_exact_decrypt_block(schedule, (uint32_t)paired);
+
+#ifdef _OPENMP
+            #pragma omp atomic update
+#endif
+            histogram[(size_t)(left ^ right)] += 2.0;
+        }
+    }
+
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t katan32_exact_dl_output_spectrum_from_input_difference(
+    const katan32_exact_key_t* schedule,
+    uint32_t input_difference,
+    const uint32_t* forward_codebook,
+    fwht_context_t* ctx,
+    double* spectrum,
+    size_t spectrum_length) {
+    fwht_status_t status = katan32_exact_fill_dl_output_histogram_from_input_difference(
+        schedule, input_difference, forward_codebook, spectrum, spectrum_length);
+
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return katan32_exact_transform_and_normalize(ctx, spectrum, spectrum_length);
+}
+
+fwht_status_t katan32_exact_dl_input_spectrum_from_output_difference(
+    const katan32_exact_key_t* schedule,
+    uint32_t output_difference,
+    const uint32_t* inverse_codebook,
+    fwht_context_t* ctx,
+    double* spectrum,
+    size_t spectrum_length) {
+    fwht_status_t status = katan32_exact_fill_dl_input_histogram_from_output_difference(
+        schedule, output_difference, inverse_codebook, spectrum, spectrum_length);
+
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return katan32_exact_transform_and_normalize(ctx, spectrum, spectrum_length);
+}
+
+void katan32_exact_accumulate_squared_values(double* sum_squared,
+                                             const double* values,
+                                             size_t length) {
+    long long index;
+
+    if (sum_squared == NULL || values == NULL) {
+        return;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (length >= (size_t)(1u << 20))
+#endif
+    for (index = 0; index < (long long)length; ++index) {
+        const double value = values[(size_t)index];
+
+        sum_squared[(size_t)index] += value * value;
+    }
+}
+
+void katan32_exact_finish_rms(double* out_rms,
+                              const double* sum_squared,
+                              size_t length,
+                              size_t key_count) {
+    long long index;
+
+    if (out_rms == NULL || sum_squared == NULL || key_count == 0u) {
+        return;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (length >= (size_t)(1u << 20))
+#endif
+    for (index = 0; index < (long long)length; ++index) {
+        out_rms[(size_t)index] = sqrt(sum_squared[(size_t)index] / (double)key_count);
+    }
+}

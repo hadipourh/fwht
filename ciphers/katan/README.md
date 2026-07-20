@@ -1,0 +1,90 @@
+# KATAN32 Exact Tools
+
+This directory provides a standalone KATAN32 integration for libfwht. It does
+not include, link, import, or execute code from the surrounding blackbox
+repository. The KATAN32 constants, 80-bit key schedule, encryption/decryption
+oracles, and round-window handling are reproduced locally in C.
+
+Files:
+
+- `katan32_exact.h` and `katan32_exact.c`: public exact-analysis API and core.
+- `test_katan32_exact.c`: independent encryption/decryption and API self-test.
+- `katan32_linear_sweep.py`: launch linear HW1/HW2 sweeps.
+- `katan32_dl_sweep.py`: launch differential-linear HW1/HW2 sweeps.
+
+## KATAN32 Conventions
+
+- A block is a 32-bit unsigned integer with `L2` in bits `0..18` and `L1` in
+  bits `19..31`.
+- A master key is an 80-bit unsigned integer. CLI hexadecimal keys are parsed
+  as ordinary integer literals and expanded LSB first, so `0x...01` has only
+  master-key bit zero set.
+- Every operation takes both `--start-round` and `--rounds`. KATAN's irregular
+  round sequence is indexed by the absolute round, making this a correctness
+  parameter rather than optional metadata.
+
+## Build
+
+From `code/fwht`:
+
+```sh
+make test-katan32 NO_CUDA=1
+make katan32-linear NO_CUDA=1
+make katan32-dl NO_CUDA=1
+make katan32-linear-sweep NO_CUDA=1
+make katan32-dl-sweep NO_CUDA=1
+```
+
+## Exact Queries
+
+Both single-query tools provide a full-spectrum path and a constant-memory
+pinned path. A full spectrum is a `2^32` `double` array, or 32 GiB; multi-key
+RMS requires one additional 32 GiB accumulator. The tools require `--force`
+for this operation and refuse allocations beyond detected physical memory unless
+`--unsafe-memory` is supplied.
+
+```sh
+./build/katan32_linear \
+  --rounds 29 --start-round 17 \
+  --key 0x0f1e2d3c4b5a69782468 \
+  --output-mask 0x00000001 --top 8 --dry-run
+
+./build/katan32_dl \
+  --rounds 29 --start-round 17 \
+  --key 0x0f1e2d3c4b5a69782468 \
+  --input-difference 0x00000001 --output-mask 0x00000001 --dry-run
+```
+
+The first command plans all input-mask correlations for a fixed output mask.
+The second is a pinned differential-linear coefficient and uses O(1) memory.
+
+## Sweeps
+
+The C sweep backends process all 528 Hamming-weight-one/two selectors in one
+process and write one CSV row per top result. `--chunk-size` controls the number
+of 32 GiB spectra held together, so it trades memory for key-schedule and
+optional-codebook reuse. The Python launchers run those backends and construct
+reproducible output names.
+
+```sh
+python3 ciphers/katan/katan32_linear_sweep.py \
+  --rounds 29 --start-round 17 \
+  --key 0x0f1e2d3c4b5a69782468 \
+  --chunk-size 1 --threads 10 --output-dir ./build/katan_runs --dry-run
+
+python3 ciphers/katan/katan32_dl_sweep.py \
+  --rounds 29 --start-round 17 \
+  --num-keys 5 --seed 0x1234 \
+  --chunk-size 1 --threads 10 --output-dir ./build/katan_runs --dry-run
+```
+
+For more than one key, all spectral values are aggregated as RMS, not signed
+means. The same deterministic random key sample is regenerated for every fixed
+selector in a sweep.
+
+## Backends
+
+`--backend auto|cpu|openmp|gpu` controls the libfwht transform backend for
+full-spectrum requests. KATAN32 truth-table and derivative construction remains
+the standalone local C implementation; pinned queries use its OpenMP scalar
+enumerator when OpenMP is enabled.

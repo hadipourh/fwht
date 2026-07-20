@@ -130,6 +130,16 @@ SPECK32_LINEAR_SRC = $(TOOLS_DIR)/speck32_linear.c
 SPECK32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/speck32_linear_sweep.c
 SPECK32_DL_SRC = $(TOOLS_DIR)/speck32_dl.c
 SPECK32_DL_SWEEP_SRC = $(TOOLS_DIR)/speck32_dl_sweep.c
+KATAN32_CIPHER_DIR = ciphers/katan
+KATAN32_TEST_BIN = $(BUILD_DIR)/test_katan32_exact
+KATAN32_LINEAR_BIN = $(BUILD_DIR)/katan32_linear
+KATAN32_DL_BIN = $(BUILD_DIR)/katan32_dl
+KATAN32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/katan32_linear_sweep
+KATAN32_DL_SWEEP_BIN = $(BUILD_DIR)/katan32_dl_sweep
+KATAN32_MODULE_SRC = $(KATAN32_CIPHER_DIR)/katan32_exact.c
+KATAN32_TEST_SRC = $(KATAN32_CIPHER_DIR)/test_katan32_exact.c
+KATAN32_ANALYSIS_SRC = $(TOOLS_DIR)/katan32_analysis.c
+KATAN32_SWEEP_SRC = $(TOOLS_DIR)/katan32_sweep.c
 SIMON32_CIPHER_DIR = ciphers/simon
 SIMON32_TEST_BIN = $(BUILD_DIR)/test_simon32_exact
 SIMON32_LINEAR_BIN = $(BUILD_DIR)/simon32_linear
@@ -263,7 +273,7 @@ endif
 # Build Targets
 # ============================================================================
 
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep FORCE
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -502,6 +512,34 @@ test-speck32: directories lib
 	@echo "Running Speck32 exact self-test..."
 	@$(SPECK32_TEST_BIN)
 
+test-katan32: directories lib
+	@echo "Building KATAN32 exact self-test..."
+	$(CC) $(CFLAGS) $(KATAN32_TEST_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running KATAN32 exact self-test..."
+	@$(KATAN32_TEST_BIN)
+
+katan32-linear: directories lib
+	@echo "Building KATAN32 linear-analysis tool..."
+	$(CC) $(CFLAGS) $(KATAN32_ANALYSIS_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(KATAN32_LINEAR_BIN) --help"
+	@$(MAKE) katan32-linear-sweep NO_CUDA=$(NO_CUDA)
+
+katan32-linear-sweep: directories lib
+	@echo "Building KATAN32 linear sweep backend..."
+	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(KATAN32_LINEAR_SWEEP_BIN) --help"
+
+katan32-dl: directories lib
+	@echo "Building KATAN32 differential-linear tool..."
+	$(CC) $(CFLAGS) $(KATAN32_ANALYSIS_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(KATAN32_DL_BIN) --help"
+	@$(MAKE) katan32-dl-sweep NO_CUDA=$(NO_CUDA)
+
+katan32-dl-sweep: directories lib
+	@echo "Building KATAN32 differential-linear sweep backend..."
+	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(KATAN32_DL_SWEEP_BIN) --help"
+
 speck32-linear: directories lib
 	@echo "Building Speck32 linear-analysis tool..."
 	$(CC) $(CFLAGS) $(SPECK32_LINEAR_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -710,6 +748,11 @@ help:
 	@echo "  test-speck32 - Build and run the Speck32 exact self-test"
 	@echo "  speck32-linear - Build the Speck32 exact linear-analysis tool"
 	@echo "  speck32-dl - Build the Speck32 exact differential-linear tool"
+	@echo "  test-katan32 - Build and run the KATAN32 exact self-test"
+	@echo "  katan32-linear - Build the KATAN32 exact linear-analysis tool"
+	@echo "  katan32-dl - Build the KATAN32 exact differential-linear tool"
+	@echo "  katan32-linear-sweep - Build the KATAN32 shared-process linear sweep backend"
+	@echo "  katan32-dl-sweep - Build the KATAN32 shared-process differential-linear sweep backend"
 	@echo "  test-simon32 - Build and run the Simon32 exact self-test"
 	@echo "  simon32-linear - Build the Simon32 exact linear-analysis tool"
 	@echo "  simon32-dl - Build the Simon32 exact differential-linear tool"
