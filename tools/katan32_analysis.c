@@ -63,6 +63,12 @@ typedef struct {
     double score;
 } katan32_analysis_top_entry_t;
 
+static fwht_status_t katan32_analysis_build_codebook(const katan32_analysis_options_t* options,
+                                                      const katan32_exact_key_t* schedule,
+                                                      uint32_t* codebook,
+                                                      size_t codebook_length,
+                                                      bool forward);
+
 static const char* katan32_analysis_kind_name(katan32_analysis_kind_t kind) {
     return kind == KATAN32_ANALYSIS_LINEAR ? "linear" : "differential-linear";
 }
@@ -651,9 +657,11 @@ static int katan32_analysis_run_spectrum(const katan32_analysis_options_t* optio
             const bool forward = (kind == KATAN32_ANALYSIS_LINEAR && options->has_output) ||
                                  (kind == KATAN32_ANALYSIS_DL && options->has_input);
 
-            status = forward
-                ? katan32_exact_build_forward_codebook(&schedule, codebook, domain_size)
-                : katan32_exact_build_inverse_codebook(&schedule, codebook, domain_size);
+            status = katan32_analysis_build_codebook(options,
+                                                      &schedule,
+                                                      codebook,
+                                                      domain_size,
+                                                      forward);
             if (status != FWHT_SUCCESS) {
                 fwht_destroy_context(context);
                 free(codebook);
@@ -692,6 +700,24 @@ static int katan32_analysis_run_spectrum(const katan32_analysis_options_t* optio
     free(sum_squared);
     free(spectrum);
     return 0;
+}
+
+static fwht_status_t katan32_analysis_build_codebook(const katan32_analysis_options_t* options,
+                                                      const katan32_exact_key_t* schedule,
+                                                      uint32_t* codebook,
+                                                      size_t codebook_length,
+                                                      bool forward) {
+    const bool use_gpu = options->backend == FWHT_BACKEND_GPU ||
+        (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
+
+    if (use_gpu) {
+        return forward
+            ? katan32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length, 0)
+            : katan32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length, 0);
+    }
+    return forward
+        ? katan32_exact_build_forward_codebook(schedule, codebook, codebook_length)
+        : katan32_exact_build_inverse_codebook(schedule, codebook, codebook_length);
 }
 
 int main(int argc, char** argv) {

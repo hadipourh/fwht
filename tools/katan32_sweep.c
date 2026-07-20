@@ -247,6 +247,24 @@ static int katan32_sweep_parse(int argc,
     return 0;
 }
 
+static fwht_status_t katan32_sweep_build_codebook(const katan32_sweep_options_t* options,
+                                                   const katan32_exact_key_t* schedule,
+                                                   uint32_t* codebook,
+                                                   size_t codebook_length,
+                                                   bool forward) {
+    const bool use_gpu = options->backend == FWHT_BACKEND_GPU ||
+        (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
+
+    if (use_gpu) {
+        return forward
+            ? katan32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length, 0)
+            : katan32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length, 0);
+    }
+    return forward
+        ? katan32_exact_build_forward_codebook(schedule, codebook, codebook_length)
+        : katan32_exact_build_inverse_codebook(schedule, codebook, codebook_length);
+}
+
 int main(int argc, char** argv) {
     const char* program_name = strrchr(argv[0], '/');
     const katan32_sweep_kind_t kind = strstr(program_name == NULL ? argv[0] : program_name + 1u, "_dl_") != NULL
@@ -333,8 +351,11 @@ int main(int argc, char** argv) {
             if (options.has_key) memcpy(key, options.key, sizeof(key)); else katan32_sweep_random_key(&state, key);
             if (!katan32_exact_init_key(&schedule, key, options.start_round, options.rounds)) { fclose(output); return 1; }
             if (options.use_codebook) {
-                status = forward ? katan32_exact_build_forward_codebook(&schedule, codebook, spectrum_length)
-                                 : katan32_exact_build_inverse_codebook(&schedule, codebook, spectrum_length);
+                status = katan32_sweep_build_codebook(&options,
+                                                       &schedule,
+                                                       codebook,
+                                                       spectrum_length,
+                                                       forward);
                 if (status != FWHT_SUCCESS) { fclose(output); return 1; }
             }
             for (selector_index = selector_start; selector_index < selector_end; ++selector_index) {

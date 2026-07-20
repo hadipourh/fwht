@@ -182,8 +182,12 @@ SRCS = $(wildcard $(SRC_DIR)/*.c)
 OBJS = $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 
 # CUDA source files
-CUDA_SRCS = $(wildcard $(SRC_DIR)/*.cu)
-CUDA_OBJS = $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CUDA_SRCS))
+CORE_CUDA_SRCS = $(wildcard $(SRC_DIR)/*.cu)
+CIPHER_CUDA_SRCS = $(wildcard ciphers/*/*.cu)
+CORE_CUDA_OBJS = $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CORE_CUDA_SRCS))
+CIPHER_CUDA_OBJS = $(patsubst ciphers/%.cu,$(BUILD_DIR)/ciphers/%.o,$(CIPHER_CUDA_SRCS))
+CUDA_SRCS = $(CORE_CUDA_SRCS) $(CIPHER_CUDA_SRCS)
+CUDA_OBJS = $(CORE_CUDA_OBJS) $(CIPHER_CUDA_OBJS)
 
 # Test files
 TEST_SRCS = $(TEST_DIR)/test_correctness.c
@@ -367,6 +371,11 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c $(BUILD_PLATFORM_STAMP)
 
 # Compile CUDA files
 $(BUILD_DIR)/%.o: $(SRC_DIR)/%.cu $(BUILD_PLATFORM_STAMP)
+	@echo "Compiling CUDA: $<"
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/ciphers/%.o: ciphers/%.cu $(BUILD_PLATFORM_STAMP)
+	@mkdir -p $(@D)
 	@echo "Compiling CUDA: $<"
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 

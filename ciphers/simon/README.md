@@ -48,6 +48,11 @@ make simon32-dl USE_CUDA=1
 The `simon32-linear` target also builds `build/simon32_linear_sweep`, and `simon32-dl`
 also builds `build/simon32_dl_sweep`.
 
+When a GPU-capable backend is selected together with `--codebook`, the requested
+forward or inverse Simon32 codebook is constructed by a CUDA grid-stride kernel
+from the regular expanded round keys, then copied into the existing exact-analysis
+buffer. The truth-table/histogram routines remain the standalone C implementation.
+
 ## Self-Test
 
 ```bash

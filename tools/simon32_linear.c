@@ -904,6 +904,20 @@ static int run_pinned_linear(const simon32_linear_options_t* options) {
     return 0;
 }
 
+static fwht_status_t simon32_linear_build_codebook(const simon32_exact_key_t* schedule,
+                                                    uint32_t* codebook,
+                                                    size_t codebook_length,
+                                                    bool forward) {
+    if (fwht_has_gpu()) {
+        return forward
+            ? simon32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length, 0)
+            : simon32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length, 0);
+    }
+    return forward
+        ? simon32_exact_build_forward_codebook(schedule, codebook, codebook_length)
+        : simon32_exact_build_inverse_codebook(schedule, codebook, codebook_length);
+}
+
 int main(int argc, char** argv) {
     simon32_linear_options_t options;
     simon32_exact_key_t schedule;
@@ -1026,11 +1040,10 @@ int main(int argc, char** argv) {
         }
 
         if (options.use_codebook) {
-            if (options.mode == SIMON32_LINEAR_FIXED_INPUT_MASK) {
-                status = simon32_exact_build_inverse_codebook(&schedule, codebook, spectrum_length);
-            } else {
-                status = simon32_exact_build_forward_codebook(&schedule, codebook, spectrum_length);
-            }
+            status = simon32_linear_build_codebook(&schedule,
+                                                    codebook,
+                                                    spectrum_length,
+                                                    options.mode != SIMON32_LINEAR_FIXED_INPUT_MASK);
             if (status != FWHT_SUCCESS) {
                 fprintf(stderr, "Error: codebook construction failed: %s.\n", fwht_error_string(status));
                 free(codebook);

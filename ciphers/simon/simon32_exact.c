@@ -624,6 +624,47 @@ void simon32_exact_finish_rms(double* out_rms,
     }
 }
 
+ #ifdef USE_CUDA
+extern fwht_status_t fwht_simon32_gpu_build_forward_codebook(const simon32_exact_key_t* schedule,
+                                                              uint32_t* codebook,
+                                                              size_t codebook_length,
+                                                              int gpu_device);
+extern fwht_status_t fwht_simon32_gpu_build_inverse_codebook(const simon32_exact_key_t* schedule,
+                                                              uint32_t* codebook,
+                                                              size_t codebook_length,
+                                                              int gpu_device);
+#endif
+
+fwht_status_t simon32_exact_gpu_build_forward_codebook(const simon32_exact_key_t* schedule,
+                                                        uint32_t* codebook,
+                                                        size_t codebook_length,
+                                                        int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_simon32_gpu_build_forward_codebook(schedule, codebook, codebook_length, gpu_device);
+#else
+    (void)schedule;
+    (void)codebook;
+    (void)codebook_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_build_inverse_codebook(const simon32_exact_key_t* schedule,
+                                                        uint32_t* codebook,
+                                                        size_t codebook_length,
+                                                        int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_simon32_gpu_build_inverse_codebook(schedule, codebook, codebook_length, gpu_device);
+#else
+    (void)schedule;
+    (void)codebook;
+    (void)codebook_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
 extern simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_length,
                                                                      size_t max_chunk_size,

@@ -9,8 +9,8 @@
 #define USE_CUDA
 #endif
 
-#include "fwht_internal.h"
-#include "../ciphers/speck/speck32_exact.h"
+#include "../../src/fwht_internal.h"
+#include "speck32_exact.h"
 
 #include <cuda_runtime.h>
 

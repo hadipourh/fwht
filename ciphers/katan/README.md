@@ -85,6 +85,9 @@ selector in a sweep.
 ## Backends
 
 `--backend auto|cpu|openmp|gpu` controls the libfwht transform backend for
-full-spectrum requests. KATAN32 truth-table and derivative construction remains
-the standalone local C implementation; pinned queries use its OpenMP scalar
-enumerator when OpenMP is enabled.
+full-spectrum requests. With a GPU-capable backend and `--codebook`, CUDA builds
+the requested forward or inverse KATAN32 codebook on device using the absolute
+`start_round` and expanded local key bits, then copies it to the existing analysis
+buffer. KATAN32 truth-table and derivative construction remains the standalone
+local C implementation; pinned queries use its OpenMP scalar enumerator when
+OpenMP is enabled.

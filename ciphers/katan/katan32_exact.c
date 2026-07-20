@@ -617,3 +617,44 @@ void katan32_exact_finish_rms(double* out_rms,
         out_rms[(size_t)index] = sqrt(sum_squared[(size_t)index] / (double)key_count);
     }
 }
+
+#ifdef USE_CUDA
+extern fwht_status_t fwht_katan32_gpu_build_forward_codebook(const katan32_exact_key_t* schedule,
+                                                              uint32_t* codebook,
+                                                              size_t codebook_length,
+                                                              int gpu_device);
+extern fwht_status_t fwht_katan32_gpu_build_inverse_codebook(const katan32_exact_key_t* schedule,
+                                                              uint32_t* codebook,
+                                                              size_t codebook_length,
+                                                              int gpu_device);
+#endif
+
+fwht_status_t katan32_exact_gpu_build_forward_codebook(const katan32_exact_key_t* schedule,
+                                                        uint32_t* codebook,
+                                                        size_t codebook_length,
+                                                        int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_build_forward_codebook(schedule, codebook, codebook_length, gpu_device);
+#else
+    (void)schedule;
+    (void)codebook;
+    (void)codebook_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t katan32_exact_gpu_build_inverse_codebook(const katan32_exact_key_t* schedule,
+                                                        uint32_t* codebook,
+                                                        size_t codebook_length,
+                                                        int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_build_inverse_codebook(schedule, codebook, codebook_length, gpu_device);
+#else
+    (void)schedule;
+    (void)codebook;
+    (void)codebook_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
