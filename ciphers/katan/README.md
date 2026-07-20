@@ -35,6 +35,17 @@ make katan32-linear-sweep NO_CUDA=1
 make katan32-dl-sweep NO_CUDA=1
 ```
 
+When `nvcc` is installed and usable, libfwht enables CUDA automatically. Build
+without `NO_CUDA=1`:
+
+```sh
+make test-katan32
+make katan32-linear
+make katan32-dl
+make katan32-linear-sweep
+make katan32-dl-sweep
+```
+
 ## Exact Queries
 
 Both single-query tools provide a full-spectrum path and a constant-memory
@@ -91,3 +102,35 @@ the requested forward or inverse KATAN32 codebook on device using the absolute
 buffer. KATAN32 truth-table and derivative construction remains the standalone
 local C implementation; pinned queries use its OpenMP scalar enumerator when
 OpenMP is enabled.
+
+CUDA codebook construction uses device 0. Use `CUDA_VISIBLE_DEVICES` to select
+a different physical GPU before launching a tool. Linear fixed-input searches use
+an inverse codebook; linear fixed-output and DL fixed-input searches use a forward
+codebook. The full `2^32` codebook is 16 GiB on both host and device, in addition
+to the 32 GiB host spectrum and CUDA FWHT working memory required by a full
+analysis. Pinned queries do not allocate a codebook or invoke the FWHT.
+
+For example, a CUDA-backed linear sweep with a device-built forward codebook is:
+
+```sh
+./build/katan32_linear_sweep \
+  --rounds 29 --start-round 17 \
+  --key 0x0f1e2d3c4b5a69782468 \
+  --fixed-side output \
+  --backend gpu --codebook \
+  --chunk-size 1 --top 5 \
+  --csv-output ciphers/katan/results/linear_r29_gpu.csv \
+  --force
+```
+
+For a DL sweep, use the forward map in the same way:
+
+```sh
+./build/katan32_dl_sweep \
+  --rounds 29 --start-round 17 \
+  --key 0x0f1e2d3c4b5a69782468 \
+  --backend gpu --codebook \
+  --chunk-size 1 --top 5 \
+  --csv-output ciphers/katan/results/dl_r29_gpu.csv \
+  --force
+```
