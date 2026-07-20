@@ -319,7 +319,15 @@ static bench_result_t measure_backend(const bench_config_t* cfg,
         double start = timestamp_seconds();
         fwht_status_t status = FWHT_SUCCESS;
         if (!use_batch) {
+#ifdef USE_CUDA
+            if (backend == FWHT_BACKEND_GPU && cfg->device_resident && d_buffer) {
+                status = fwht_batch_i32_cuda_device((int32_t*)d_buffer, n, 1);
+            } else {
+                status = fwht_i32_backend(data, n, backend);
+            }
+#else
             status = fwht_i32_backend(data, n, backend);
+#endif
         } else {
             if (backend == FWHT_BACKEND_GPU) {
 #ifdef USE_CUDA

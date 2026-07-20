@@ -187,7 +187,7 @@ def plot(csv_path, out_base=None, bins=45, kde=True):
         #   E[DL^2] = (2N - 5) / ((N - 1)(N - 3)),  N = 2^32.
         random_base = math.sqrt((2.0 * _DOMAIN_SIZE - 5.0)
                                 / ((_DOMAIN_SIZE - 1.0) * (_DOMAIN_SIZE - 3.0)))
-        random_label = r"Random-permutation null (half-normal approx.)"
+        random_label = r"Moment-matched random-permutation reference"
     else:
         fixed_label  = "Input mask"
         fixed_val    = _fmt_hex(meta.get("input_mask", "?"))
@@ -197,7 +197,7 @@ def plot(csv_path, out_base=None, bins=45, kde=True):
         # Exact second moment for a random permutation with fixed non-zero masks:
         #   E[C^2] = 1 / (N - 1),  N = 2^32.
         random_base = math.sqrt(1.0 / (_DOMAIN_SIZE - 1.0))
-        random_label = r"Random-permutation null (half-normal approx.)"
+        random_label = r"Moment-matched random-permutation reference"
 
     rms         = math.sqrt(float(np.mean(data ** 2)))
     abs_data    = np.abs(data)

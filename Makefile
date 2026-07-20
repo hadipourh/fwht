@@ -102,6 +102,8 @@ LIB_NAME = libfwht
 STATIC_LIB = $(LIB_DIR)/$(LIB_NAME).a
 SHARED_LIB = $(LIB_DIR)/$(LIB_NAME).so
 TEST_BIN = $(BUILD_DIR)/test_correctness
+SWEEP_TOPK_TEST_BIN = $(BUILD_DIR)/test_sweep_topk
+SWEEP_TOPK_TEST_SRC = $(TEST_DIR)/test_sweep_topk.c
 SPECK32_TEST_BIN = $(BUILD_DIR)/test_speck32_exact
 SPECK32_LINEAR_BIN = $(BUILD_DIR)/speck32_linear
 SPECK32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/speck32_linear_sweep
@@ -111,6 +113,8 @@ CLI_SRC = $(TOOLS_DIR)/fwht_cli.c
 CLI_BIN = $(BUILD_DIR)/fwht_cli
 TUNER_SRC = $(TOOLS_DIR)/backend_tuner.c
 TUNER_BIN = $(BUILD_DIR)/backend_tuner
+THREAD_BENCH_SRC = $(BENCH_DIR)/compare_fwht_cpu_openmp.c
+THREAD_BENCH_BIN = $(BUILD_DIR)/compare_fwht_cpu_openmp
 EXAMPLE_SRC = $(EXAMPLES_DIR)/example_basic.c
 EXAMPLE_BIN = $(EXAMPLES_DIR)/example_basic
 EXAMPLE2_SRC = $(EXAMPLES_DIR)/example_boolean_packed.c
@@ -259,7 +263,7 @@ endif
 # Build Targets
 # ============================================================================
 
-.PHONY: all clean test install lib static shared directories bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep FORCE
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -390,6 +394,16 @@ else
 endif
 	@echo "Run with: ./build/fwht_bench [options]"
 
+# Build the paired single-thread CPU versus OpenMP benchmark.
+thread-bench: directories $(STATIC_LIB)
+	@echo "Building CPU versus OpenMP benchmark..."
+ifeq ($(USE_CUDA),1)
+	$(CXX) $(CXXFLAGS) $(THREAD_BENCH_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(THREAD_BENCH_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+else
+	$(CC) $(CFLAGS) $(THREAD_BENCH_SRC) -L$(LIB_DIR) -lfwht $(LDFLAGS) -lm -o $(THREAD_BENCH_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+endif
+	@echo "Run with: ./build/compare_fwht_cpu_openmp --threads <workers>"
+
 # Build FFHT vs libfwht comparison benchmark (CPU-only, single-threaded)
 .PHONY: ffht-bench
 ffht-bench: directories lib
@@ -475,6 +489,12 @@ else
 endif
 	@echo "Running batch tests..."
 	@$(BUILD_DIR)/test_batch
+
+test-sweep-topk: directories lib
+	@echo "Building sweep top-k regression test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(SWEEP_TOPK_TEST_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SWEEP_TOPK_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running sweep top-k regression test..."
+	@$(SWEEP_TOPK_TEST_BIN)
 
 test-speck32: directories lib
 	@echo "Building Speck32 exact self-test..."

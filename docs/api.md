@@ -8,8 +8,9 @@ This document explains how to use libfwht at three levels: the C/CUDA library, t
 
 | Step | Command | Notes |
 |------|---------|-------|
-| Build (CPU only) | `make` | Produces `lib/libfwht.{a,so}` and runs the regression suite |
-| Build with CUDA | `make clean && make` | Auto-enables `USE_CUDA=1` when `nvcc` is in `PATH` |
+| Default build | `make` | Produces `lib/libfwht.{a,so}`; enables CUDA when the `nvcc` probe succeeds |
+| Force a CPU-only build | `make NO_CUDA=1` | Omits CUDA even when `nvcc` is available |
+| Run the regression suite | `make test` | Builds and runs the C correctness tests |
 | Build the CLI | `make cli` | Creates `build/fwht_cli` linked against the shared library |
 | Build examples | `make examples` | Generates sample programs under `examples/` |
 
@@ -17,13 +18,14 @@ To link libfwht into your own C program, include the header and link against `li
 
 ```c
 #include "fwht.h"
+#include <stdio.h>
 // gcc app.c -Iinclude -Llib -lfwht -lm -o app -Wl,-rpath,$(pwd)/lib
 ```
 
 Fundamentals:
 - All transform sizes must be powers of two (`fwht_is_power_of_2` helps with validation).
-- Transforms run in-place; allocate `n` elements before calling any routine.
-- The API is thread-safe as long as every thread works on its own buffers.
+- The core transform APIs run in-place; `fwht_compute_*` is the allocating out-of-place alternative.
+- Concurrent transforms need distinct input/output buffers. Do not concurrently modify or destroy the same context.
 
 Backend-selection helpers:
 - `fwht_recommend_backend(n)` recommends a backend for one transform of size `n`.
@@ -36,6 +38,8 @@ Backend-selection helpers:
 Convert Boolean truth tables into ±1 integers and call the int32 interface:
 
 ```c
+#include <stdio.h>
+
 int32_t data[8] = { 1, -1, -1, 1, -1, 1, 1, -1 };
 fwht_status_t st = fwht_i32(data, 8);
 if (st != FWHT_SUCCESS) {
@@ -90,7 +94,7 @@ fwht_destroy_context(ctx);
 
 ### Bit-packed Boolean transforms
 
-Popcount-based routines avoid expanding Boolean data to 32-bit integers:
+Packed Boolean input stores truth-table bit $i$ in bit $i \bmod 64$ of word $\lfloor i / 64 \rfloor$:
 
 ```c
 uint64_t packed[4] = { /* 256 bits */ };
@@ -100,36 +104,39 @@ fwht_boolean_packed(packed, walsh, 256);
 fwht_boolean_packed_backend(packed, walsh, 256, FWHT_BACKEND_OPENMP);
 ```
 
-`fwht_boolean_batch` processes arrays of packed truth tables (ideal for S-box analysis).
+`fwht_boolean_packed` reduces input storage, then expands the packed bits to `int32_t` values (`0 -> +1`, `1 -> -1`) in `wht_out` before applying the optimized CPU butterfly. `fwht_boolean_batch` applies that operation to arrays of packed truth tables, which is useful for S-box component analysis.
 
 ---
 
 ## 4. GPU Acceleration
 
-Compiling with CUDA enables the GPU backend automatically. At runtime:
+When the library is built with CUDA, `fwht_has_gpu()` reports that the CUDA backend is compiled in; it does not probe for a usable device. Check the status of GPU work to handle missing devices or CUDA runtime failures:
 
 ```c
 if (!fwht_has_gpu()) {
-    fprintf(stderr, "No CUDA device detected.\n");
-    return;
+    fprintf(stderr, "This libfwht build has no CUDA backend.\n");
+    return 1;
 }
 
-fwht_i32_backend(data, 1024, FWHT_BACKEND_GPU);
+fwht_status_t status = fwht_i32_backend(data, 1024, FWHT_BACKEND_GPU);
+if (status != FWHT_SUCCESS) {
+    fprintf(stderr, "GPU FWHT failed: %s\n", fwht_error_string(status));
+}
 ```
 
-GPU features in `fwht.h`:
+CUDA-enabled builds provide the following GPU capabilities:
 - **Batch kernels**: `fwht_batch_i32_cuda`, `fwht_batch_f64_cuda`, `fwht_batch_f32_cuda` operate on host arrays (copies handled internally).
-- **Contiguous batch APIs**: `fwht_batch_i32_contiguous` and `fwht_batch_f64_contiguous` avoid array-of-pointers repacking and let persistent GPU contexts reuse a cached device buffer across repeated batch calls.
+- **Contiguous batch APIs**: `fwht_batch_i32_contiguous` and `fwht_batch_f64_contiguous` avoid array-of-pointers repacking. A context configured for the GPU reuses an internal GPU context while its capacity remains sufficient.
 - **Device-pointer APIs**: `fwht_batch_*_cuda_device` skip host copies when you already hold device memory.
 - **Bit-packed Boolean GPU path**: `fwht_boolean_packed_backend(..., FWHT_BACKEND_GPU)` expands 1-bit truth tables on the device for `n ≤ 65536`, saving PCIe bandwidth for CLI and S-box workflows.
-- **Boolean GPU contexts**: `fwht_gpu_boolean_context_{create,compute,destroy}` keep packed truth tables resident on device so repeated S-box transforms avoid `cudaMalloc`/`cudaMemcpy` overhead.
+- **Boolean GPU contexts**: `fwht_gpu_boolean_context_{create,compute,destroy}` reuse packed-input and spectrum buffers across calls.
 - **Verification helper**: `fwht_gpu_mask_correlation_u8` computes batched linear-mask correlation sums on the GPU for callers that already hold random sample points, oracle bits, and byte masks on the host.
-- **FP16 Tensor Core path**: `fwht_batch_f16_cuda_device` accelerates fp16 workloads.
+- **FP16 device path**: `fwht_batch_f16_cuda_device` accepts IEEE-754 binary16 values in device buffers. It uses the optimized FP16 path when the GPU and transform size qualify, otherwise it converts through the FP32 CUDA path.
 - **Persistent contexts**: `fwht_gpu_context_create(max_n, max_batch)` plus `fwht_gpu_context_compute_*` amortize allocations across repeated calls.
 - **Profiling and tuning**: enable metrics via `fwht_gpu_set_profiling(true)` and read them with `fwht_gpu_get_last_metrics`. Adjust kernel behavior with `fwht_gpu_set_block_size`, `fwht_gpu_set_multi_shuffle`, and inspect device info (`fwht_gpu_get_device_name`, `fwht_gpu_get_compute_capability`, etc.).
 - **Memory helpers**: `fwht_gpu_host_alloc`, `fwht_gpu_device_alloc`, and the copy utilities simplify pinned-memory transfers.
 
-All GPU-only APIs return `FWHT_ERROR_BACKEND_UNAVAILABLE` when CUDA is not present, so the same code can run on CPU-only deployments.
+The general backend APIs, such as `fwht_i32_backend` and `fwht_boolean_packed_backend`, remain available in CPU-only builds and return `FWHT_ERROR_BACKEND_UNAVAILABLE` when forced to use the GPU. CUDA-specific functions named above, such as `fwht_batch_i32_cuda` and `fwht_gpu_context_create`, are not declared unless the caller is compiled with `USE_CUDA` and CUDA headers are available. `fwht_gpu_mask_correlation_u8` remains declared in all builds and likewise reports the unavailable backend when CUDA is disabled.
 
 ---
 
@@ -141,12 +148,11 @@ Reusing device buffers is critical when you launch thousands of transforms back-
 
 ```c
 fwht_gpu_context_t* ctx = fwht_gpu_context_create(/*max_n=*/32768, /*max_batch=*/64);
-fwht_gpu_context_set_callbacks_i32(ctx, NULL, NULL, NULL);  // optional
-fwht_gpu_context_compute_i32(ctx, host_data, n, batch);
+fwht_status_t status = fwht_gpu_context_compute_i32(ctx, host_data, n, batch);
 fwht_gpu_context_destroy(ctx);
 ```
 
-The context internally owns a CUDA stream plus separate buffers for int32 and double data; every call to `fwht_gpu_context_compute_*` issues async H2D copies, launches the best kernel for `(n, batch)`, then copies the results back while reusing those buffers.
+The context owns a CUDA stream plus separate `int32_t` and `double` buffers. Each host-facing `fwht_gpu_context_compute_*` call queues H2D copies, launches the selected kernel, queues the D2H copy, and synchronizes before returning. The buffers and stream are reused, but the host data are transferred on every call.
 
 #### Bit-packed Boolean Context
 
@@ -156,7 +162,7 @@ fwht_gpu_boolean_context_compute(bctx, packed_truth_table, walsh, n);
 fwht_gpu_boolean_context_destroy(bctx);
 ```
 
-This variant mirrors the float/int context but stores the packed `uint64_t` words and the `int32_t` ±1 spectrum. It automatically powers the CLI and `fwht_boolean_packed_backend(..., FWHT_BACKEND_GPU)`, so ordinary API users already benefit from the cached device memory; advanced users can create/destroy their own contexts to manage lifetime explicitly or to run multiple concurrent Boolean workloads per device.
+This variant reuses buffers for packed `uint64_t` input and the `int32_t` spectrum. It also backs `fwht_boolean_packed_backend(..., FWHT_BACKEND_GPU)`, so repeated calls avoid per-call allocation; each host-facing computation still transfers its input and result and synchronizes before returning.
 
 ---
 
@@ -208,14 +214,14 @@ Install locally with `pip install -e python/` or build a wheel via `python -m bu
 
 - **Power-of-two enforcement** – use `fwht_is_power_of_2(n)` and `fwht_log2(n)` before running transforms.
 - **Overflow concerns** – switch to `fwht_i32_safe` or `fwht_f64` when `n * max(|data|)` approaches `2^31`.
-- **Backend availability** – query `fwht_has_openmp()` and `fwht_has_gpu()` before forcing those backends.
-- **Batch layout** – each pointer passed to batch APIs must reference `n` contiguous elements; mismatches trigger `FWHT_ERROR_INVALID_SIZE`.
+- **Backend availability** – `fwht_has_openmp()` and `fwht_has_gpu()` report whether the library was built with those backends. Check the returned transform status for runtime failures.
+- **Batch layout** – each pointer passed to pointer-array batch APIs must reference `n` contiguous elements. Check the returned status for invalid arguments or sizes.
 - **GPU contexts** – destroy contexts with `fwht_gpu_context_destroy` to free device memory.
 - **CLI parsing** – float tokens require `--dtype f64 --input-format float`; otherwise the CLI intentionally rejects non-integer data.
 
 ### Customizing backend thresholds
 
-`fwht_recommend_backend()` and `fwht_recommend_batch_backend()` read host-specific thresholds from `meta/backend_threshold.json` when the file exists. Run `make tune-backend` to benchmark CPU vs OpenMP locally; the generated file overrides the default heuristics (CPU→OpenMP at 2^13, CPU→GPU at 2^20). If you skip the tuning step, the compile-time defaults stay in effect.
+`fwht_recommend_backend()` and `fwht_recommend_batch_backend()` read `meta/backend_threshold.json` when it exists. `make tune-backend` benchmarks CPU versus OpenMP and writes the selected OpenMP threshold to that file; it preserves the default GPU threshold rather than tuning GPU selection. Without a readable configuration file, the defaults are CPU-to-OpenMP at $2^{13}$ and CPU-to-GPU at $2^{20}$.
 
 ---
 

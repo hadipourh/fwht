@@ -194,7 +194,9 @@ python3 ciphers/simon/simon32_dl_sweep.py \
   --output-dir ./build/simon_runs
 ```
 
-Each CSV row is one top result for one fixed input difference. This writes:
+Each CSV row is one top nontrivial output-mask result for one fixed input difference.
+The zero output mask is excluded because its differential-linear coefficient is identically one.
+This writes:
 
 - `simon32_5r_key_1918111009080100_dl_fixed_input_differences_top5.csv`
 

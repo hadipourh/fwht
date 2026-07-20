@@ -1,117 +1,106 @@
-# Helper Makefile to build tests/compare_sboxu_fwht.cpp with platform-specific
-# OpenMP settings. Usage:
-#   make -C tests                  # build using defaults
-#   make -C tests LIBOMP_LIBDIR=... LIBOMP_INCDIR=...  # override libomp paths
+# Build the native upstream sboxU scalar-WHT comparison.
+#
+# Usage:
+#   make -C bench -f Makefile.sboxu
+#   ../build/compare_sboxu_fwht --mode scalar --max-exp 20
+#
+# The upstream CMake project currently has an empty aggregate sboxU_CPP target.
+# This helper builds the linkable libstatistics target (and its libcore dependency)
+# directly, which contains cpp_walsh_transform.
 
 ROOT_DIR := ..
 BUILD_DIR := $(ROOT_DIR)/build
 TARGET := $(BUILD_DIR)/compare_sboxu_fwht
-PLATFORM_FILE := $(BUILD_DIR)/.platform
+PARALLEL_TARGET := $(BUILD_DIR)/compare_sboxu_fwht_parallel
 FWHT_STATIC := $(ROOT_DIR)/lib/libfwht.a
 
 COMPARE_SRC := $(ROOT_DIR)/bench/compare_sboxu_fwht.cpp
-SBOXU_DIR := $(ROOT_DIR)/otherlibs/sboxU/sboxU/sboxU_cython
-
-SBOXU_SRCS := \
-	$(SBOXU_DIR)/sboxu_cpp_diff_lin.cpp \
-	$(SBOXU_DIR)/sboxu_cpp_utils.cpp
-
-SOURCES := $(COMPARE_SRC) $(SBOXU_SRCS)
-
-CXX ?= clang++
-CXXFLAGS ?= -std=c++17 -O3
-INCFLAGS := -I$(ROOT_DIR)/include -I$(SBOXU_DIR)
-
-CUDA_AVAILABLE := $(shell which nvcc 2>/dev/null)
-ifdef CUDA_AVAILABLE
-	CXXFLAGS += -DUSE_CUDA
-	CUDA_LDFLAGS := -L/usr/local/cuda/lib64 -lcudart
-	CUDA_PATH := $(shell dirname $(shell dirname $(shell which nvcc)))
-	ifneq ($(CUDA_PATH),)
-	CUDA_LDFLAGS := -L$(CUDA_PATH)/lib64 -lcudart
-	endif
-else
-	CUDA_LDFLAGS :=
-endif
+PARALLEL_COMPARE_SRC := $(ROOT_DIR)/bench/compare_sboxu_fwht_parallel.cpp
+SBOXU_CPP_DIR := $(ROOT_DIR)/otherlibs/sboxU/sboxU/cpp
+SBOXU_BUILD_DIR := $(BUILD_DIR)/sboxu-cpp
+SBOXU_STATISTICS_LIB := $(SBOXU_BUILD_DIR)/liblibstatistics.a
+SBOXU_CORE_LIB := $(SBOXU_BUILD_DIR)/liblibcore.a
+SBOXU_SOURCES := $(shell find $(SBOXU_CPP_DIR) -type f \( -name '*.cpp' -o -name '*.hpp' \) -print)
+SBOXU_COMMIT := $(shell git -C $(ROOT_DIR)/otherlibs/sboxU rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
 
 UNAME_S := $(shell uname -s)
-PREV_PLATFORM := $(strip $(shell cat $(PLATFORM_FILE) 2>/dev/null))
-ifeq ($(PREV_PLATFORM),)
-PLATFORM_MISMATCH := 1
-else ifneq ($(PREV_PLATFORM),$(UNAME_S))
-PLATFORM_MISMATCH := 1
+SBOXU_CLANG := /opt/homebrew/opt/llvm/bin/clang++
+
+ifeq ($(origin CXX), default)
+ifeq ($(UNAME_S),Darwin)
+ifneq ($(wildcard $(SBOXU_CLANG)),)
+CXX := $(SBOXU_CLANG)
 else
-PLATFORM_MISMATCH := 0
+CXX := clang++
 endif
+else
+CXX := c++
+endif
+endif
+
+CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -pedantic
+CPPFLAGS := -I$(ROOT_DIR)/include -isystem $(SBOXU_CPP_DIR) -DSBOXU_GIT_COMMIT=\"$(SBOXU_COMMIT)\"
+SBOXU_CMAKE_WARNING_FLAGS := -Wno-parentheses -Wno-reorder-ctor -Wno-sign-compare
 
 ifeq ($(UNAME_S),Darwin)
 LIBOMP_INCDIR ?= /opt/homebrew/opt/libomp/include
 LIBOMP_LIBDIR ?= /opt/homebrew/opt/libomp/lib
-OMP_CFLAGS := -Xpreprocessor -fopenmp
+OMP_CXXFLAGS := -fopenmp -isystem $(LIBOMP_INCDIR)
+OMP_LDFLAGS := -fopenmp -L$(LIBOMP_LIBDIR) -Wl,-rpath,$(LIBOMP_LIBDIR)
+SBOXU_CMAKE_LDFLAGS := -L$(LIBOMP_LIBDIR) -Wl,-rpath,$(LIBOMP_LIBDIR)
 else
-LIBOMP_INCDIR ?=
-LIBOMP_LIBDIR ?=
-OMP_CFLAGS := -fopenmp
+OMP_CXXFLAGS := -fopenmp
+OMP_LDFLAGS := -fopenmp
+SBOXU_CMAKE_LDFLAGS :=
 endif
 
-LINUX_GXX := $(and $(findstring Linux,$(UNAME_S)),$(findstring g++,$(notdir $(CXX))))
-
-ifeq ($(UNAME_S),Linux)
-ifeq ($(LIBOMP_LIBDIR),)
-ifneq ($(LINUX_GXX),)
-LIBOMP_LIBDIR :=
+CUDA_AVAILABLE := $(shell command -v nvcc 2>/dev/null)
+ifneq ($(CUDA_AVAILABLE),)
+CUDA_PATH := $(shell dirname $(shell dirname $(CUDA_AVAILABLE)))
+CPPFLAGS += -DUSE_CUDA -I$(CUDA_PATH)/include
+CUDA_LDFLAGS := -L$(CUDA_PATH)/lib64 -lcudart
 else
-AUTO_LIBOMP_LIBDIR := $(shell sh -c 'path=$$(ldconfig -p 2>/dev/null | awk -F"=>" "/libomp\.so/{gsub(/^[ \t]+|[ \t]+$$/,\"\",$$2); print $$2; exit}"); if [ -n "$$path" ]; then dirname $$path; fi')
-LIBOMP_LIBDIR := $(AUTO_LIBOMP_LIBDIR)
-endif
-endif
+CUDA_LDFLAGS :=
 endif
 
-ifneq ($(LIBOMP_INCDIR),)
-OMP_CFLAGS += -isystem $(LIBOMP_INCDIR)
-endif
+.PHONY: all clean help ensure-libfwht
 
-OMP_LINK_LIB := -lomp
-ifneq ($(LINUX_GXX),)
-OMP_LINK_LIB :=
-endif
+all: $(TARGET) $(PARALLEL_TARGET)
 
-OMP_LDFLAGS := $(OMP_LINK_LIB)
-ifneq ($(LIBOMP_LIBDIR),)
-OMP_LDFLAGS := -L$(LIBOMP_LIBDIR) $(OMP_LINK_LIB)
-endif
-
-.PHONY: all clean help
-
-all: $(TARGET)
-
-FWHT_LIBDIR := $(abspath $(ROOT_DIR)/lib)
-
-$(TARGET): ensure_libfwht $(SOURCES) $(FWHT_STATIC)
-	$(CXX) $(CXXFLAGS) $(INCFLAGS) $(OMP_CFLAGS) $(SOURCES) -L$(FWHT_LIBDIR) -lfwht $(CUDA_LDFLAGS) $(OMP_LDFLAGS) -Wl,-rpath,$(FWHT_LIBDIR) -o $@
-
-.PHONY: ensure_libfwht
-ensure_libfwht:
+$(SBOXU_STATISTICS_LIB): $(SBOXU_SOURCES) $(SBOXU_CPP_DIR)/CMakeLists.txt
 	@mkdir -p $(BUILD_DIR)
-	@if [ ! -f $(PLATFORM_FILE) ]; then echo $(UNAME_S) > $(PLATFORM_FILE); fi
-	@if [ $(PLATFORM_MISMATCH) -eq 1 ] || [ ! -f $(BUILD_DIR)/fwht_core.o ]; then \
-		if [ $(PLATFORM_MISMATCH) -eq 1 ]; then \
-			$(MAKE) -C $(ROOT_DIR) clean; \
-		fi; \
-		$(MAKE) -C $(ROOT_DIR); \
-		echo $(UNAME_S) > $(PLATFORM_FILE); \
-	fi
+	cmake -S $(SBOXU_CPP_DIR) -B $(SBOXU_BUILD_DIR) \
+		-DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_CXX_COMPILER=$(CXX) \
+		-DCMAKE_CXX_FLAGS_RELEASE="$(SBOXU_CMAKE_WARNING_FLAGS)" \
+		-DCMAKE_EXE_LINKER_FLAGS="$(SBOXU_CMAKE_LDFLAGS)"
+	cmake --build $(SBOXU_BUILD_DIR) --target libstatistics --parallel
+
+ensure-libfwht:
+	$(MAKE) -C $(ROOT_DIR) lib
+
+$(TARGET): ensure-libfwht $(COMPARE_SRC) $(SBOXU_STATISTICS_LIB) $(SBOXU_CORE_LIB)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(OMP_CXXFLAGS) $(COMPARE_SRC) \
+		$(FWHT_STATIC) $(SBOXU_STATISTICS_LIB) $(SBOXU_CORE_LIB) \
+		$(CUDA_LDFLAGS) $(OMP_LDFLAGS) -o $@
+
+$(PARALLEL_TARGET): ensure-libfwht $(PARALLEL_COMPARE_SRC) $(SBOXU_STATISTICS_LIB) $(SBOXU_CORE_LIB)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(OMP_CXXFLAGS) $(PARALLEL_COMPARE_SRC) \
+		$(FWHT_STATIC) $(SBOXU_STATISTICS_LIB) $(SBOXU_CORE_LIB) \
+		$(CUDA_LDFLAGS) $(OMP_LDFLAGS) -o $@
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGET) $(PARALLEL_TARGET)
+	rm -rf $(SBOXU_BUILD_DIR)
 
 help:
 	@echo "Targets:"
-	@echo "  all (default)    Build compare_sboxu_fwht"
-	@echo "  clean            Remove the comparison binary"
+	@echo "  all (default)    Build scalar and parallel sboxU/LibFWHT comparisons"
+	@echo "  clean            Remove comparison binaries and the sboxU CMake build"
 	@echo
 	@echo "Variables:"
-	@echo "  CXX              Compiler (default: clang++)"
-	@echo "  CXXFLAGS         Extra compiler flags (default: -std=c++17 -O3)"
-	@echo "  LIBOMP_INCDIR    Override OpenMP include path"
-	@echo "  LIBOMP_LIBDIR    Override OpenMP library path"
+	@echo "  CXX              C++ compiler; Homebrew LLVM clang++ is selected on macOS"
+	@echo "  LIBOMP_INCDIR    OpenMP include directory on macOS"
+	@echo "  LIBOMP_LIBDIR    OpenMP library directory on macOS"

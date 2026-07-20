@@ -207,7 +207,7 @@ static void speck32_linear_sweep_write_rows(FILE* output,
         const double* spectrum = spectra + chunk_index * spectrum_length;
         size_t rank;
 
-        speck32_sweep_collect_top_entries(spectrum, spectrum_length, options->top_k, entries);
+        speck32_sweep_collect_top_entries(spectrum, spectrum_length, 0u, options->top_k, entries);
 
         for (rank = 0u; rank < options->top_k; ++rank) {
             char metric_buffer[64];

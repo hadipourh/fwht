@@ -108,6 +108,10 @@ static bool speck32_is_power_of_2(size_t n) {
     return n != 0u && (n & (n - 1u)) == 0u;
 }
 
+static bool speck32_rounds_supported(unsigned int rounds) {
+    return rounds >= 1u && rounds <= SPECK32_EXACT_MAX_ROUNDS;
+}
+
 static uint16_t speck32_rotl16_host(uint16_t value, unsigned int amount) {
     amount &= 15u;
     if (amount == 0u) {
@@ -131,7 +135,7 @@ static int speck32_init_round_keys_from_le64(uint64_t master_key,
     uint16_t l_schedule[SPECK32_EXACT_MAX_ROUNDS + 3u];
     unsigned int round_index;
 
-    if (!speck32_exact_rounds_supported(rounds) || out_round_keys == NULL) {
+    if (!speck32_rounds_supported(rounds) || out_round_keys == NULL) {
         return 0;
     }
 
@@ -463,7 +467,8 @@ __global__ void speck32_topk_stage_kernel(const double* spectra,
                                           size_t batch,
                                           size_t top_k,
                                           SpeckGpuCandidate* stage,
-                                          size_t stage_blocks) {
+                                          size_t stage_blocks,
+                                          bool exclude_zero_mask) {
     __shared__ double top_scores[kTopKMax];
     __shared__ double top_values[kTopKMax];
     __shared__ uint32_t top_masks[kTopKMax];
@@ -497,7 +502,7 @@ __global__ void speck32_topk_stage_kernel(const double* spectra,
         const double value = spectrum[static_cast<size_t>(idx)];
         const double score = fabs(value);
 
-        if (score > top_scores[k - 1u]) {
+        if ((!exclude_zero_mask || idx != 0u) && score > top_scores[k - 1u]) {
             while (atomicCAS(&lock_flag, 0, 1) != 0) {
             }
             speck32_topk_insert(score,
@@ -793,7 +798,8 @@ static fwht_status_t speck32_prepare_codebook(speck32_exact_gpu_context_t* ctx,
 
 static fwht_status_t speck32_reduce_topk(speck32_exact_gpu_context_t* ctx,
                                          size_t batch,
-                                         size_t top_k) {
+                                         size_t top_k,
+                                         bool exclude_zero_mask) {
     fwht_status_t status;
     const uint64_t n = static_cast<uint64_t>(ctx->spectrum_length);
     const unsigned int blocks_for_n = speck32_choose_grid_x(ctx, n, 8u, 128u);
@@ -815,7 +821,8 @@ static fwht_status_t speck32_reduce_topk(speck32_exact_gpu_context_t* ctx,
                                                 batch,
                                                 top_k,
                                                 ctx->d_top_stage,
-                                                stage_blocks);
+                                                stage_blocks,
+                                                exclude_zero_mask);
     SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
 
     speck32_topk_merge_kernel<<<static_cast<unsigned int>(batch),
@@ -1052,7 +1059,7 @@ fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_topk(speck32_exact_gpu_context
     if (key_count == 0u || mask_count == 0u) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    if (!speck32_exact_rounds_supported(rounds)) {
+    if (!speck32_rounds_supported(rounds)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if (mask_count > ctx->max_chunk_size || top_k == 0u || top_k > ctx->max_top_k || top_k > kTopKMax) {
@@ -1189,7 +1196,7 @@ fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_topk(speck32_exact_gpu_context
         SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
     }
 
-    status = speck32_reduce_topk(ctx, mask_count, top_k);
+    status = speck32_reduce_topk(ctx, mask_count, top_k, false);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -1217,7 +1224,7 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
     if (key_count == 0u || difference_count == 0u) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    if (!speck32_exact_rounds_supported(rounds)) {
+    if (!speck32_rounds_supported(rounds)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if (difference_count > ctx->max_chunk_size || top_k == 0u || top_k > ctx->max_top_k || top_k > kTopKMax) {
@@ -1344,7 +1351,7 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
         SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
     }
 
-    status = speck32_reduce_topk(ctx, difference_count, top_k);
+    status = speck32_reduce_topk(ctx, difference_count, top_k, true);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -1376,7 +1383,7 @@ fwht_status_t fwht_speck32_gpu_dl_pinned_coefficients(speck32_exact_gpu_context_
     if (key_count == 0u) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    if (!speck32_exact_rounds_supported(rounds)) {
+    if (!speck32_rounds_supported(rounds)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
