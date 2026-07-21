@@ -38,15 +38,24 @@ make simon32-linear NO_CUDA=1
 make simon32-dl NO_CUDA=1
 ```
 
-For CUDA-enabled builds:
+When `nvcc` is installed and usable, libfwht enables CUDA automatically. Build
+without `NO_CUDA=1`:
 
 ```bash
-make simon32-linear USE_CUDA=1
-make simon32-dl USE_CUDA=1
+make test-simon32
+make simon32-linear
+make simon32-dl
 ```
 
 The `simon32-linear` target also builds `build/simon32_linear_sweep`, and `simon32-dl`
 also builds `build/simon32_dl_sweep`.
+
+For tools that accept `--backend`, select `gpu` explicitly or use `auto` to
+choose the available CUDA FWHT backend. Together with `--codebook`, the requested
+forward or inverse Simon32 codebook is constructed by a CUDA grid-stride kernel
+from the regular expanded round keys, then copied into the existing exact-analysis
+buffer. The truth-table and histogram routines remain the standalone C
+implementation.
 
 ## Self-Test
 
@@ -181,7 +190,9 @@ python3 ciphers/simon/simon32_dl_sweep.py \
   --output-dir ./build/simon_runs
 ```
 
-Each CSV row is one top result for one fixed input difference. This writes:
+Each CSV row is one top nontrivial output-mask result for one fixed input difference.
+The zero output mask is excluded because its differential-linear coefficient is identically one.
+This writes:
 
 - `simon32_5r_key_1918111009080100_dl_fixed_input_differences_top5.csv`
 
@@ -202,13 +213,23 @@ This uses the same random key sample for every fixed input difference in the swe
 
 ## GPU Backend Notes
 
-- The Simon GPU tools currently run on CUDA device 0 (fixed).
-- The `--gpu-device` option was removed from `build/simon32_dl`, `build/simon32_dl_sweep`, and `build/simon32_linear_sweep`.
-- If you need a different physical GPU, use process-level isolation such as `CUDA_VISIBLE_DEVICES`.
-- The exact DL GPU sweep path builds derivative histograms as pair counts in `uint32`, then expands to `double` before FWHT. This keeps the result exact while reducing histogram atomic bandwidth.
-- In many-key RMS mode, scaling is applied once in the final RMS kernel; this is algebraically equivalent to scaling each key before accumulation.
+- `build/simon32_dl`, `build/simon32_linear_sweep`, and
+  `build/simon32_dl_sweep` accept `--backend auto|cpu|openmp|gpu`.
+- CUDA codebook construction uses device 0. Use `CUDA_VISIBLE_DEVICES` to select
+  a different physical GPU before launching a tool.
+- With `--codebook` and a GPU-capable backend, CUDA builds the needed map on
+  device. Linear fixed-input searches use an inverse map; linear fixed-output
+  and DL fixed-input searches use a forward map.
+- The completed map is copied to the host exact-analysis buffer. Host-side
+  truth-table or derivative construction is then transformed by libfwht's
+  selected backend, including the generic CUDA FWHT backend when requested.
+- Pinned-pair queries do not allocate a codebook or invoke the FWHT.
 
-Direct GPU sweep examples:
+The full $2^{32}$ codebook is 16 GiB on both host and device. Full-spectrum
+requests additionally need the documented 32 GiB host spectrum, plus enough
+device memory for the generic CUDA FWHT working buffers.
+
+Direct GPU codebook sweep examples:
 
 ```bash
 ./build/simon32_dl_sweep \
@@ -216,6 +237,7 @@ Direct GPU sweep examples:
   --num-keys 5 \
   --seed 0x1234 \
   --backend gpu \
+  --codebook \
   --chunk-size 1 \
   --top 5 \
   --csv-output ciphers/simon/results/dl_r10_gpu.csv \
@@ -229,6 +251,7 @@ Direct GPU sweep examples:
   --seed 0x1234 \
   --fixed-side output \
   --backend gpu \
+  --codebook \
   --chunk-size 1 \
   --top 5 \
   --csv-output ciphers/simon/results/linear_r10_gpu.csv \
@@ -239,4 +262,3 @@ Direct GPU sweep examples:
 
 The full exact linear and DL runs use a `2^32` double buffer. That is about 32 GiB for the spectrum alone.
 For many keys, the tools keep one more `2^32` double array for the running sum of squares, so the minimum becomes about 64 GiB before any codebook.
-For the DL GPU sweep backend, there is also a temporary `uint32` pair-count buffer of length `2^32` (about 16 GiB per active chunk) used before FWHT.

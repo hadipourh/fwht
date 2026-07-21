@@ -163,7 +163,9 @@ python3 ciphers/speck/speck32_dl_sweep.py \
   --output-dir ./build/speck_runs
 ```
 
-Each CSV row is one top result for one fixed input difference. This writes:
+Each CSV row is one top nontrivial output-mask result for one fixed input difference.
+The zero output mask is excluded because its differential-linear coefficient is identically one.
+This writes:
 
 - `speck32_5r_key_1918111009080100_dl_fixed_input_differences_top5.csv`
 

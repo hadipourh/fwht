@@ -119,6 +119,17 @@ GPU implementation note for exact 32-bit mode:
 - It is exact to count unordered derivative pairs once in `uint32` bins and multiply by 2 before FWHT.
 - In many-key RMS mode, it is exact to accumulate squared unnormalized FWHT values and apply normalization once at the end.
 
+### KATAN32 On-Device Sweep Path
+
+KATAN32 sweep binaries use a dedicated device-resident path with `--backend gpu` (and with `--backend auto` when CUDA is available). It builds one direction-specific 32-bit permutation codebook on the GPU, synthesizes each linear truth table or DL derivative histogram on the GPU, runs an exact signed-64-bit FWHT, accumulates RMS there when several keys are requested, and copies back only the final top-$k$ entries.
+
+- The `uint32_t` codebook occupies 16 GiB.
+- Each exact `int64_t` spectrum occupies 32 GiB. A 32-bit integer transform is not sufficient because a Walsh coefficient can equal $2^{32}$.
+- One-key sweeps with `--chunk-size 1` require roughly 48 GiB plus CUDA runtime overhead. A 96 GB RTX PRO 6000 can normally use `--chunk-size 2` for one-key jobs, subject to available free VRAM.
+- RMS sweeps require a second 32 GiB `double` accumulator. Use `--chunk-size 1` on a 96 GB card; the working set is about 80 GiB plus runtime overhead.
+- The DL histogram uses 64-bit atomic increments, so every derivative count remains exact. The FWHT and top-$k$ comparison are also integer-exact; only the final normalized values and RMS are represented as `double`.
+- GPU top-$k$ is limited to 64 entries. The GPU path always retains the codebook on device because the 528 fixed HW1/HW2 selectors amortize its construction; `--codebook` is therefore not needed for GPU runs.
+
 Exact formula:
 
 $$

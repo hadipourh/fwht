@@ -274,7 +274,7 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--key", type=parse_int, default=None, help="64-bit key in hex or decimal")
     parser.add_argument("--num-keys", type=int, default=None, help="number of uniformly random master keys")
     parser.add_argument("--seed", type=parse_int, default=None, help="seed for the random multi-key experiment")
-    parser.add_argument("--top-k", type=int, default=5, help="top results per fixed input difference")
+    parser.add_argument("--top-k", type=int, default=5, help="top nontrivial output masks per fixed input difference")
     parser.add_argument(
         "--output-dir",
         type=Path,

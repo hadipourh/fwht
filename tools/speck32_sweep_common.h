@@ -355,6 +355,7 @@ static void speck32_sweep_merge_top_entries(speck32_sweep_top_entry_t* dst,
 
 static void speck32_sweep_collect_top_entries(const double* values,
                                               size_t value_count,
+                                              size_t first_index,
                                               size_t top_k,
                                               speck32_sweep_top_entry_t* entries) {
     speck32_sweep_top_entry_t* local_entries = NULL;
@@ -378,7 +379,7 @@ static void speck32_sweep_collect_top_entries(const double* values,
                 size_t value_index;
 
                 #pragma omp for schedule(static)
-                for (value_index = 0u; value_index < value_count; ++value_index) {
+                for (value_index = first_index; value_index < value_count; ++value_index) {
                     speck32_sweep_insert_top_entry(thread_entries,
                                                    top_k,
                                                    (uint32_t)value_index,
@@ -394,7 +395,7 @@ static void speck32_sweep_collect_top_entries(const double* values,
 #endif
 
     if (local_entries == NULL) {
-        for (index = 0u; index < value_count; ++index) {
+        for (index = first_index; index < value_count; ++index) {
             speck32_sweep_insert_top_entry(entries, top_k, (uint32_t)index, values[index]);
         }
     }

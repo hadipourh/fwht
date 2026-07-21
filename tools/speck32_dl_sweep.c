@@ -39,7 +39,7 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "  --num-keys <n>        Use n uniformly random 64-bit master keys and report RMS over keys.\n"
             "  --seed <u64>          Seed for the random master-key generator in multi-key mode.\n"
             "  --csv-output <path>   Output CSV file path.\n"
-            "  --top <n>             Top results to store per fixed input difference (default: 5).\n"
+            "  --top <n>             Top nontrivial output masks to store per fixed input difference (default: 5).\n"
             "  --chunk-size <n>      Fixed input differences to keep in memory at once. Default: auto.\n"
             "  --backend <name>      WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>         OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
@@ -54,6 +54,7 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "  It keeps a small chunk of full 2^32 spectra resident so that one key schedule and one\n"
             "  optional forward codebook can be reused across multiple fixed input differences before\n"
             "  moving on.\n"
+            "  The zero output mask is excluded because its differential-linear coefficient is always 1.\n"
             "\n"
             "Examples:\n"
             "  %s --rounds 5 --key 0x1918111009080100 --csv-output dl.csv --dry-run\n"
@@ -177,7 +178,7 @@ static void speck32_dl_sweep_write_rows(FILE* output,
         const double* spectrum = spectra + chunk_index * spectrum_length;
         size_t rank;
 
-        speck32_sweep_collect_top_entries(spectrum, spectrum_length, options->top_k, entries);
+        speck32_sweep_collect_top_entries(spectrum, spectrum_length, 1u, options->top_k, entries);
 
         for (rank = 0u; rank < options->top_k; ++rank) {
             char metric_buffer[64];

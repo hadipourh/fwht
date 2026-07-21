@@ -207,76 +207,7 @@ static void simon32_linear_sweep_write_rows(FILE* output,
         const double* spectrum = spectra + chunk_index * spectrum_length;
         size_t rank;
 
-        speck32_sweep_collect_top_entries(spectrum, spectrum_length, options->top_k, entries);
-
-        for (rank = 0u; rank < options->top_k; ++rank) {
-            char metric_buffer[64];
-            char abs_buffer[64];
-
-            if (entries[rank].score < 0.0) {
-                break;
-            }
-
-            speck32_sweep_format_abs_power_of_two(entries[rank].value, abs_buffer, sizeof(abs_buffer));
-            if (use_rms) {
-                strncpy(metric_buffer, abs_buffer, sizeof(metric_buffer));
-                metric_buffer[sizeof(metric_buffer) - 1u] = '\0';
-            } else {
-                speck32_sweep_format_signed_power_of_two(entries[rank].value,
-                                                         metric_buffer,
-                                                         sizeof(metric_buffer));
-            }
-
-            fprintf(output,
-                    "%u,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s\n",
-                    options->rounds,
-                    simon32_linear_sweep_key_mode_name(options),
-                    key_hex,
-                    num_keys_text,
-                    seed_hex,
-                    fixed_side,
-                    fixed_mask,
-                    simon32_exact_hamming_weight(fixed_mask),
-                    rank + 1u,
-                    entries[rank].mask,
-                    metric_name,
-                    metric_buffer,
-                    abs_buffer);
-        }
-    }
-}
-
-static void simon32_linear_sweep_write_rows_from_top(FILE* output,
-                                                     const simon32_linear_sweep_options_t* options,
-                                                     const uint32_t* fixed_masks,
-                                                     const simon32_exact_top_entry_t* top_entries,
-                                                     size_t chunk_size) {
-    const bool use_rms = options->key_count_is_set && options->key_count > 1u;
-    const char* metric_name = use_rms ? "rms" : "correlation";
-    const char* fixed_side = simon32_linear_sweep_fixed_side_name(options->mode);
-    char key_hex_buffer[32];
-    char num_keys_buffer[32];
-    char seed_hex_buffer[32];
-    const char* key_hex = "";
-    const char* num_keys_text = "";
-    const char* seed_hex = "";
-    size_t chunk_index;
-
-    if (options->key_is_set) {
-        snprintf(key_hex_buffer, sizeof(key_hex_buffer), "0x%016" PRIx64, options->key);
-        key_hex = key_hex_buffer;
-    }
-    if (options->key_count_is_set) {
-        snprintf(num_keys_buffer, sizeof(num_keys_buffer), "%zu", options->key_count);
-        snprintf(seed_hex_buffer, sizeof(seed_hex_buffer), "0x%016" PRIx64, options->seed);
-        num_keys_text = num_keys_buffer;
-        seed_hex = seed_hex_buffer;
-    }
-
-    for (chunk_index = 0u; chunk_index < chunk_size; ++chunk_index) {
-        const uint32_t fixed_mask = fixed_masks[chunk_index];
-        const simon32_exact_top_entry_t* entries = top_entries + chunk_index * options->top_k;
-        size_t rank;
+        speck32_sweep_collect_top_entries(spectrum, spectrum_length, 0u, options->top_k, entries);
 
         for (rank = 0u; rank < options->top_k; ++rank) {
             char metric_buffer[64];
@@ -473,11 +404,29 @@ static int simon32_linear_sweep_parse_options(int argc,
     return 0;
 }
 
+static fwht_status_t simon32_linear_sweep_build_codebook(
+    const simon32_linear_sweep_options_t* options,
+    const simon32_exact_key_t* schedule,
+    uint32_t* codebook,
+    size_t codebook_length,
+    bool forward) {
+    const bool use_gpu = options->backend == FWHT_BACKEND_GPU ||
+        (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
+
+    if (use_gpu) {
+        return forward
+            ? simon32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length, 0)
+            : simon32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length, 0);
+    }
+    return forward
+        ? simon32_exact_build_forward_codebook(schedule, codebook, codebook_length)
+        : simon32_exact_build_inverse_codebook(schedule, codebook, codebook_length);
+}
+
 int main(int argc, char** argv) {
     simon32_linear_sweep_options_t options;
     simon32_exact_key_t schedule;
     fwht_context_t* ctx = NULL;
-    simon32_exact_gpu_context_t* gpu_ctx = NULL;
     fwht_config_t config;
     fwht_status_t status;
     uint32_t* fixed_masks = NULL;
@@ -485,7 +434,6 @@ int main(int argc, char** argv) {
     uint64_t* master_keys = NULL;
     double* spectra = NULL;
     double* sum_squared = NULL;
-    simon32_exact_top_entry_t* gpu_top_entries = NULL;
     speck32_sweep_top_entry_t* entries = NULL;
     FILE* output = NULL;
     size_t selector_count;
@@ -500,7 +448,6 @@ int main(int argc, char** argv) {
     uint64_t total_bytes;
     int parse_status;
     bool use_rms;
-    bool use_gpu_pipeline;
 
     parse_status = simon32_linear_sweep_parse_options(argc, argv, &options);
     if (parse_status > 0) {
@@ -544,8 +491,6 @@ int main(int argc, char** argv) {
 
     total_bytes = (uint64_t)options.chunk_size * (uint64_t)selector_bytes + (uint64_t)codebook_bytes;
     physical_memory_bytes = speck32_sweep_detect_physical_memory_bytes();
-    use_gpu_pipeline = (options.backend == FWHT_BACKEND_GPU) ||
-        (options.backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
 
     simon32_linear_sweep_print_plan(&options,
                                     selector_count,
@@ -560,8 +505,7 @@ int main(int argc, char** argv) {
                 "Refusing to run without --force because the exact Simon32 linear sweep needs huge buffers.\n");
         return 2;
     }
-    if (!use_gpu_pipeline &&
-        physical_memory_bytes != 0u &&
+    if (physical_memory_bytes != 0u &&
         total_bytes > physical_memory_bytes &&
         !options.unsafe_memory) {
         fprintf(stderr,
@@ -581,127 +525,6 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Error: unable to enumerate the fixed masks.\n");
         free(fixed_masks);
         return 1;
-    }
-
-    if (use_gpu_pipeline) {
-        output = fopen(options.csv_output_path, "w");
-        if (output == NULL) {
-            fprintf(stderr,
-                    "Error: unable to open %s for writing (%s).\n",
-                    options.csv_output_path,
-                    strerror(errno));
-            free(fixed_masks);
-            return 1;
-        }
-        simon32_linear_sweep_write_csv_header(output);
-
-        if (options.key_count_is_set) {
-            size_t key_index;
-            uint64_t random_state = options.seed;
-
-            master_keys = (uint64_t*)malloc(effective_key_count * sizeof(*master_keys));
-            if (master_keys == NULL) {
-                fprintf(stderr, "Error: unable to allocate the master-key list (%s).\n", strerror(errno));
-                fclose(output);
-                free(fixed_masks);
-                return 1;
-            }
-
-            for (key_index = 0u; key_index < effective_key_count; ++key_index) {
-                master_keys[key_index] = speck32_sweep_splitmix64_next(&random_state);
-            }
-        }
-
-        gpu_top_entries = (simon32_exact_top_entry_t*)malloc(options.chunk_size * options.top_k * sizeof(*gpu_top_entries));
-        if (gpu_top_entries == NULL) {
-            fprintf(stderr, "Error: unable to allocate the GPU top-k buffer (%s).\n", strerror(errno));
-            free(master_keys);
-            fclose(output);
-            free(fixed_masks);
-            return 1;
-        }
-
-        gpu_ctx = simon32_exact_gpu_context_create(spectrum_length,
-                                                   options.chunk_size,
-                                                   options.top_k,
-                                                   0);
-        if (gpu_ctx == NULL) {
-            fprintf(stderr,
-                    "Error: unable to create the Simon32 GPU context."
-                    " Check CUDA availability and device memory.\n");
-            free(gpu_top_entries);
-            free(master_keys);
-            fclose(output);
-            free(fixed_masks);
-            return 1;
-        }
-
-        for (chunk_start = 0u; chunk_start < selector_count; chunk_start += options.chunk_size) {
-            const size_t current_chunk = (selector_count - chunk_start < options.chunk_size)
-                ? (selector_count - chunk_start)
-                : options.chunk_size;
-
-            fprintf(stderr,
-                    "[%s %zu-%zu/%zu]\n",
-                    simon32_linear_sweep_fixed_side_name(options.mode),
-                    chunk_start + 1u,
-                    chunk_start + current_chunk,
-                    selector_count);
-
-            if (effective_key_count == 1u) {
-                const uint64_t single_key = options.key_is_set ? options.key : master_keys[0u];
-
-                status = simon32_exact_gpu_linear_sweep_chunk_topk(
-                    gpu_ctx,
-                    options.rounds,
-                    &single_key,
-                    1u,
-                    (options.mode == SIMON32_LINEAR_SWEEP_FIXED_INPUT_MASK) ? 1 : 0,
-                    fixed_masks + chunk_start,
-                    current_chunk,
-                    options.use_codebook ? 1 : 0,
-                    options.top_k,
-                    gpu_top_entries);
-            } else {
-                status = simon32_exact_gpu_linear_sweep_chunk_topk(
-                    gpu_ctx,
-                    options.rounds,
-                    master_keys,
-                    effective_key_count,
-                    (options.mode == SIMON32_LINEAR_SWEEP_FIXED_INPUT_MASK) ? 1 : 0,
-                    fixed_masks + chunk_start,
-                    current_chunk,
-                    options.use_codebook ? 1 : 0,
-                    options.top_k,
-                    gpu_top_entries);
-            }
-
-            if (status != FWHT_SUCCESS) {
-                fprintf(stderr,
-                        "Error: GPU linear sweep failed: %s.\n",
-                        fwht_error_string(status));
-                simon32_exact_gpu_context_destroy(gpu_ctx);
-                free(gpu_top_entries);
-                free(master_keys);
-                fclose(output);
-                free(fixed_masks);
-                return 1;
-            }
-
-            simon32_linear_sweep_write_rows_from_top(output,
-                                                     &options,
-                                                     fixed_masks + chunk_start,
-                                                     gpu_top_entries,
-                                                     current_chunk);
-        }
-
-        simon32_exact_gpu_context_destroy(gpu_ctx);
-        free(gpu_top_entries);
-        free(master_keys);
-        fclose(output);
-        free(fixed_masks);
-        printf("wrote %s\n", options.csv_output_path);
-        return 0;
     }
 
     spectra = (double*)malloc(options.chunk_size * spectrum_bytes);
@@ -820,11 +643,12 @@ int main(int argc, char** argv) {
         }
 
         if (options.use_codebook) {
-            if (options.mode == SIMON32_LINEAR_SWEEP_FIXED_INPUT_MASK) {
-                status = simon32_exact_build_inverse_codebook(&schedule, codebook, spectrum_length);
-            } else {
-                status = simon32_exact_build_forward_codebook(&schedule, codebook, spectrum_length);
-            }
+            status = simon32_linear_sweep_build_codebook(
+                &options,
+                &schedule,
+                codebook,
+                spectrum_length,
+                options.mode != SIMON32_LINEAR_SWEEP_FIXED_INPUT_MASK);
             if (status != FWHT_SUCCESS) {
                 fprintf(stderr, "Error: codebook construction failed: %s.\n", fwht_error_string(status));
                 fwht_destroy_context(ctx);
@@ -927,11 +751,12 @@ int main(int argc, char** argv) {
                 }
 
                 if (options.use_codebook) {
-                    if (options.mode == SIMON32_LINEAR_SWEEP_FIXED_INPUT_MASK) {
-                        status = simon32_exact_build_inverse_codebook(&schedule, codebook, spectrum_length);
-                    } else {
-                        status = simon32_exact_build_forward_codebook(&schedule, codebook, spectrum_length);
-                    }
+                    status = simon32_linear_sweep_build_codebook(
+                        &options,
+                        &schedule,
+                        codebook,
+                        spectrum_length,
+                        options.mode != SIMON32_LINEAR_SWEEP_FIXED_INPUT_MASK);
                     if (status != FWHT_SUCCESS) {
                         fprintf(stderr, "Error: codebook construction failed: %s.\n", fwht_error_string(status));
                         fwht_destroy_context(ctx);

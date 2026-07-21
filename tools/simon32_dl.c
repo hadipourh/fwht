@@ -124,7 +124,7 @@ static void print_usage(const char* program) {
             "                            Uses O(1) memory and does not require --force.\n"
             "  --backend <name>          WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>             OpenMP thread count for CPU/OpenMP backend (default: 0 = auto).\n"
-            "  --top <n>                 Print the strongest n masks by absolute value (default: 16).\n"
+            "  --top <n>                 Print the strongest n nontrivial masks by absolute value (default: 16).\n"
             "  --codebook                Precompute the needed codebook instead of streaming. Adds about 16 GiB.\n"
             "  --allow-any-difference    Bypass the Hamming-weight 1 or 2 guideline check.\n"
             "  --verbose                 In pinned-pair RMS mode, also print each per-key coefficient.\n"
@@ -139,6 +139,7 @@ static void print_usage(const char* program) {
             "  Multi-key RMS mode needs one more 2^32 double accumulator, so about 64 GiB before any codebook.\n"
             "  Without --force the tool only reports the plan and exits safely.\n"
             "  Pinned-pair mode (--input-difference + --output-mask) skips the spectrum and FWHT entirely.\n"
+            "  Full-spectrum rankings exclude the trivial zero mask, whose coefficient is always 1.\n"
             "\n"
             "Examples:\n"
             "  %s --rounds 7 --key 0x1918111009080100 --input-difference 0x00000001 --dry-run\n"
@@ -560,7 +561,7 @@ static void print_top_results(const simon32_dl_options_t* options,
                 size_t spectrum_index;
 
                 #pragma omp for schedule(static)
-                for (spectrum_index = 0u; spectrum_index < spectrum_length; ++spectrum_index) {
+                for (spectrum_index = 1u; spectrum_index < spectrum_length; ++spectrum_index) {
                     insert_top_entry(thread_entries,
                                      options->top_k,
                                      (uint32_t)spectrum_index,
@@ -576,15 +577,15 @@ static void print_top_results(const simon32_dl_options_t* options,
 #endif
 
     if (local_entries == NULL) {
-        for (index = 0u; index < spectrum_length; ++index) {
+        for (index = 1u; index < spectrum_length; ++index) {
             insert_top_entry(entries, options->top_k, (uint32_t)index, spectrum[index]);
         }
     }
 
     if (use_rms) {
-        printf("Top %zu RMS differential-linear strengths by absolute value\n", options->top_k);
+        printf("Top %zu nontrivial RMS differential-linear strengths by absolute value\n", options->top_k);
     } else {
-        printf("Top %zu differential-linear coefficients by absolute value\n", options->top_k);
+        printf("Top %zu nontrivial differential-linear coefficients by absolute value\n", options->top_k);
     }
     for (index = 0u; index < options->top_k; ++index) {
         if (entries[index].score < 0.0) {
@@ -1015,6 +1016,24 @@ static int run_pinned_dl(const simon32_dl_options_t* options) {
     return 0;
 }
 
+static fwht_status_t simon32_dl_build_codebook(const simon32_dl_options_t* options,
+                                                const simon32_exact_key_t* schedule,
+                                                uint32_t* codebook,
+                                                size_t codebook_length,
+                                                bool forward) {
+    const bool use_gpu = options->backend == FWHT_BACKEND_GPU ||
+        (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
+
+    if (use_gpu) {
+        return forward
+            ? simon32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length, 0)
+            : simon32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length, 0);
+    }
+    return forward
+        ? simon32_exact_build_forward_codebook(schedule, codebook, codebook_length)
+        : simon32_exact_build_inverse_codebook(schedule, codebook, codebook_length);
+}
+
 int main(int argc, char** argv) {
     simon32_dl_options_t options;
     simon32_exact_key_t schedule;
@@ -1152,11 +1171,11 @@ int main(int argc, char** argv) {
         }
 
         if (options.use_codebook) {
-            if (options.mode == SIMON32_DL_FIXED_INPUT_DIFFERENCE) {
-                status = simon32_exact_build_forward_codebook(&schedule, codebook, spectrum_length);
-            } else {
-                status = simon32_exact_build_inverse_codebook(&schedule, codebook, spectrum_length);
-            }
+            status = simon32_dl_build_codebook(&options,
+                                                &schedule,
+                                                codebook,
+                                                spectrum_length,
+                                                options.mode == SIMON32_DL_FIXED_INPUT_DIFFERENCE);
             if (status != FWHT_SUCCESS) {
                 fprintf(stderr, "Error: codebook construction failed: %s.\n", fwht_error_string(status));
                 fwht_destroy_context(ctx);

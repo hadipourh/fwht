@@ -48,6 +48,14 @@ fwht_status_t simon32_exact_build_forward_codebook(const simon32_exact_key_t* sc
 fwht_status_t simon32_exact_build_inverse_codebook(const simon32_exact_key_t* schedule,
                                                    uint32_t* codebook,
                                                    size_t codebook_length);
+fwht_status_t simon32_exact_gpu_build_forward_codebook(const simon32_exact_key_t* schedule,
+                                                        uint32_t* codebook,
+                                                        size_t codebook_length,
+                                                        int gpu_device);
+fwht_status_t simon32_exact_gpu_build_inverse_codebook(const simon32_exact_key_t* schedule,
+                                                        uint32_t* codebook,
+                                                        size_t codebook_length,
+                                                        int gpu_device);
 
 fwht_status_t simon32_exact_fill_linear_input_truth_table(const simon32_exact_key_t* schedule,
                                                           uint32_t output_mask,

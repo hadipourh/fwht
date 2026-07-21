@@ -1,599 +1,598 @@
+#include "fwht.h"
+#include "statistics/linear.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <cstdint>
-#include <vector>
-#include <random>
-#include <chrono>
-#include <map>
-#include <algorithm>
-#include <string>
-#include <thread>
 #include <fstream>
+#include <iomanip>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
 
+#ifndef SBOXU_GIT_COMMIT
+#define SBOXU_GIT_COMMIT "unknown"
+#endif
 
-static double seconds_between(std::chrono::steady_clock::time_point a,
-                              std::chrono::steady_clock::time_point b);
-
-
-struct BenchResult {
-    size_t n;
-    unsigned int threads;
-    size_t iterations;
-    double sboxu_total_s;
-    double libfwht_total_s;
-    double libfwht_gpu_unpacked_s; // GPU timing after host unpack (always available if GPU)
-    double libfwht_gpu_packed_s;   // GPU timing using packed bits (n <= 64K)
-    double libfwht_gpu_device_s;   // GPU timing with device-resident buffer (kernel only)
-    bool correctness_ok;           // True if all methods agree
+enum class BenchmarkMode {
+    Scalar,
+    Gpu,
 };
 
-static std::vector<BenchResult> g_bench_results;
+struct Options {
+    BenchmarkMode mode = BenchmarkMode::Scalar;
+    unsigned int min_exp = 10;
+    unsigned int max_exp = 20;
+    unsigned int check_max_exp = 13;
+    unsigned int check_trials = 6;
+    unsigned int threads = 1;
+    uint64_t seed = 1234567;
+    size_t iterations = 0;
+    unsigned int samples = 10;
+    double min_sample_seconds = 0.05;
+    std::string csv_path;
+};
 
-#include "fwht.h"
-#include "../otherlibs/sboxU/sboxU/sboxU_cython/sboxu_cpp.hpp"
-#include "../otherlibs/sboxU/sboxU/sboxU_cython/sboxu_cpp_diff_lin.hpp"
+struct TimingSummary {
+    double median_s;
+    double min_s;
+    double max_s;
+};
 
-// Simple assert helper
-static void die(const char* msg) {
-    std::fprintf(stderr, "%s\n", msg);
-    std::exit(1);
+struct ScalarResult {
+    size_t n;
+    size_t iterations;
+    unsigned int samples;
+    unsigned int sboxu_first_samples;
+    TimingSummary sboxu;
+    TimingSummary libfwht;
+    TimingSummary speed_ratio;
+};
+
+struct GpuResult {
+    size_t n;
+    size_t iterations;
+    unsigned int samples;
+    TimingSummary libfwht_total;
+};
+
+static volatile Integer g_result_sink = 0;
+
+static void die(const char* message) {
+    std::fprintf(stderr, "%s\n", message);
+    std::exit(EXIT_FAILURE);
 }
 
-// Generate random Boolean truth table of size n (0/1 values)
-static std::vector<uint8_t> random_bool_table(size_t n) {
-    static std::mt19937_64 rng(1234567);
-    std::bernoulli_distribution dist(0.5);
-    std::vector<uint8_t> f(n);
-    for (size_t i = 0; i < n; ++i) {
-        f[i] = dist(rng) ? 1u : 0u;
+static void die_status(const char* operation, fwht_status_t status) {
+    std::fprintf(stderr, "%s failed: %s\n", operation, fwht_error_string(status));
+    std::exit(EXIT_FAILURE);
+}
+
+static double seconds_between(std::chrono::steady_clock::time_point start,
+                              std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<double>(end - start).count();
+}
+
+static TimingSummary summarize_samples(std::vector<double> values) {
+    if (values.empty()) {
+        die("cannot summarize an empty timing sample set");
     }
-    return f;
+
+    std::sort(values.begin(), values.end());
+    const size_t midpoint = values.size() / 2u;
+    const double median = values.size() % 2u == 0u
+                              ? (values[midpoint - 1u] + values[midpoint]) / 2.0
+                              : values[midpoint];
+    return TimingSummary{median, values.front(), values.back()};
 }
 
-// Pack Boolean table (0/1) into uint64_t words: bit i of word j is f[j*64 + i]
-static std::vector<uint64_t> pack_bits(const std::vector<uint8_t>& f) {
-    const size_t n = f.size();
-    const size_t words = (n + 63) / 64;
-    std::vector<uint64_t> packed(words, 0);
-    for (size_t i = 0; i < n; ++i) {
-        if (f[i]) {
-            size_t w = i / 64;
-            size_t b = i & 63u;
-            packed[w] |= (uint64_t(1) << b);
+static size_t size_from_exponent(unsigned int exponent) {
+    if (exponent >= sizeof(size_t) * 8u) {
+        die("size exponent does not fit in size_t");
+    }
+    return size_t(1) << exponent;
+}
+
+static std::vector<uint8_t> random_bool_table(size_t n, std::mt19937_64& rng) {
+    std::bernoulli_distribution distribution(0.5);
+    std::vector<uint8_t> table(n);
+    for (size_t index = 0; index < n; ++index) {
+        table[index] = distribution(rng) ? 1u : 0u;
+    }
+    return table;
+}
+
+static std::vector<uint64_t> pack_bits(const std::vector<uint8_t>& table) {
+    std::vector<uint64_t> packed((table.size() + 63u) / 64u, 0u);
+    for (size_t index = 0; index < table.size(); ++index) {
+        if (table[index] != 0u) {
+            packed[index / 64u] |= uint64_t(1) << (index % 64u);
         }
     }
     return packed;
 }
 
-// Build SboxU Sbox from Boolean truth table: here we interpret f(x) as a 0/1 output.
-// For Walsh on a single Boolean function, SboxU expects an Sbox of outputs, we use 0/1.
-static Sbox truth_table_to_sbox(const std::vector<uint8_t>& f) {
-    Sbox s(f.size());
-    for (size_t i = 0; i < f.size(); ++i) {
-        s[i] = static_cast<BinWord>(f[i]);
+static cpp_S_box truth_table_to_sbox(const std::vector<uint8_t>& table,
+                                     unsigned int input_bits) {
+    std::vector<BinWord> lookup_table(table.size());
+    for (size_t index = 0; index < table.size(); ++index) {
+        lookup_table[index] = static_cast<BinWord>(table[index]);
     }
-    return s;
+    return cpp_S_box(lookup_table, input_bits, 1);
 }
 
-static std::vector<int32_t> truth_table_to_signed(const std::vector<uint8_t>& f) {
-    std::vector<int32_t> out(f.size());
-    for (size_t i = 0; i < f.size(); ++i) {
-        out[i] = f[i] ? -1 : 1;
-    }
-    return out;
-}
-
-static double benchmark_gpu_device_kernel(const std::vector<int32_t>& seed,
-                                          size_t n,
-                                          size_t iters) {
-#ifdef USE_CUDA
-    if (!fwht_has_gpu()) {
-        return 0.0;
-    }
-
-    const size_t bytes = n * sizeof(int32_t);
-    int32_t* d_data = NULL;
-    int32_t* d_seed = NULL;
-    fwht_status_t status = fwht_gpu_device_alloc(reinterpret_cast<void**>(&d_data), bytes);
-    if (status != FWHT_SUCCESS) {
-        return 0.0;
-    }
-
-    status = fwht_gpu_device_alloc(reinterpret_cast<void**>(&d_seed), bytes);
-    if (status != FWHT_SUCCESS) {
-        fwht_gpu_device_free(d_data);
-        return 0.0;
-    }
-
-    status = fwht_gpu_memcpy_h2d(d_seed, seed.data(), bytes);
-    if (status != FWHT_SUCCESS) {
-        fwht_gpu_device_free(d_data);
-        fwht_gpu_device_free(d_seed);
-        return 0.0;
-    }
-
-    auto t0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < iters; ++i) {
-        // Restore seed data on device
-        status = fwht_gpu_memcpy_h2d(d_data, seed.data(), bytes);
-        if (status != FWHT_SUCCESS) {
-            fwht_gpu_device_free(d_data);
-            fwht_gpu_device_free(d_seed);
-            return 0.0;
-        }
-        
-        status = fwht_batch_i32_cuda_device(d_data, n, 1);
-        if (status != FWHT_SUCCESS) {
-            fwht_gpu_device_free(d_data);
-            fwht_gpu_device_free(d_seed);
-            return 0.0;
-        }
-    }
-    auto t1 = std::chrono::steady_clock::now();
-
-    std::vector<int32_t> scratch(n);
-    status = fwht_gpu_memcpy_d2h(scratch.data(), d_data, bytes);
-    if (status != FWHT_SUCCESS) {
-        fwht_gpu_device_free(d_data);
-        fwht_gpu_device_free(d_seed);
-        return 0.0;
-    }
-
-    fwht_gpu_device_free(d_data);
-    fwht_gpu_device_free(d_seed);
-    return seconds_between(t0, t1);
-#else
-    (void)seed;
-    (void)n;
-    (void)iters;
-    return 0.0;
-#endif
-}
-
-static bool use_bitpacked_path(size_t n) {
-    return n <= (1u << 16);
-}
-
-template <typename T>
-static void print_spectrum(const char* label,
-                           const char* function_name,
-                           const std::vector<T>& values) {
-    std::printf("  %s (%s): [", label, function_name);
-    for (size_t i = 0; i < values.size(); ++i) {
-        long long v = static_cast<long long>(values[i]);
-        std::printf("%lld", v);
-        if (i + 1 != values.size()) {
-            std::printf(", ");
-        }
-    }
-    std::printf("]\n");
-}
-
-static void check_correctness(size_t print_limit_n, size_t max_n) {
-    std::printf("[check] verifying SboxU vs libfwht spectra up to n=%zu...\n", max_n);
-
-    const int trials_per_size = 6;
-    for (size_t n = 2; n <= max_n; n <<= 1) {
-        for (int trial = 0; trial < trials_per_size; ++trial) {
-            auto f = random_bool_table(n);
-            auto packed = pack_bits(f);
-            auto signed_data = truth_table_to_signed(f);
-            Sbox s = truth_table_to_sbox(f);
-
-            std::vector<Integer> w_sboxu = walsh_spectrum_coord(s);
-            std::vector<int32_t> w_fwht(n);
-            fwht_status_t st;
-            if (use_bitpacked_path(n)) {
-                st = fwht_boolean_packed(packed.data(), w_fwht.data(), n);
-            } else {
-                w_fwht = signed_data;
-                st = fwht_i32(w_fwht.data(), n);
-            }
-            if (st != FWHT_SUCCESS) {
-                std::fprintf(stderr, "fwht_boolean_packed failed: %s\n", fwht_error_string(st));
-                std::exit(1);
-            }
-
-            if (w_sboxu.size() != w_fwht.size()) {
-                die("Output length mismatch between libraries");
-            }
-
-            for (size_t i = 0; i < n; ++i) {
-                if (w_sboxu[i] != static_cast<Integer>(w_fwht[i])) {
-                    std::fprintf(stderr,
-                                 "Mismatch at n=%zu trial=%d index=%zu: SboxU=%lld, libfwht=%d\n",
-                                 n, trial, i,
-                                 static_cast<long long>(w_sboxu[i]), static_cast<int>(w_fwht[i]));
-                    std::exit(1);
-                }
-            }
-
-            if (trial == 0 && n <= print_limit_n) {
-                std::printf("Example spectra for n=%zu using walsh_spectrum_coord (SboxU) and fwht_boolean_packed (libfwht):\n", n);
-                print_spectrum("SboxU spectrum", "walsh_spectrum_coord", w_sboxu);
-                print_spectrum("libfwht spectrum", "fwht_boolean_packed", w_fwht);
-            }
+static std::vector<int32_t> libfwht_walsh_transform(const std::vector<uint8_t>& table) {
+    std::vector<int32_t> spectrum(table.size(), 1);
+    for (size_t index = 0; index < table.size(); ++index) {
+        if (table[index] != 0u) {
+            spectrum[index] = -1;
         }
     }
 
-    std::printf("[ok] correctness confirmed up to n=%zu.\n", max_n);
+    const fwht_status_t status =
+        fwht_i32_backend(spectrum.data(), spectrum.size(), FWHT_BACKEND_CPU);
+    if (status != FWHT_SUCCESS) {
+        die_status("fwht_i32_backend(FWHT_BACKEND_CPU)", status);
+    }
+    return spectrum;
 }
 
-static double seconds_between(std::chrono::steady_clock::time_point a,
-                              std::chrono::steady_clock::time_point b) {
-    return std::chrono::duration<double>(b - a).count();
+static void require_matching_spectra(const std::vector<Integer>& sboxu_spectrum,
+                                     const std::vector<int32_t>& libfwht_spectrum,
+                                     size_t n,
+                                     unsigned int trial) {
+    if (sboxu_spectrum.size() != libfwht_spectrum.size()) {
+        die("output length mismatch between sboxU and libfwht");
+    }
+
+    for (size_t index = 0; index < n; ++index) {
+        if (sboxu_spectrum[index] != static_cast<Integer>(libfwht_spectrum[index])) {
+            std::fprintf(stderr,
+                         "spectrum mismatch at n=%zu trial=%u index=%zu: sboxU=%lld libfwht=%d\n",
+                         n,
+                         trial,
+                         index,
+                         static_cast<long long>(sboxu_spectrum[index]),
+                         static_cast<int>(libfwht_spectrum[index]));
+            std::exit(EXIT_FAILURE);
+        }
+    }
 }
 
-static int log2_size(size_t n) {
-    int k = 0;
-    while ((size_t(1) << k) < n) {
-        ++k;
+static void check_correctness(const Options& options, std::mt19937_64& rng) {
+    const unsigned int max_exp = std::max(1u, options.check_max_exp);
+    std::printf("[check] sboxU cpp_walsh_transform vs libfwht CPU through 2^%u (%u trials/size)\n",
+                max_exp,
+                options.check_trials);
+
+    for (unsigned int exponent = 1; exponent <= max_exp; ++exponent) {
+        const size_t n = size_from_exponent(exponent);
+        for (unsigned int trial = 0; trial < options.check_trials; ++trial) {
+            const std::vector<uint8_t> table = random_bool_table(n, rng);
+            const cpp_S_box sbox = truth_table_to_sbox(table, exponent);
+            const std::vector<Integer> sboxu_spectrum = cpp_walsh_transform(sbox);
+            const std::vector<int32_t> libfwht_spectrum = libfwht_walsh_transform(table);
+            require_matching_spectra(sboxu_spectrum, libfwht_spectrum, n, trial);
+        }
     }
-    return k;
+
+    std::printf("[ok] all scalar spectra match exactly.\n");
 }
 
-static std::vector<unsigned int> threads_for_size(size_t n,
-                                                  unsigned int hw_threads) {
-    const bool prefer_multi_only = (n > (1u << 15)) && (hw_threads > 1);
-    std::vector<unsigned int> out;
-
-    if (!prefer_multi_only || hw_threads == 1) {
-        out.push_back(1);
+static double time_sboxu_transform(const cpp_S_box& sbox,
+                                   size_t n,
+                                   size_t iterations,
+                                   size_t iteration_offset) {
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t iteration = 0; iteration < iterations; ++iteration) {
+        const std::vector<Integer> spectrum = cpp_walsh_transform(sbox);
+        g_result_sink = spectrum[(iteration_offset + iteration) & (n - 1u)];
     }
-    if (hw_threads > 1) {
-        out.push_back(hw_threads);
-    }
-    return out;
+    return seconds_between(start, std::chrono::steady_clock::now());
 }
 
-static size_t recommended_iters(size_t n) {
-    if (n >= (1u << 26)) {
-        return 10;
+static double time_libfwht_transform(const std::vector<uint8_t>& table,
+                                     size_t n,
+                                     size_t iterations,
+                                     size_t iteration_offset) {
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t iteration = 0; iteration < iterations; ++iteration) {
+        const std::vector<int32_t> spectrum = libfwht_walsh_transform(table);
+        g_result_sink = spectrum[(iteration_offset + iteration) & (n - 1u)];
     }
-    return 100;
+    return seconds_between(start, std::chrono::steady_clock::now());
 }
 
-static void write_results_csv(const std::vector<BenchResult>& results,
-                              const std::string& path) {
-    if (results.empty()) {
-        return;
+static size_t calibrate_iterations(double sboxu_pilot_s,
+                                   double libfwht_pilot_s,
+                                   double min_sample_seconds) {
+    const double fastest_pilot_s = std::min(sboxu_pilot_s, libfwht_pilot_s);
+    if (!std::isfinite(fastest_pilot_s) || fastest_pilot_s <= 0.0) {
+        die("invalid scalar timing calibration");
     }
+
+    const long double iterations = std::ceil(
+        static_cast<long double>(min_sample_seconds) / static_cast<long double>(fastest_pilot_s));
+    if (iterations > static_cast<long double>(std::numeric_limits<size_t>::max())) {
+        die("calibrated iteration count does not fit in size_t");
+    }
+    return std::max<size_t>(1u, static_cast<size_t>(iterations));
+}
+
+static ScalarResult benchmark_scalar(size_t n,
+                                     unsigned int input_bits,
+                                     const Options& options,
+                                     std::mt19937_64& rng) {
+    const std::vector<uint8_t> table = random_bool_table(n, rng);
+    const cpp_S_box sbox = truth_table_to_sbox(table, input_bits);
+
+    const std::vector<Integer> sboxu_reference = cpp_walsh_transform(sbox);
+    const std::vector<int32_t> libfwht_reference = libfwht_walsh_transform(table);
+    require_matching_spectra(sboxu_reference, libfwht_reference, n, 0);
+
+    g_result_sink = sboxu_reference.front();
+    g_result_sink = libfwht_reference.front();
+
+    const double sboxu_pilot_s = time_sboxu_transform(sbox, n, 1u, 0u);
+    const double libfwht_pilot_s = time_libfwht_transform(table, n, 1u, 0u);
+    const size_t iterations = options.iterations == 0u
+                                  ? calibrate_iterations(sboxu_pilot_s,
+                                                         libfwht_pilot_s,
+                                                         options.min_sample_seconds)
+                                  : options.iterations;
+
+    std::vector<double> sboxu_samples;
+    std::vector<double> libfwht_samples;
+    std::vector<double> speed_ratios;
+    sboxu_samples.reserve(options.samples);
+    libfwht_samples.reserve(options.samples);
+    speed_ratios.reserve(options.samples);
+
+    for (unsigned int sample = 0; sample < options.samples; ++sample) {
+        const size_t iteration_offset = static_cast<size_t>(sample) * iterations;
+        const bool sboxu_first = sample % 2u == 0u;
+        double sboxu_seconds = 0.0;
+        double libfwht_seconds = 0.0;
+
+        if (sboxu_first) {
+            sboxu_seconds = time_sboxu_transform(sbox, n, iterations, iteration_offset);
+            libfwht_seconds = time_libfwht_transform(table, n, iterations, iteration_offset);
+        } else {
+            libfwht_seconds = time_libfwht_transform(table, n, iterations, iteration_offset);
+            sboxu_seconds = time_sboxu_transform(sbox, n, iterations, iteration_offset);
+        }
+
+        sboxu_samples.push_back(sboxu_seconds);
+        libfwht_samples.push_back(libfwht_seconds);
+        speed_ratios.push_back(sboxu_seconds / libfwht_seconds);
+    }
+
+    return ScalarResult{n,
+                        iterations,
+                        options.samples,
+                        options.samples / 2u,
+                        summarize_samples(sboxu_samples),
+                        summarize_samples(libfwht_samples),
+                        summarize_samples(speed_ratios)};
+}
+
+static void display_scalar_result(const ScalarResult& result) {
+    const double sboxu_median_us = 1e6 * result.sboxu.median_s / result.iterations;
+    const double sboxu_min_us = 1e6 * result.sboxu.min_s / result.iterations;
+    const double sboxu_max_us = 1e6 * result.sboxu.max_s / result.iterations;
+    const double libfwht_median_us = 1e6 * result.libfwht.median_s / result.iterations;
+    const double libfwht_min_us = 1e6 * result.libfwht.min_s / result.iterations;
+    const double libfwht_max_us = 1e6 * result.libfwht.max_s / result.iterations;
+
+    std::printf("[scalar] n=%zu (2^%u), samples=%u, iters/sample=%zu\n",
+                result.n,
+                static_cast<unsigned int>(__builtin_ctzl(result.n)),
+                result.samples,
+                result.iterations);
+    std::printf("  sboxU cpp_walsh_transform median: %.3f us/transform [%.3f, %.3f]\n",
+                sboxu_median_us,
+                sboxu_min_us,
+                sboxu_max_us);
+    std::printf("  LibFWHT FWHT_BACKEND_CPU median: %.3f us/transform [%.3f, %.3f]\n",
+                libfwht_median_us,
+                libfwht_min_us,
+                libfwht_max_us);
+    std::printf("  LibFWHT / sboxU paired throughput median: %.2fx [%.2fx, %.2fx]\n",
+                result.speed_ratio.median_s,
+                result.speed_ratio.min_s,
+                result.speed_ratio.max_s);
+}
+
+static void write_scalar_csv(const std::vector<ScalarResult>& results,
+                             const std::string& path) {
     std::ofstream file(path);
     if (!file) {
-        std::fprintf(stderr, "Failed to open %s for writing benchmark results.\n", path.c_str());
+        std::fprintf(stderr, "failed to open %s for writing\n", path.c_str());
         return;
     }
-    file << "n,threads,iters,";
-    file << "sboxu_total_s,libfwht_total_s,";
-    file << "libfwht_gpu_unpacked_s,libfwht_gpu_packed_s,libfwht_gpu_device_s,";
-    file << "sboxu_us_per_iter,libfwht_us_per_iter,";
-    file << "libfwht_gpu_unpacked_us_per_iter,libfwht_gpu_packed_us_per_iter,";
-    file << "libfwht_gpu_device_us_per_iter,";
-    file << "speedup_cpu,speedup_gpu_unpacked,speedup_gpu_packed,speedup_gpu_device,";
-    file << "correctness\n";
-    for (const auto& r : results) {
-        const double sboxu_us = 1e6 * r.sboxu_total_s / r.iterations;
-        const double libfwht_us = 1e6 * r.libfwht_total_s / r.iterations;
-        const double libfwht_gpu_unpacked_us = (r.libfwht_gpu_unpacked_s > 0.0)
-                                                    ? 1e6 * r.libfwht_gpu_unpacked_s / r.iterations
-                                                    : 0.0;
-        const double libfwht_gpu_packed_us = (r.libfwht_gpu_packed_s > 0.0)
-                                                  ? 1e6 * r.libfwht_gpu_packed_s / r.iterations
-                                                  : 0.0;
-        const double libfwht_gpu_device_us = (r.libfwht_gpu_device_s > 0.0)
-                                                   ? 1e6 * r.libfwht_gpu_device_s / r.iterations
-                                                   : 0.0;
-        const double speedup_cpu = (r.libfwht_total_s > 0.0) ? r.sboxu_total_s / r.libfwht_total_s : 0.0;
-        const double speedup_gpu_unpacked = (r.libfwht_gpu_unpacked_s > 0.0)
-                                                  ? r.sboxu_total_s / r.libfwht_gpu_unpacked_s
-                                                  : 0.0;
-        const double speedup_gpu_packed = (r.libfwht_gpu_packed_s > 0.0)
-                                                ? r.sboxu_total_s / r.libfwht_gpu_packed_s
-                                                : 0.0;
-        const double speedup_gpu_device = (r.libfwht_gpu_device_s > 0.0)
-                                                ? r.sboxu_total_s / r.libfwht_gpu_device_s
-                                                : 0.0;
 
-        file << r.n << ',' << r.threads << ',' << r.iterations << ','
-             << r.sboxu_total_s << ',' << r.libfwht_total_s << ','
-             << r.libfwht_gpu_unpacked_s << ',' << r.libfwht_gpu_packed_s << ','
-             << r.libfwht_gpu_device_s << ','
-             << sboxu_us << ',' << libfwht_us << ','
-             << libfwht_gpu_unpacked_us << ',' << libfwht_gpu_packed_us << ','
-             << libfwht_gpu_device_us << ','
-             << speedup_cpu << ',' << speedup_gpu_unpacked << ','
-             << speedup_gpu_packed << ',' << speedup_gpu_device << ','
-             << (r.correctness_ok ? "PASS" : "FAIL") << '\n';
-    }
-    std::printf("\n[info] Wrote benchmark CSV to %s (%zu rows).\n",
-                path.c_str(), results.size());
-}
-
-static void display_result(const BenchResult& result) {
-    const double sboxu_us = 1e6 * result.sboxu_total_s / result.iterations;
-    const double libfwht_us = 1e6 * result.libfwht_total_s / result.iterations;
-    const double speedup = (result.libfwht_total_s > 0.0)
-                               ? result.sboxu_total_s / result.libfwht_total_s
-                               : 0.0;
-    const bool have_gpu_unpacked = result.libfwht_gpu_unpacked_s > 0.0;
-    const bool have_gpu_packed = result.libfwht_gpu_packed_s > 0.0;
-    const bool have_gpu_device = result.libfwht_gpu_device_s > 0.0;
-    const double libfwht_gpu_unpacked_us = have_gpu_unpacked
-                                               ? 1e6 * result.libfwht_gpu_unpacked_s / result.iterations
-                                               : 0.0;
-    const double libfwht_gpu_packed_us = have_gpu_packed
-                                             ? 1e6 * result.libfwht_gpu_packed_s / result.iterations
-                                             : 0.0;
-    const double libfwht_gpu_device_us = have_gpu_device
-                                             ? 1e6 * result.libfwht_gpu_device_s / result.iterations
-                                             : 0.0;
-    const double speedup_gpu_unpacked = have_gpu_unpacked
-                                            ? result.sboxu_total_s / result.libfwht_gpu_unpacked_s
-                                            : 0.0;
-    const double speedup_gpu_packed = have_gpu_packed
-                                          ? result.sboxu_total_s / result.libfwht_gpu_packed_s
-                                          : 0.0;
-    const double speedup_gpu_device = have_gpu_device
-                                           ? result.sboxu_total_s / result.libfwht_gpu_device_s
-                                           : 0.0;
-
-    const char* correctness_mark = result.correctness_ok ? "✓" : "✗";
-    std::printf("\n[bench] n=%zu (2^%d), threads=%u, iters=%zu [%s]\n",
-                result.n, log2_size(result.n), result.threads, result.iterations, correctness_mark);
-    std::printf("    %-15s | %12s | %14s\n", "method", "total (s)", "per-iter (us)");
-    std::printf("    %-15s | %12.6f | %14.2f\n", "SboxU coord",
-                result.sboxu_total_s, sboxu_us);
-    std::printf("    %-15s | %12.6f | %14.2f\n", "libfwht",
-                result.libfwht_total_s, libfwht_us);
-    if (have_gpu_unpacked) {
-        std::printf("    %-15s | %12.6f | %14.2f\n", "GPU (unpacked)",
-                    result.libfwht_gpu_unpacked_s, libfwht_gpu_unpacked_us);
-    }
-    if (have_gpu_packed) {
-        std::printf("    %-15s | %12.6f | %14.2f\n", "GPU (packed)",
-                    result.libfwht_gpu_packed_s, libfwht_gpu_packed_us);
-    }
-    if (have_gpu_device) {
-        std::printf("    %-15s | %12.6f | %14.2f\n", "GPU (device)",
-                    result.libfwht_gpu_device_s, libfwht_gpu_device_us);
-    }
-    double best_time = result.libfwht_total_s;
-    const char* best_label = "libfwht";
-    if (have_gpu_unpacked && result.libfwht_gpu_unpacked_s > 0.0 &&
-        result.libfwht_gpu_unpacked_s < best_time) {
-        best_time = result.libfwht_gpu_unpacked_s;
-        best_label = "GPU (unpacked)";
-    }
-    if (have_gpu_packed && result.libfwht_gpu_packed_s > 0.0 &&
-        result.libfwht_gpu_packed_s < best_time) {
-        best_time = result.libfwht_gpu_packed_s;
-        best_label = "GPU (packed)";
-    }
-    if (have_gpu_device && result.libfwht_gpu_device_s > 0.0 &&
-        result.libfwht_gpu_device_s < best_time) {
-        best_time = result.libfwht_gpu_device_s;
-        best_label = "GPU (device)";
-    }
-    if (best_time > 0.0) {
-        const double best_speedup = result.sboxu_total_s / best_time;
-        std::printf("    %-15s | %12.2f | %s\n", "speedup (best)", best_speedup, best_label);
+    file << std::setprecision(17);
+    file << "n,log2_n,iterations,samples,sboxu_first_samples,timing_method,"
+            "sboxu_scalar_median_s,sboxu_scalar_min_s,sboxu_scalar_max_s,"
+            "libfwht_cpu_median_s,libfwht_cpu_min_s,libfwht_cpu_max_s,"
+            "sboxu_scalar_median_us_per_transform,"
+            "libfwht_cpu_median_us_per_transform,"
+            "libfwht_speed_ratio_median,libfwht_speed_ratio_min,"
+            "libfwht_speed_ratio_max,sboxu_commit,correctness\n";
+    for (const ScalarResult& result : results) {
+        file << result.n << ','
+             << __builtin_ctzl(result.n) << ','
+             << result.iterations << ','
+             << result.samples << ','
+             << result.sboxu_first_samples << ','
+             << "alternating-paired-median" << ','
+             << result.sboxu.median_s << ','
+             << result.sboxu.min_s << ','
+             << result.sboxu.max_s << ','
+             << result.libfwht.median_s << ','
+             << result.libfwht.min_s << ','
+             << result.libfwht.max_s << ','
+             << (1e6 * result.sboxu.median_s / result.iterations) << ','
+             << (1e6 * result.libfwht.median_s / result.iterations) << ','
+             << result.speed_ratio.median_s << ','
+             << result.speed_ratio.min_s << ','
+             << result.speed_ratio.max_s << ','
+             << SBOXU_GIT_COMMIT << ",PASS\n";
     }
 }
 
-
-static BenchResult benchmark(size_t n, unsigned int n_threads, size_t iters) {
-    auto f = random_bool_table(n);
-    Sbox s = truth_table_to_sbox(f);
-    auto packed = pack_bits(f);
-    auto fwht_seed = truth_table_to_signed(f);
-    std::vector<int32_t> fwht_work;
-
-    // Correctness verification: compare all methods
-    bool correctness_ok = true;
-    std::vector<Integer> ref_spectrum = walsh_spectrum_coord(s);
-    std::vector<int32_t> verify_cpu(n);
-    std::vector<int32_t> verify_gpu_unpacked(n);
-    std::vector<int32_t> verify_gpu_packed(n);
-
-    // CPU path
-    if (use_bitpacked_path(n)) {
-        fwht_status_t st = fwht_boolean_packed(packed.data(), verify_cpu.data(), n);
-        if (st != FWHT_SUCCESS) {
-            std::fprintf(stderr, "[warn] CPU verification failed\n");
-            correctness_ok = false;
+static double time_gpu_transform(const std::vector<uint64_t>& packed,
+                                 std::vector<int32_t>& gpu_spectrum,
+                                 size_t n,
+                                 size_t iterations) {
+    const auto start = std::chrono::steady_clock::now();
+    for (size_t iteration = 0; iteration < iterations; ++iteration) {
+        const fwht_status_t status = fwht_boolean_packed_backend(
+            packed.data(), gpu_spectrum.data(), n, FWHT_BACKEND_GPU);
+        if (status != FWHT_SUCCESS) {
+            die_status("fwht_boolean_packed_backend(FWHT_BACKEND_GPU)", status);
         }
-    } else {
-        verify_cpu = fwht_seed;
-        fwht_status_t st = fwht_i32(verify_cpu.data(), n);
-        if (st != FWHT_SUCCESS) {
-            std::fprintf(stderr, "[warn] CPU verification failed\n");
-            correctness_ok = false;
-        }
+        g_result_sink = gpu_spectrum[iteration & (n - 1u)];
+    }
+    return seconds_between(start, std::chrono::steady_clock::now());
+}
+
+static GpuResult benchmark_gpu(size_t n, const Options& options, std::mt19937_64& rng) {
+    const std::vector<uint8_t> table = random_bool_table(n, rng);
+    const std::vector<uint64_t> packed = pack_bits(table);
+    const std::vector<int32_t> cpu_reference = libfwht_walsh_transform(table);
+    std::vector<int32_t> gpu_spectrum(n, 0);
+
+    fwht_status_t status =
+        fwht_boolean_packed_backend(packed.data(), gpu_spectrum.data(), n, FWHT_BACKEND_GPU);
+    if (status != FWHT_SUCCESS) {
+        die_status("fwht_boolean_packed_backend(FWHT_BACKEND_GPU) warmup", status);
+    }
+    if (gpu_spectrum != cpu_reference) {
+        die("GPU result differs from libfwht's forced CPU result");
     }
 
-    // GPU unpacked path
-    if (fwht_has_gpu() && correctness_ok) {
-        verify_gpu_unpacked = fwht_seed;
-        fwht_status_t st = fwht_i32_backend(verify_gpu_unpacked.data(), n, FWHT_BACKEND_GPU);
-        if (st == FWHT_SUCCESS) {
-            for (size_t i = 0; i < n && correctness_ok; ++i) {
-                if (verify_gpu_unpacked[i] != verify_cpu[i]) {
-                    std::fprintf(stderr, "[warn] GPU unpacked mismatch at index %zu\n", i);
-                    correctness_ok = false;
-                }
+    const double pilot_s = time_gpu_transform(packed, gpu_spectrum, n, 1u);
+    const size_t iterations = options.iterations == 0u
+                                  ? calibrate_iterations(pilot_s,
+                                                         pilot_s,
+                                                         options.min_sample_seconds)
+                                  : options.iterations;
+    std::vector<double> samples;
+    samples.reserve(options.samples);
+    for (unsigned int sample = 0; sample < options.samples; ++sample) {
+        samples.push_back(time_gpu_transform(packed, gpu_spectrum, n, iterations));
+    }
+
+    return GpuResult{n, iterations, options.samples, summarize_samples(samples)};
+}
+
+static void display_gpu_result(const GpuResult& result) {
+    const double median_us = 1e6 * result.libfwht_total.median_s / result.iterations;
+    const double min_us = 1e6 * result.libfwht_total.min_s / result.iterations;
+    const double max_us = 1e6 * result.libfwht_total.max_s / result.iterations;
+    std::printf("[gpu-only] n=%zu, samples=%u, transforms/sample=%zu, "
+                "LibFWHT packed end-to-end median: %.3f us/transform [%.3f, %.3f]\n",
+                result.n,
+                result.samples,
+                result.iterations,
+                median_us,
+                min_us,
+                max_us);
+}
+
+static void write_gpu_csv(const std::vector<GpuResult>& results, const std::string& path) {
+    std::ofstream file(path);
+    if (!file) {
+        std::fprintf(stderr, "failed to open %s for writing\n", path.c_str());
+        return;
+    }
+
+    file << std::setprecision(17);
+        file << "n,log2_n,transforms_per_sample,samples,timing_method,"
+            "libfwht_gpu_packed_median_s,libfwht_gpu_packed_min_s,"
+            "libfwht_gpu_packed_max_s,libfwht_gpu_packed_median_us_per_transform,"
+            "sboxu_commit,correctness\n";
+    for (const GpuResult& result : results) {
+        file << result.n << ','
+             << __builtin_ctzl(result.n) << ','
+             << result.iterations << ','
+             << result.samples << ','
+             << "independent-end-to-end-median" << ','
+             << result.libfwht_total.median_s << ','
+             << result.libfwht_total.min_s << ','
+             << result.libfwht_total.max_s << ','
+             << (1e6 * result.libfwht_total.median_s / result.iterations) << ','
+             << SBOXU_GIT_COMMIT << ",PASS\n";
+    }
+}
+
+static unsigned int parse_unsigned(const char* value, const char* option) {
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(value, &end, 10);
+    if (value[0] == '\0' || *end != '\0' || parsed > UINT32_MAX) {
+        std::fprintf(stderr, "invalid value for %s: %s\n", option, value);
+        std::exit(EXIT_FAILURE);
+    }
+    return static_cast<unsigned int>(parsed);
+}
+
+static uint64_t parse_u64(const char* value, const char* option) {
+    char* end = nullptr;
+    const unsigned long long parsed = std::strtoull(value, &end, 10);
+    if (value[0] == '\0' || *end != '\0') {
+        std::fprintf(stderr, "invalid value for %s: %s\n", option, value);
+        std::exit(EXIT_FAILURE);
+    }
+    return static_cast<uint64_t>(parsed);
+}
+
+static double parse_positive_double(const char* value, const char* option) {
+    char* end = nullptr;
+    const double parsed = std::strtod(value, &end);
+    if (value[0] == '\0' || *end != '\0' || !std::isfinite(parsed) || parsed <= 0.0) {
+        std::fprintf(stderr, "invalid positive value for %s: %s\n", option, value);
+        std::exit(EXIT_FAILURE);
+    }
+    return parsed;
+}
+
+static void print_usage(const char* program) {
+    std::printf("Usage: %s [options]\n", program);
+    std::printf("  --mode scalar|gpu     scalar is a fair CPU comparison; gpu is libfwht-only\n");
+    std::printf("  --min-exp N           minimum transform exponent (default: 10)\n");
+    std::printf("  --max-exp N           maximum transform exponent (default: 20)\n");
+    std::printf("  --iters N             transforms per library per sample; 0 calibrates automatically\n");
+    std::printf("  --samples N           timing samples; scalar mode requires an even count (default: 10)\n");
+    std::printf("  --min-sample-ms N     scalar timing target when --iters=0 (default: 50)\n");
+    std::printf("  --seed N              random truth-table seed (default: 1234567)\n");
+    std::printf("  --check-max-exp N     exact-check upper exponent (default: 13)\n");
+    std::printf("  --check-trials N      randomized checks per size (default: 6)\n");
+    std::printf("  --threads 1           scalar comparison is intentionally single-threaded\n");
+    std::printf("  --csv PATH            output CSV path\n");
+    std::printf("  --help                show this message\n");
+}
+
+static Options parse_options(int argc, char** argv) {
+    Options options;
+    for (int index = 1; index < argc; ++index) {
+        const std::string argument(argv[index]);
+        if (argument == "--help") {
+            print_usage(argv[0]);
+            std::exit(EXIT_SUCCESS);
+        }
+        if (index + 1 >= argc) {
+            std::fprintf(stderr, "missing value for %s\n", argument.c_str());
+            std::exit(EXIT_FAILURE);
+        }
+
+        const char* value = argv[++index];
+        if (argument == "--mode") {
+            if (std::string(value) == "scalar") {
+                options.mode = BenchmarkMode::Scalar;
+            } else if (std::string(value) == "gpu") {
+                options.mode = BenchmarkMode::Gpu;
+            } else {
+                die("--mode must be scalar or gpu");
             }
-        }
-    }
-
-    // GPU packed path (n <= 64K)
-    if (fwht_has_gpu() && use_bitpacked_path(n) && correctness_ok) {
-        fwht_status_t st = fwht_boolean_packed_backend(
-            packed.data(), verify_gpu_packed.data(), n, FWHT_BACKEND_GPU);
-        if (st == FWHT_SUCCESS) {
-            for (size_t i = 0; i < n && correctness_ok; ++i) {
-                if (verify_gpu_packed[i] != verify_cpu[i]) {
-                    std::fprintf(stderr, "[warn] GPU packed mismatch at index %zu\n", i);
-                    correctness_ok = false;
-                }
-            }
-        }
-    }
-
-    // Compare with SboxU reference
-    if (correctness_ok) {
-        for (size_t i = 0; i < n && correctness_ok; ++i) {
-            if (ref_spectrum[i] != static_cast<Integer>(verify_cpu[i])) {
-                std::fprintf(stderr, "[warn] CPU vs SboxU mismatch at index %zu\n", i);
-                correctness_ok = false;
-            }
-        }
-    }
-
-    // Warmup
-    if (n <= (1u << 14)) {
-        (void)walsh_spectrum_coord(s);
-    }
-    fwht_status_t warmup_status;
-    std::vector<int32_t> w_fwht;
-    if (use_bitpacked_path(n)) {
-        w_fwht.assign(n, 0);
-        warmup_status = fwht_boolean_packed(packed.data(), w_fwht.data(), n);
-    } else {
-        fwht_work = fwht_seed;
-        warmup_status = fwht_i32(fwht_work.data(), n);
-    }
-    if (warmup_status != FWHT_SUCCESS) {
-        std::fprintf(stderr, "libfwht warmup failed: %s\n", fwht_error_string(warmup_status));
-        std::exit(1);
-    }
-
-    // SboxU coord (scalar)
-    auto t0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < iters; ++i) {
-        auto spec = walsh_spectrum_coord(s);
-        (void)spec;
-    }
-    auto t1 = std::chrono::steady_clock::now();
-    double sboxu_sec = seconds_between(t0, t1);
-
-    // libfwht (bit-packed for small n, fwht_i32 for larger)
-    t0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < iters; ++i) {
-        if (use_bitpacked_path(n)) {
-            fwht_status_t st = fwht_boolean_packed(packed.data(), w_fwht.data(), n);
-            if (st != FWHT_SUCCESS) die("fwht_boolean_packed failed in benchmark");
+        } else if (argument == "--min-exp") {
+            options.min_exp = parse_unsigned(value, "--min-exp");
+        } else if (argument == "--max-exp") {
+            options.max_exp = parse_unsigned(value, "--max-exp");
+        } else if (argument == "--iters") {
+            options.iterations = parse_u64(value, "--iters");
+        } else if (argument == "--samples") {
+            options.samples = parse_unsigned(value, "--samples");
+        } else if (argument == "--min-sample-ms") {
+            options.min_sample_seconds = parse_positive_double(value, "--min-sample-ms") * 1e-3;
+        } else if (argument == "--seed") {
+            options.seed = parse_u64(value, "--seed");
+        } else if (argument == "--check-max-exp") {
+            options.check_max_exp = parse_unsigned(value, "--check-max-exp");
+        } else if (argument == "--check-trials") {
+            options.check_trials = parse_unsigned(value, "--check-trials");
+        } else if (argument == "--threads") {
+            options.threads = parse_unsigned(value, "--threads");
+        } else if (argument == "--csv") {
+            options.csv_path = value;
         } else {
-            fwht_work = fwht_seed;
-            fwht_status_t st = fwht_i32(fwht_work.data(), n);
-            if (st != FWHT_SUCCESS) die("fwht_i32 failed in benchmark");
-        }
-    }
-    t1 = std::chrono::steady_clock::now();
-    double fwht_sec = seconds_between(t0, t1);
-
-    double fwht_gpu_unpacked_sec = 0.0;
-    double fwht_gpu_packed_sec = 0.0;
-    double fwht_gpu_device_sec = 0.0;
-    const bool gpu_available = fwht_has_gpu();
-    if (gpu_available) {
-        // Measure GPU time when data is already unpacked (int32 ±1)
-        bool gpu_failed = false;
-        t0 = std::chrono::steady_clock::now();
-        for (size_t i = 0; i < iters; ++i) {
-            std::vector<int32_t> gpu_unpacked_buffer = fwht_seed;
-            fwht_status_t st = fwht_i32_backend(gpu_unpacked_buffer.data(), n, FWHT_BACKEND_GPU);
-            if (st != FWHT_SUCCESS) {
-                fprintf(stderr, "[warn] fwht_i32_backend GPU failed for n=%zu: %s\n",
-                        n, fwht_error_string(st));
-                gpu_failed = true;
-                break;
-            }
-        }
-        if (!gpu_failed) {
-            t1 = std::chrono::steady_clock::now();
-            fwht_gpu_unpacked_sec = seconds_between(t0, t1);
-        }
-
-        // Measure GPU time when input remains packed (n <= 64K only)
-        if (!gpu_failed && use_bitpacked_path(n)) {
-            std::vector<int32_t> w_fwht_gpu_packed(n, 0);
-            t0 = std::chrono::steady_clock::now();
-            for (size_t i = 0; i < iters; ++i) {
-                fwht_status_t st = fwht_boolean_packed_backend(
-                    packed.data(), w_fwht_gpu_packed.data(), n, FWHT_BACKEND_GPU);
-                if (st != FWHT_SUCCESS) {
-                    fprintf(stderr, "[warn] fwht_boolean_packed_backend GPU failed for n=%zu: %s\n",
-                            n, fwht_error_string(st));
-                    gpu_failed = true;
-                    break;
-                }
-            }
-            if (!gpu_failed) {
-                t1 = std::chrono::steady_clock::now();
-                fwht_gpu_packed_sec = seconds_between(t0, t1);
-            }
-        }
-
-        if (!gpu_failed) {
-            double device_time = benchmark_gpu_device_kernel(fwht_seed, n, iters);
-            if (device_time > 0.0) {
-                fwht_gpu_device_sec = device_time;
-            }
+            std::fprintf(stderr, "unknown option: %s\n", argument.c_str());
+            std::exit(EXIT_FAILURE);
         }
     }
 
-    BenchResult result{n, n_threads, iters, sboxu_sec, fwht_sec,
-                       fwht_gpu_unpacked_sec, fwht_gpu_packed_sec,
-                       fwht_gpu_device_sec, correctness_ok};
-    display_result(result);
-    return result;
+    if (options.min_exp > options.max_exp) {
+        die("--min-exp must not exceed --max-exp");
+    }
+    if (options.check_trials == 0u) {
+        die("--check-trials must be positive");
+    }
+    if (options.samples == 0u) {
+        die("--samples must be positive");
+    }
+    if (options.mode == BenchmarkMode::Scalar &&
+        (options.samples < 2u || options.samples % 2u != 0u)) {
+        die("--samples must be an even value of at least two");
+    }
+    if (options.max_exp >= sizeof(size_t) * 8u) {
+        die("--max-exp does not fit in size_t");
+    }
+    if (options.threads != 1u) {
+        die("the scalar sboxU API has no transform-level threading; use --threads 1");
+    }
+    if (options.mode == BenchmarkMode::Gpu && options.max_exp > 16u) {
+        die("the packed GPU API supports exponents through 16");
+    }
+    if (options.csv_path.empty()) {
+        options.csv_path = options.mode == BenchmarkMode::Scalar
+                               ? "build/compare_sboxu_fwht_scalar.csv"
+                               : "build/compare_sboxu_fwht_gpu.csv";
+    }
+    return options;
 }
 
-int main() {
-    const size_t print_limit_n = 16;  // print full spectra for n <= 16
-    const size_t correctness_max_n = 1u << 13; // 8192
-    check_correctness(print_limit_n, correctness_max_n);
+int main(int argc, char** argv) {
+    const Options options = parse_options(argc, argv);
+    std::mt19937_64 rng(options.seed);
 
-    const std::vector<size_t> sizes = {
-        1u << 10,
-        1u << 12,
-        1u << 13,
-        1u << 14,
-        1u << 15,
-        1u << 16,
-        1u << 17,
-        1u << 18,
-        1u << 19,
-        1u << 20,
-        1u << 21,
-        1u << 22,
-        1u << 23,
-        1u << 24,
-        1u << 25,
-        1u << 26,
-        1u << 27
-    };
+    std::printf("sboxU commit: %s\n", SBOXU_GIT_COMMIT);
+    std::printf("libfwht version: %s\n", FWHT_VERSION);
+    check_correctness(options, rng);
 
-    unsigned int hw_threads = std::thread::hardware_concurrency();
-    if (hw_threads == 0) {
-        hw_threads = 4;
-    }
+    if (options.mode == BenchmarkMode::Scalar) {
+        std::printf("[info] Scalar mode alternates paired sboxU-first and LibFWHT-first samples "
+                "on one CPU core. Both paths include Boolean-to-{+1,-1} conversion "
+                "and per-call spectrum storage.\n");
 
-    if (hw_threads == 1) {
-        std::printf("\n[info] Benchmark thread counts: 1 (single-thread only).\n");
-    } else {
-        std::printf("\n[info] Benchmark thread counts: 1 for n <= 2^15, and %u for larger sizes.\n",
-                    hw_threads);
-    }
-
-    for (size_t n : sizes) {
-        auto thread_modes = threads_for_size(n, hw_threads);
-        for (unsigned int threads : thread_modes) {
-            g_bench_results.push_back(benchmark(n, threads, recommended_iters(n)));
+        std::vector<ScalarResult> results;
+        for (unsigned int exponent = options.min_exp; exponent <= options.max_exp; ++exponent) {
+            const size_t n = size_from_exponent(exponent);
+            const ScalarResult result = benchmark_scalar(n, exponent, options, rng);
+            display_scalar_result(result);
+            results.push_back(result);
         }
+        write_scalar_csv(results, options.csv_path);
+        std::printf("[info] wrote %s\n", options.csv_path.c_str());
+        return EXIT_SUCCESS;
     }
 
-    write_results_csv(g_bench_results, "build/compare_sboxu_fwht.csv");
+    if (!fwht_has_gpu()) {
+        die("libfwht GPU backend is unavailable; no sboxU GPU backend exists for comparison");
+    }
+    std::printf("[info] GPU mode characterizes libfwht only; it does not compare against sboxU.\n");
 
-    return 0;
+    std::vector<GpuResult> results;
+    for (unsigned int exponent = options.min_exp; exponent <= options.max_exp; ++exponent) {
+        const size_t n = size_from_exponent(exponent);
+        const GpuResult result = benchmark_gpu(n, options, rng);
+        display_gpu_result(result);
+        results.push_back(result);
+    }
+    write_gpu_csv(results, options.csv_path);
+    std::printf("[info] wrote %s\n", options.csv_path.c_str());
+    return EXIT_SUCCESS;
 }

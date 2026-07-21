@@ -67,6 +67,12 @@ ifeq ($(shell [ "$(CUDA_MAJOR)" -ge 12 ] 2>/dev/null && echo 1 || echo 0),1)
 else
     CUDA_ARCH_LIST ?= 70 75 80 86 89 90
 endif
+CUDA_SUPPORTED_ARCHS := $(shell nvcc --list-gpu-arch 2>/dev/null)
+ifeq ($(origin CUDA_ARCH_LIST), file)
+ifneq ($(filter compute_120,$(CUDA_SUPPORTED_ARCHS)),)
+	CUDA_ARCH_LIST += 120
+endif
+endif
 else
 CUDA_ARCH_LIST ?= 70 75 80 86 89 90
 endif
@@ -102,6 +108,8 @@ LIB_NAME = libfwht
 STATIC_LIB = $(LIB_DIR)/$(LIB_NAME).a
 SHARED_LIB = $(LIB_DIR)/$(LIB_NAME).so
 TEST_BIN = $(BUILD_DIR)/test_correctness
+SWEEP_TOPK_TEST_BIN = $(BUILD_DIR)/test_sweep_topk
+SWEEP_TOPK_TEST_SRC = $(TEST_DIR)/test_sweep_topk.c
 SPECK32_TEST_BIN = $(BUILD_DIR)/test_speck32_exact
 SPECK32_LINEAR_BIN = $(BUILD_DIR)/speck32_linear
 SPECK32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/speck32_linear_sweep
@@ -111,6 +119,8 @@ CLI_SRC = $(TOOLS_DIR)/fwht_cli.c
 CLI_BIN = $(BUILD_DIR)/fwht_cli
 TUNER_SRC = $(TOOLS_DIR)/backend_tuner.c
 TUNER_BIN = $(BUILD_DIR)/backend_tuner
+THREAD_BENCH_SRC = $(BENCH_DIR)/compare_fwht_cpu_openmp.c
+THREAD_BENCH_BIN = $(BUILD_DIR)/compare_fwht_cpu_openmp
 EXAMPLE_SRC = $(EXAMPLES_DIR)/example_basic.c
 EXAMPLE_BIN = $(EXAMPLES_DIR)/example_basic
 EXAMPLE2_SRC = $(EXAMPLES_DIR)/example_boolean_packed.c
@@ -126,6 +136,18 @@ SPECK32_LINEAR_SRC = $(TOOLS_DIR)/speck32_linear.c
 SPECK32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/speck32_linear_sweep.c
 SPECK32_DL_SRC = $(TOOLS_DIR)/speck32_dl.c
 SPECK32_DL_SWEEP_SRC = $(TOOLS_DIR)/speck32_dl_sweep.c
+KATAN32_CIPHER_DIR = ciphers/katan
+KATAN32_TEST_BIN = $(BUILD_DIR)/test_katan32_exact
+KATAN32_LINEAR_BIN = $(BUILD_DIR)/katan32_linear
+KATAN32_DL_BIN = $(BUILD_DIR)/katan32_dl
+KATAN32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/katan32_linear_sweep
+KATAN32_DL_SWEEP_BIN = $(BUILD_DIR)/katan32_dl_sweep
+KATAN32_MODULE_SRC = $(KATAN32_CIPHER_DIR)/katan32_exact.c
+KATAN32_TEST_SRC = $(KATAN32_CIPHER_DIR)/test_katan32_exact.c
+KATAN32_ANALYSIS_SRC = $(TOOLS_DIR)/katan32_analysis.c
+KATAN32_SWEEP_SRC = $(TOOLS_DIR)/katan32_sweep.c
+KATAN32_MODULE_OBJ = $(BUILD_DIR)/katan32_exact.o
+KATAN32_SWEEP_OBJ = $(BUILD_DIR)/katan32_sweep.o
 SIMON32_CIPHER_DIR = ciphers/simon
 SIMON32_TEST_BIN = $(BUILD_DIR)/test_simon32_exact
 SIMON32_LINEAR_BIN = $(BUILD_DIR)/simon32_linear
@@ -180,8 +202,12 @@ SRCS = $(wildcard $(SRC_DIR)/*.c)
 OBJS = $(patsubst $(SRC_DIR)/%.c,$(BUILD_DIR)/%.o,$(SRCS))
 
 # CUDA source files
-CUDA_SRCS = $(wildcard $(SRC_DIR)/*.cu)
-CUDA_OBJS = $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CUDA_SRCS))
+CORE_CUDA_SRCS = $(wildcard $(SRC_DIR)/*.cu)
+CIPHER_CUDA_SRCS = $(wildcard ciphers/*/*.cu)
+CORE_CUDA_OBJS = $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CORE_CUDA_SRCS))
+CIPHER_CUDA_OBJS = $(patsubst ciphers/%.cu,$(BUILD_DIR)/ciphers/%.o,$(CIPHER_CUDA_SRCS))
+CUDA_SRCS = $(CORE_CUDA_SRCS) $(CIPHER_CUDA_SRCS)
+CUDA_OBJS = $(CORE_CUDA_OBJS) $(CIPHER_CUDA_OBJS)
 
 # Test files
 TEST_SRCS = $(TEST_DIR)/test_correctness.c
@@ -270,8 +296,8 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep FORCE
 
-.PHONY: all clean test install lib static shared directories bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -368,6 +394,19 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.cu $(BUILD_PLATFORM_STAMP)
 	@echo "Compiling CUDA: $<"
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
+$(BUILD_DIR)/ciphers/%.o: ciphers/%.cu $(BUILD_PLATFORM_STAMP)
+	@mkdir -p $(@D)
+	@echo "Compiling CUDA: $<"
+	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(KATAN32_MODULE_OBJ): $(KATAN32_MODULE_SRC) $(BUILD_PLATFORM_STAMP)
+	@echo "Compiling: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(KATAN32_SWEEP_OBJ): $(KATAN32_SWEEP_SRC) $(BUILD_PLATFORM_STAMP)
+	@echo "Compiling: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
 # Compile test files
 $(BUILD_DIR)/%.o: $(TEST_DIR)/%.c $(BUILD_PLATFORM_STAMP)
 	@echo "Compiling test: $<"
@@ -401,6 +440,16 @@ else
 	$(CC) $(CFLAGS) $(BENCH_DIR)/fwht_bench.c -L$(LIB_DIR) -lfwht $(LDFLAGS) -lm -o $(BUILD_DIR)/fwht_bench -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 endif
 	@echo "Run with: ./build/fwht_bench [options]"
+
+# Build the paired single-thread CPU versus OpenMP benchmark.
+thread-bench: directories $(STATIC_LIB)
+	@echo "Building CPU versus OpenMP benchmark..."
+ifeq ($(USE_CUDA),1)
+	$(CXX) $(CXXFLAGS) $(THREAD_BENCH_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(THREAD_BENCH_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+else
+	$(CC) $(CFLAGS) $(THREAD_BENCH_SRC) -L$(LIB_DIR) -lfwht $(LDFLAGS) -lm -o $(THREAD_BENCH_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+endif
+	@echo "Run with: ./build/compare_fwht_cpu_openmp --threads <workers>"
 
 # Build FFHT vs libfwht comparison benchmark (CPU-only, single-threaded)
 .PHONY: ffht-bench
@@ -488,11 +537,53 @@ endif
 	@echo "Running batch tests..."
 	@$(BUILD_DIR)/test_batch
 
+test-sweep-topk: directories lib
+	@echo "Building sweep top-k regression test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(SWEEP_TOPK_TEST_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SWEEP_TOPK_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running sweep top-k regression test..."
+	@$(SWEEP_TOPK_TEST_BIN)
+
 test-speck32: directories lib
 	@echo "Building Speck32 exact self-test..."
 	$(CC) $(CFLAGS) $(SPECK32_TEST_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Running Speck32 exact self-test..."
 	@$(SPECK32_TEST_BIN)
+
+test-katan32: directories lib
+	@echo "Building KATAN32 exact self-test..."
+	$(CC) $(CFLAGS) $(KATAN32_TEST_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running KATAN32 exact self-test..."
+	@$(KATAN32_TEST_BIN)
+
+katan32-linear: directories lib
+	@echo "Building KATAN32 linear-analysis tool..."
+	$(CC) $(CFLAGS) $(KATAN32_ANALYSIS_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(KATAN32_LINEAR_BIN) --help"
+	@$(MAKE) katan32-linear-sweep NO_CUDA=$(NO_CUDA)
+
+katan32-linear-sweep: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_SWEEP_OBJ)
+	@echo "Building KATAN32 linear sweep backend..."
+ifeq ($(USE_CUDA),1)
+	$(CXX) $(KATAN32_SWEEP_OBJ) $(KATAN32_MODULE_OBJ) $(STATIC_LIB) $(CUDA_LDFLAGS) $(LDFLAGS) -Wl,-rpath,$(CUDA_PATH)/lib64 -lm -o $(KATAN32_LINEAR_SWEEP_BIN)
+else
+	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+endif
+	@echo "Run with: $(KATAN32_LINEAR_SWEEP_BIN) --help"
+
+katan32-dl: directories lib
+	@echo "Building KATAN32 differential-linear tool..."
+	$(CC) $(CFLAGS) $(KATAN32_ANALYSIS_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(KATAN32_DL_BIN) --help"
+	@$(MAKE) katan32-dl-sweep NO_CUDA=$(NO_CUDA)
+
+katan32-dl-sweep: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_SWEEP_OBJ)
+	@echo "Building KATAN32 differential-linear sweep backend..."
+ifeq ($(USE_CUDA),1)
+	$(CXX) $(KATAN32_SWEEP_OBJ) $(KATAN32_MODULE_OBJ) $(STATIC_LIB) $(CUDA_LDFLAGS) $(LDFLAGS) -Wl,-rpath,$(CUDA_PATH)/lib64 -lm -o $(KATAN32_DL_SWEEP_BIN)
+else
+	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+endif
+	@echo "Run with: $(KATAN32_DL_SWEEP_BIN) --help"
 
 speck32-linear: directories lib
 	@echo "Building Speck32 linear-analysis tool..."
@@ -730,6 +821,11 @@ help:
 	@echo "  test-speck32 - Build and run the Speck32 exact self-test"
 	@echo "  speck32-linear - Build the Speck32 exact linear-analysis tool"
 	@echo "  speck32-dl - Build the Speck32 exact differential-linear tool"
+	@echo "  test-katan32 - Build and run the KATAN32 exact self-test"
+	@echo "  katan32-linear - Build the KATAN32 exact linear-analysis tool"
+	@echo "  katan32-dl - Build the KATAN32 exact differential-linear tool"
+	@echo "  katan32-linear-sweep - Build the KATAN32 shared-process linear sweep backend"
+	@echo "  katan32-dl-sweep - Build the KATAN32 shared-process differential-linear sweep backend"
 	@echo "  test-simon32 - Build and run the Simon32 exact self-test"
 	@echo "  simon32-linear - Build the Simon32 exact linear-analysis tool"
 	@echo "  simon32-dl - Build the Simon32 exact differential-linear tool"

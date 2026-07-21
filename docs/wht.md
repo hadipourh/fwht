@@ -64,10 +64,10 @@ Stage k-1: stride 2^(k-1) → combine the two halves
 ```
 
 Key points:
-- **Operation count:** Exactly `k · 2^k` additions/subtractions, which equals `n · log2(n)` with `n = 2^k`. This matches the lower bound because we must touch every element in each stage.
+- **Operation count:** Each stage has `n / 2` butterflies and each butterfly performs one addition and one subtraction. The total is `k · 2^k = n · log2(n)` arithmetic operations for `n = 2^k`.
 - **Recursive form:** One step of the FWHT can be written as `FWHT_{2n}(a, b) = (FWHT_n(a + b), FWHT_n(a − b))`, which is just the matrix recursion expressed over vectors `a` (first half) and `b` (second half).
 - **Power-of-two requirement:** Each stage splits the data into two equal halves, so `n` must stay divisible by two all the way down. libfwht checks this via `fwht_is_power_of_2()` before launching a transform.
-- **Normalization:** libfwht leaves the spectrum unscaled by default. Users can divide by `n` to obtain an orthogonal transform or by `sqrt(n)` to obtain an orthonormal transform `H_n / sqrt(n)`.
+- **Normalization:** libfwht leaves the spectrum unscaled by default. To invert that transform, apply it again and divide by `n`; scaling by `1 / sqrt(n)` produces the orthonormal transform `H_n / sqrt(n)`.
 
 Because every stage performs `n` additions/subtractions, the total work satisfies the recurrence `T(n) = 2 · T(n/2) + n`, whose solution is `T(n) = n log2 n`.
 
@@ -76,17 +76,17 @@ Because every stage performs `n` additions/subtractions, the total work satisfie
 ## 4. Data Types and Numerical Intent
 
 - **`int32` (fast default):** Exact arithmetic as long as intermediate sums stay in range. Suits Boolean and cryptographic workloads where determinism matters.
-- **`int32` safe mode:** Internally widens each sum to 64 bits to detect overflow. Slightly slower but guarantees you will see an error instead of wrapping.
+- **`int32` safe mode:** Uses checked additions and subtractions to detect overflow. It returns `FWHT_ERROR_OVERFLOW`; as with most in-place checked operations, do not use the partially transformed buffer after an error.
 - **`float64`:** Doubles the dynamic range and keeps fractional terms, useful for probability distributions or filtering pipelines.
-- **`float16` / `bfloat16`:** GPU-only mixed-precision modes that trade a bit of accuracy for large throughput gains, especially on Tensor Cores.
+- **`float32` and `float16`:** CUDA batch APIs provide `float32`; the device-pointer FP16 API accepts binary16 data. FP16 can trade accuracy for throughput. There is no public bfloat16 API.
 
 ---
 
 ## 5. CPU Techniques Inside libfwht
 
-1. **SIMD (Single Instruction, Multiple Data):** AVX2/SSE2 on x86 and NEON on ARM allow one instruction to update multiple butterflies. We schedule data so each vector register always holds a contiguous group of elements.
-2. **Cache-friendly batching:** `fwht_i32_batch` and `fwht_f64_batch` operate on many signals of the same length. Keeping the working set resident in the L1/L2 caches removes most memory stalls.
-3. **Bit-packed Boolean kernels:** Functions such as `fwht_boolean_packed` and `fwht_boolean_batch` compress 32 or 64 Boolean values into a single machine word. We rely on the hardware `popcount` instruction (population count, i.e., number of ones) to accumulate correlation sums faster than unpacked arithmetic.
+1. **SIMD (Single Instruction, Multiple Data):** AVX2/SSE2 on x86 and NEON on ARM allow one instruction to update multiple butterflies when the relevant path is available in the build.
+2. **Cache-friendly batching:** `fwht_i32_batch` and `fwht_f64_batch` operate on many signals of the same length, which can improve locality and reduce per-transform overhead.
+3. **Bit-packed Boolean input:** `fwht_boolean_packed` and `fwht_boolean_batch` accept `uint64_t`-packed truth tables, reducing caller-side input storage. The CPU implementation expands the bits to `int32_t` $\pm1$ values and then uses the regular optimized butterfly; it is not a direct popcount-domain transform.
 
 ---
 
@@ -102,30 +102,29 @@ Shared memory is divided into banks (hardware lanes). When two threads address t
 
 ### 6.3 Warp shuffles
 
-A warp is the smallest scheduling unit on NVIDIA GPUs (32 threads). **Warp shuffle instructions** let threads exchange register values without touching memory. For small transforms (`n ≤ 1024`) we perform entire stages using only shuffles, which is dramatically faster than shared-memory ping-pong.
+A warp is the smallest scheduling unit on NVIDIA GPUs (32 threads). **Warp shuffle instructions** let threads exchange register values without touching memory. LibFWHT's multi-element shuffle path applies to batched transforms with $32 < n \le 512$ when that optimization is enabled.
 
 ### 6.4 Persistent GPU contexts
 
-Creating CUDA buffers, streams, and plans inside every API call wastes time. libfwht exposes `fwht_gpu_context_*` helpers that allocate once and reuse the resources, which matters when the same application runs millions of transforms per second.
+Creating CUDA buffers and streams inside every API call adds overhead. libfwht exposes `fwht_gpu_context_*` helpers that reuse those resources. The host-facing compute calls still transfer their inputs and outputs and synchronize before returning.
 
 ---
 
 ## 7. Tensor Core Path
 
-Tensor Cores (available on NVIDIA Ampere, Ada, and Hopper architectures) execute fixed-size matrix multiply-accumulate (MMA) operations, typically 16×16. We map blocks of the Hadamard matrix to those MMA tiles:
+The FP16 device API accepts IEEE-754 binary16 buffers. For CUDA devices with compute capability 7.0 or later and supported sizes ($256$ through $32768$), it attempts the optimized FP16 path; otherwise it falls back to conversion through the FP32 CUDA transform. There is no public bfloat16 path.
 
-- **Constant-geometry scheduling:** We keep the tile layout identical from stage to stage, so each kernel call reuses the same MMA instructions without reshuffling data.
-- **Mixed precision:** Inputs reside in fp16 or bfloat16, while accumulators stay in fp32. This keeps numerical error predictable while unlocking the throughput gains of Tensor Cores.
-- **Automatic fallback:** If Tensor Cores are unavailable, libfwht automatically switches to the shared-memory kernels without any API change.
+- **Precision:** FP16 values have limited range and precision. Use `int32_t` or `double` when exact coefficients are required.
+- **Fallback:** Unsupported architectures, sizes, or optimized-kernel failures use the FP16-to-FP32 conversion path instead of failing solely because the optimized path is unavailable.
 
 ---
 
 ## 8. Putting Theory Into Practice
 
-1. **FWHT gives the optimal asymptotic cost** (`Θ(n log2 n)` with `n = 2^k`). No algorithm can beat the `n log n` bound while still producing all `n` coefficients.
-2. **CPU optimizations** (SIMD, batching, bit-packing) shrink constant factors so that the theoretical optimum feels fast on general-purpose processors.
+1. **FWHT computes a dense Walsh spectrum in $O(n \log_2 n)$ operations** for `n = 2^k`.
+2. **CPU optimizations** (SIMD and batching) reduce constant factors. Packed Boolean input reduces the size of the caller's truth table before the CPU path expands it for the butterfly.
 3. **GPU optimizations** (tiling, bank-aware strides, warp shuffles) harness thousands of threads efficiently.
-4. **Tensor Cores** provide an additional multiplier for half-precision workloads without changing user code.
+4. **FP16 GPU execution** can improve throughput when its precision and range are appropriate for the workload.
 
 Because libfwht consolidates all of these techniques behind a stable API, beginners can focus on correct data preparation while experts still get access to high-end features such as GPU profiling, persistent contexts, and mixed-precision kernels.
 

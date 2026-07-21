@@ -2,6 +2,164 @@
 
 This document records reproducible benchmark runs, including system configuration, command output, and a short description of each experiment.
 
+## 2026-07-17 — LibFWHT CPU vs OpenMP (Apple M4)
+
+**Description:** Direct self-comparison of LibFWHT 2.0.1's forced single-thread CPU backend and forced 10-worker OpenMP backend on the same host-resident `int32_t` transform. Both paths transform identical deterministic random $\pm1$ inputs; copying the input into the per-sample work buffer is outside the timed interval for both paths.
+
+**System configuration:**
+- Host: Apple M4 (arm64), macOS; the same local machine used for the current macOS benchmark runs.
+- Compiler: `gcc -O3 -march=native` with Homebrew `libomp`.
+- LibFWHT: `2.0.1` with the NEON CPU path active.
+- CPU mode: forced `FWHT_BACKEND_CPU` with one worker.
+- OpenMP mode: forced `FWHT_BACKEND_OPENMP` with 10 workers.
+
+**Method:** Each size has 20 balanced paired samples: 10 CPU-first and 10 OpenMP-first. CPU and OpenMP calibrate their iteration counts independently to target at least 100 ms of transform time per sample, then report per-transform medians. Before timing, two distinct inputs per size were checked by exact output comparison through $2^{20}$; every benchmarked size also passed a CPU/OpenMP output-hash check.
+
+```bash
+make thread-bench -j4
+./build/compare_fwht_cpu_openmp \
+  --threads 10 \
+  --min-exp 10 \
+  --max-exp 30 \
+  --samples 20 \
+  --min-sample-ms 100 \
+  --check-max-exp 20 \
+  --check-trials 2 \
+  --csv bench/fwht_cpu_openmp_macos_m4_20260717.csv
+```
+
+The full-precision artifact is [fwht_cpu_openmp_macos_m4_20260717.csv](fwht_cpu_openmp_macos_m4_20260717.csv) (SHA-256: `59da33d9bf1ad1542aa2197c536bb0af954b9466a88bab2914055fe63daff745`). A paired throughput above $1$ means OpenMP is faster; below $1$ means its thread overhead is larger than its benefit.
+
+| n | CPU median (us/transform) | OpenMP median (us/transform) | OpenMP / CPU paired throughput | Check |
+| --: | --: | --: | --: | :-- |
+| $2^{10}$ | 1.147 | 116.499 | 0.01x [0.01, 0.01] | exact and hash PASS |
+| $2^{11}$ | 2.419 | 116.843 | 0.02x [0.02, 0.02] | exact and hash PASS |
+| $2^{12}$ | 5.135 | 117.168 | 0.04x [0.03, 0.05] | exact and hash PASS |
+| $2^{13}$ | 10.745 | 117.299 | 0.09x [0.08, 0.10] | exact and hash PASS |
+| $2^{14}$ | 22.441 | 118.397 | 0.19x [0.16, 0.21] | exact and hash PASS |
+| $2^{15}$ | 46.819 | 122.197 | 0.38x [0.23, 0.41] | exact and hash PASS |
+| $2^{16}$ | 97.749 | 122.404 | 0.80x [0.61, 0.82] | exact and hash PASS |
+| $2^{17}$ | 202.893 | 205.614 | 0.99x [0.96, 1.01] | exact and hash PASS |
+| $2^{18}$ | 422.359 | 257.846 | 1.65x [1.58, 2.04] | exact and hash PASS |
+| $2^{19}$ | 876.697 | 373.853 | 2.35x [2.27, 2.37] | exact and hash PASS |
+| $2^{20}$ | 1825.355 | 568.772 | 3.21x [3.11, 3.24] | exact and hash PASS |
+| $2^{21}$ | 3781.370 | 1039.665 | 3.64x [3.51, 3.68] | hash PASS |
+| $2^{22}$ | 7836.077 | 1899.481 | 4.13x [3.94, 4.16] | hash PASS |
+| $2^{23}$ | 16290.143 | 5160.694 | 3.16x [2.88, 3.25] | hash PASS |
+| $2^{24}$ | 33823.667 | 13347.000 | 2.54x [2.39, 2.55] | hash PASS |
+| $2^{25}$ | 70315.500 | 30363.750 | 2.32x [2.24, 2.36] | hash PASS |
+| $2^{26}$ | 146253.000 | 66047.250 | 2.22x [2.17, 2.26] | hash PASS |
+| $2^{27}$ | 303636.000 | 140654.000 | 2.16x [2.06, 2.21] | hash PASS |
+| $2^{28}$ | 628934.000 | 298069.500 | 2.11x [2.06, 2.20] | hash PASS |
+| $2^{29}$ | 1302809.000 | 633869.500 | 2.06x [1.98, 2.12] | hash PASS |
+| $2^{30}$ | 2698060.500 | 1344570.500 | 2.01x [1.96, 2.20] | hash PASS |
+
+OpenMP first breaks even around $2^{17}$, peaks at $4.13\times$ paired throughput at $2^{22}$, then becomes increasingly memory-bandwidth-bound. It remains about $2.01\times$ faster at $2^{30}$.
+
+## 2026-07-17 — LibFWHT CPU vs 256-Worker OpenMP (AMD EPYC 7742)
+
+**Description:** Direct self-comparison of LibFWHT 2.0.1's forced single-thread CPU backend and forced 256-worker OpenMP backend on host-resident `int32_t` transforms. Both paths transform identical deterministic random $\pm1$ inputs; copying the input into the per-sample work buffer is outside the timed interval for both paths.
+
+**System configuration:**
+- Host: `server01`, dual-socket AMD EPYC 7742 (x86_64), 128 physical cores and 256 online logical CPUs with two SMT threads per core.
+- Memory topology: two NUMA nodes; this run spreads OpenMP workers across the 256 logical CPUs.
+- Compiler: `gcc -O3 -march=native -fopenmp`.
+- LibFWHT: `2.0.1` with the AVX2 CPU path active.
+- CPU mode: forced `FWHT_BACKEND_CPU` with one worker.
+- OpenMP mode: forced `FWHT_BACKEND_OPENMP` with `--threads 256`, `OMP_PLACES=threads`, and `OMP_PROC_BIND=spread`.
+
+**Method:** Each size has 20 balanced paired samples: 10 CPU-first and 10 OpenMP-first. CPU and OpenMP calibrate their iteration counts independently to target at least 100 ms of transform time per sample, then report per-transform medians. Before timing, two distinct inputs per size were checked by exact output comparison through $2^{20}$; every benchmarked size also passed a CPU/OpenMP output-hash check.
+
+```bash
+export OMP_PLACES=threads OMP_PROC_BIND=spread
+make NO_CUDA=1 thread-bench -j8
+./build/compare_fwht_cpu_openmp \
+  --threads "$(nproc)" \
+  --min-exp 10 \
+  --max-exp 29 \
+  --samples 20 \
+  --min-sample-ms 100 \
+  --check-max-exp 20 \
+  --check-trials 2 \
+  --csv bench/fwht_cpu_openmp_server01_epyc7742_20260717_256threads.csv
+```
+
+The full-precision artifact is [fwht_cpu_openmp_server01_epyc7742_20260717_256threads.csv](fwht_cpu_openmp_server01_epyc7742_20260717_256threads.csv) (SHA-256: `0d258d3ca90b6660b93c804bad6455b25f9c087f3e04bc95a29168a73fc2cf24`). A paired throughput above $1$ means OpenMP is faster; below $1$ means its thread overhead is larger than its benefit.
+
+| n | CPU median (us/transform) | OpenMP median (us/transform) | OpenMP / CPU paired throughput | Check |
+| --: | --: | --: | --: | :-- |
+| $2^{10}$ | 3.530 | 379.091 | 0.01x [0.01, 0.01] | exact and hash PASS |
+| $2^{11}$ | 6.987 | 1146.262 | 0.01x [0.00, 0.01] | exact and hash PASS |
+| $2^{12}$ | 15.275 | 2085.111 | 0.01x [0.01, 0.01] | exact and hash PASS |
+| $2^{13}$ | 34.205 | 3219.593 | 0.01x [0.01, 0.01] | exact and hash PASS |
+| $2^{14}$ | 64.806 | 5291.093 | 0.01x [0.01, 0.01] | exact and hash PASS |
+| $2^{15}$ | 121.279 | 9023.512 | 0.01x [0.01, 0.02] | exact and hash PASS |
+| $2^{16}$ | 249.322 | 18647.364 | 0.01x [0.01, 0.02] | exact and hash PASS |
+| $2^{17}$ | 504.349 | 666.344 | 0.79x [0.55, 0.89] | exact and hash PASS |
+| $2^{18}$ | 1039.641 | 876.119 | 1.19x [0.92, 1.41] | exact and hash PASS |
+| $2^{19}$ | 2192.548 | 829.205 | 2.65x [1.99, 3.12] | exact and hash PASS |
+| $2^{20}$ | 4442.604 | 483.777 | 8.75x [1.39, 11.49] | exact and hash PASS |
+| $2^{21}$ | 9817.803 | 2082.345 | 4.73x [3.26, 5.28] | hash PASS |
+| $2^{22}$ | 24533.803 | 4048.967 | 6.07x [4.95, 7.94] | hash PASS |
+| $2^{23}$ | 60552.191 | 6731.827 | 8.98x [7.47, 10.94] | hash PASS |
+| $2^{24}$ | 125961.532 | 12626.684 | 9.99x [7.28, 14.91] | hash PASS |
+| $2^{25}$ | 255377.132 | 26572.895 | 9.50x [8.32, 10.86] | hash PASS |
+| $2^{26}$ | 519762.019 | 40932.441 | 12.60x [8.38, 14.63] | hash PASS |
+| $2^{27}$ | 1065660.993 | 107493.536 | 9.87x [8.16, 13.13] | hash PASS |
+| $2^{28}$ | 2961789.254 | 234550.539 | 12.14x [6.90, 62.73] | hash PASS |
+| $2^{29}$ | 4466944.261 | 467486.753 | 9.58x [9.23, 10.36] | hash PASS |
+
+At 256 logical workers, OpenMP is counterproductive below $2^{18}$ because coordination and placement overhead dominate. It first wins at $2^{18}$, reaches a median $12.60\times$ paired throughput at $2^{26}$, and remains $9.58\times$ faster at $2^{29}$. The wider paired range at $2^{28}$ shows substantial run-to-run variability at the largest sizes.
+
+## 2026-07-17 - LibFWHT GPU Kernel and Transfer Characterization
+
+**Description:** LibFWHT 2.0.1 exact `int32_t` timing from $2^{10}$ through $2^{30}` on GPU-server container `C.45169704`. This is a LibFWHT-only CUDA characterization, not a comparison against sboxU: upstream sboxU has no GPU backend. Every size is checked once against a forced LibFWHT CPU reference before timing. The retrieved CSV contains timing data and correctness results; its associated GPU model, driver, and CUDA toolkit inventory were not captured with this rerun.
+
+**Method:** Each size uses two persistent GPU allocations. The kernel-only path copies a seed input to an already allocated device buffer outside the recorded metric, then records the device-transform CUDA kernel time. The end-to-end path uses a persistent GPU context and records CUDA events spanning H2D copy, kernel execution, and D2H copy. Host-side input preparation, allocation, validation, and timing setup are excluded from both paths. The harness alternates the kernel-only and transfer-inclusive sample order, calibrates the transforms per sample using the faster path to target at least 100 ms, and reports the median of 20 independent samples. At $2^{30}$, each sample contains one transform.
+
+```bash
+make -j"$(nproc)" lib
+make -C bench -f Makefile.sboxu \
+  SBOXU_COMMIT="7066b825c979ceefa901e7be3b2afcc63f587bcf" \
+  -j"$(nproc)"
+
+./build/compare_sboxu_fwht_parallel \
+  --mode gpu \
+  --min-exp 10 \
+  --max-exp 30 \
+  --samples 20 \
+  --min-sample-ms 100 \
+  --csv bench/libfwht_gpu_kernel_e2e_c45169704_20260717.csv
+```
+
+The full-precision artifact is [libfwht_gpu_kernel_e2e_c45169704_20260717.csv](libfwht_gpu_kernel_e2e_c45169704_20260717.csv) (SHA-256: `a0978bb28ff95e14d4837b17743210917a29ebe3ef6eb9645758ec39c376d928`). All CPU/GPU correctness checks passed.
+
+| n | Transforms/sample | Kernel median (us) | H2D median (us) | D2H median (us) | H2D + kernel + D2H median (us) | Check |
+| --: | --: | --: | --: | --: | --: | :-- |
+| $2^{10}$ | 26,940 | 5.446 | 2.777 | 6.870 | 13.490 | PASS |
+| $2^{11}$ | 4,043 | 20.338 | 2.730 | 7.052 | 26.591 | PASS |
+| $2^{12}$ | 4,757 | 21.953 | 2.484 | 7.823 | 29.191 | PASS |
+| $2^{13}$ | 4,390 | 23.196 | 2.913 | 9.531 | 32.954 | PASS |
+| $2^{14}$ | 4,377 | 23.582 | 5.945 | 13.429 | 40.248 | PASS |
+| $2^{15}$ | 4,075 | 25.410 | 9.970 | 21.521 | 53.509 | PASS |
+| $2^{16}$ | 4,033 | 24.249 | 13.030 | 41.962 | 78.504 | PASS |
+| $2^{17}$ | 3,609 | 26.966 | 24.486 | 56.859 | 105.671 | PASS |
+| $2^{18}$ | 3,504 | 29.308 | 46.039 | 76.157 | 148.161 | PASS |
+| $2^{19}$ | 2,288 | 44.338 | 72.075 | 113.864 | 226.549 | PASS |
+| $2^{20}$ | 1,592 | 63.008 | 124.841 | 191.868 | 377.362 | PASS |
+| $2^{21}$ | 920 | 110.228 | 249.440 | 356.397 | 712.892 | PASS |
+| $2^{22}$ | 505 | 200.546 | 619.926 | 709.278 | 1,530.530 | PASS |
+| $2^{23}$ | 256 | 389.329 | 1,253.720 | 1,279.703 | 2,917.683 | PASS |
+| $2^{24}$ | 129 | 785.048 | 2,385.742 | 2,426.313 | 5,587.462 | PASS |
+| $2^{25}$ | 50 | 2,026.857 | 5,207.003 | 4,658.987 | 13,156.669 | PASS |
+| $2^{26}$ | 11 | 9,323.809 | 10,773.767 | 9,323.809 | 29,248.014 | PASS |
+| $2^{27}$ | 6 | 19,480.016 | 21,221.173 | 17,502.355 | 58,264.715 | PASS |
+| $2^{28}$ | 3 | 40,475.893 | 42,470.037 | 34,774.923 | 117,805.873 | PASS |
+| $2^{29}$ | 2 | 83,937.254 | 84,210.186 | 69,389.503 | 238,719.730 | PASS |
+| $2^{30}$ | 1 | 173,866.653 | 167,356.964 | 143,545.792 | 485,946.587 | PASS |
+
+Kernel latency rises from 5.446 us at $2^{10}$ to 173.867 ms at $2^{30}$. At $2^{30}$, the transfer-inclusive CUDA-event path is 485.947 ms: H2D and D2H together contribute 310.903 ms, or about 64\% of that total. The kernel and transfer-inclusive paths answer different deployment questions and neither is a speedup against sboxU.
+
 
 ## 2025-11-30 — SymPy FWHT vs pyfwht (CPU)
 **Description:** CPU comparison between pyfwht's optimized C backend and SymPy's reference Walsh–Hadamard transform for powers of two (2⁶…2¹⁹). Demonstrates both correctness (exact agreement) and the speed gap versus a pure-Python baseline.
@@ -181,51 +339,97 @@ DYLD_LIBRARY_PATH=/opt/homebrew/opt/libomp/lib:$(pwd)/lib ./bench/compare_fftw_f
 - FFTW planning overhead remains small in absolute terms even at the large end, but it is still reported separately because libfwht does not rely on a comparable heavy planning phase.
 
 
-## 2026-04-18 — libfwht vs sboxU Walsh spectrum (CPU + GPU)
-**Description:** Compare libfwht's Boolean-packed FWHT (CPU and GPU) against sboxU's coordinate-based Walsh spectrum implementation on large random Boolean functions. Both sides compute the **same non-normalized ±1 Walsh–Hadamard transform**, i.e. integer spectra in the range $[-2^n, 2^n]$ with no $1/\sqrt{N}$ scaling. The GPU run also evaluates three libfwht GPU variants: unpacked, packed, and device-pointer API. This section was rerun after the OpenMP-path fixes in libfwht to refresh the CPU numbers on the dual-EPYC + H100 system.
+## Current upstream sboxU Host and GPU Characterization
 
-**System configuration:**
-- Host: fatgpu001
-- OS: Linux 5.14.0-570.62.1.el9_6.x86_64 (x86_64)
-- CPU: 2 × AMD EPYC 9454 (48 cores/socket, 96 hardware threads total)
-- GPU: NVIDIA H100 80GB HBM3 (SM 9.0, 132 SMs)
-- Threads in benchmark:
-   - 1 thread for $n \le 2^{15}$
-   - 96 threads for larger sizes
-
-**Command:**
+The active vendor checkout is upstream `main` at `7066b825c979ceefa901e7be3b2afcc63f587bcf`. The fair comparison is `cpp_walsh_transform` on one Boolean `cpp_S_box` versus LibFWHT's `FWHT_BACKEND_CPU` path with the same $0 \mapsto +1$, $1 \mapsto -1$ convention. `bench/compare_sboxu_fwht.cpp` verifies exact spectrum equality before timing, records the sboxU commit in the CSV, and intentionally rejects thread counts other than one because upstream's parallel API aggregates a different vectorial S-box workload.
 
 ```bash
-cd /Users/hoseinhadipour/Projects/libfwht
-mkdir -p bench/tmp
-make -C bench -f Makefile.sboxu CXX=g++ clean
-make -C bench -f Makefile.sboxu CXX=g++ -j
-./build/compare_sboxu_fwht | tee bench/tmp/compare_sboxu_fwht_20260418.txt
+make -C bench sboxu
+./build/compare_sboxu_fwht \
+  --mode scalar \
+  --threads 1 \
+  --min-exp 10 \
+  --max-exp 29 \
+  --samples 20 \
+  --min-sample-ms 250 \
+  --check-max-exp 13 \
+  --check-trials 6 \
+  --csv bench/sboxu_macos_scalar_paired_20260717.csv
+python3 bench/plot_bench.py --csv bench/sboxu_macos_scalar_paired_20260717.csv
 ```
 
-**Correctness:**
-- `walsh_spectrum_coord` (sboxU) and `fwht_boolean_packed` (libfwht) produce identical integer spectra for random Boolean functions up to $n = 8192$.
-- Both use the **same non-normalized convention**:
-   - Input is mapped to $T(x) = (-1)^{f(x)}$.
-   - FWHT applies in-place butterflies `sum = a + b`, `diff = a - b` with no normalization.
+### Current macOS Single-Core Results
 
-**Selected results (per-iteration time, lower is better):**
+The 2026-07-17 macOS run covers $2^{10}$ through $2^{29}$ with current upstream sboxU `7066b825c979`. It is a strict one-thread comparison: sboxU runs one native `cpp_walsh_transform` per measurement and LibFWHT is forced to `FWHT_BACKEND_CPU`; neither side uses OpenMP. Exact equality of the unnormalized integer spectra was checked through $2^{13}$ with six randomized trials per size before timing.
 
-| $n$         | Threads | SboxU coord (µs) | libfwht CPU (µs) | GPU device (µs) | Best method     | Best vs SboxU | GPU vs libfwht |
-|------------:|:-------:|-----------------:|-----------------:|----------------:|-----------------|--------------:|---------------:|
-| $2^{10}$    |    1    |             4.11 |             2.78 |          18.41  | libfwht (CPU)   |       1.47×   |        0.15×   |
-| $2^{14}$    |    1    |            84.94 |            43.84 |          57.86  | libfwht (CPU)   |       1.94×   |        0.76×   |
-| $2^{15}$    |    1    |           181.57 |           102.45 |          63.83  | GPU (device)    |       2.84×   |        1.60×   |
-| $2^{18}$    |   96    |         3693.63  |           179.07 |         109.83  | GPU (device)    |      33.63×   |        1.63×   |
-| $2^{20}$    |   96    |        11937.22  |          1003.55 |         268.62  | GPU (device)    |      44.44×   |        3.74×   |
-| $2^{23}$    |   96    |       123623.23  |          6719.55 |        1979.35  | GPU (device)    |      62.46×   |        3.39×   |
-| $2^{25}$    |   96    |       529463.21  |         27681.58 |        9410.59  | GPU (device)    |      56.26×   |        2.94×   |
-| $2^{27}$    |   96    |      3756961.52  |        110153.20 |       38221.70  | GPU (device)    |      98.29×   |        2.88×   |
+For each size, 20 samples were collected, balanced as 10 sboxU-first and 10 LibFWHT-first paired measurements. Samples are calibrated to a 250 ms minimum target. Times are per-transform medians, and the throughput range is the observed range of the paired ratios. The full reproducibility artifact is [sboxu_macos_scalar_paired_20260717.csv](sboxu_macos_scalar_paired_20260717.csv).
 
-**Observations:**
-- On this refreshed dual-EPYC 9454 system run, libfwht's CPU FWHT is consistently faster than sboxU's coordinate-based Walsh spectrum, from about **1.4×** at $n = 2^{10}$ up to about **34.1×** at $n = 2^{27}$.
-- The libfwht GPU device-pointer path on H100 becomes dominant from around $n \approx 2^{15}$, reaching up to **98.29× faster** than sboxU's CPU implementation and roughly **1.6–3.7× faster** than libfwht's own CPU backend depending on size.
+| n | Samples | sboxU median (us/transform) | LibFWHT CPU median (us/transform) | LibFWHT / sboxU paired throughput | Check |
+| --: | --: | --: | --: | --: | :-- |
+| $2^{10}$ | 20 | 1.593 | 1.441 | 1.11x [1.07, 1.28] | PASS |
+| $2^{11}$ | 20 | 3.398 | 3.052 | 1.10x [1.07, 1.21] | PASS |
+| $2^{12}$ | 20 | 7.001 | 6.403 | 1.09x [1.07, 1.12] | PASS |
+| $2^{13}$ | 20 | 14.949 | 13.463 | 1.11x [1.11, 1.13] | PASS |
+| $2^{14}$ | 20 | 31.404 | 27.608 | 1.14x [1.12, 1.15] | PASS |
+| $2^{15}$ | 20 | 82.547 | 57.478 | 1.44x [1.37, 1.46] | PASS |
+| $2^{16}$ | 20 | 172.668 | 121.862 | 1.42x [1.36, 1.47] | PASS |
+| $2^{17}$ | 20 | 430.253 | 321.339 | 1.28x [0.85, 1.78] | PASS |
+| $2^{18}$ | 20 | 1115.479 | 859.252 | 1.30x [1.11, 1.36] | PASS |
+| $2^{19}$ | 20 | 2600.046 | 2049.477 | 1.27x [1.22, 1.31] | PASS |
+| $2^{20}$ | 20 | 5617.310 | 4432.511 | 1.27x [1.25, 1.29] | PASS |
+| $2^{21}$ | 20 | 11670.007 | 9173.387 | 1.27x [1.21, 1.61] | PASS |
+| $2^{22}$ | 20 | 25421.778 | 18729.674 | 1.36x [1.34, 1.45] | PASS |
+| $2^{23}$ | 20 | 56099.869 | 38232.833 | 1.47x [1.42, 1.56] | PASS |
+| $2^{24}$ | 20 | 119302.365 | 77893.104 | 1.53x [1.50, 1.56] | PASS |
+| $2^{25}$ | 20 | 251037.573 | 158661.229 | 1.58x [1.55, 1.69] | PASS |
+| $2^{26}$ | 20 | 517545.480 | 323344.250 | 1.60x [1.54, 1.64] | PASS |
+| $2^{27}$ | 20 | 1062292.375 | 655791.854 | 1.61x [1.34, 1.73] | PASS |
+| $2^{28}$ | 20 | 2148276.728 | 1334467.479 | 1.61x [1.56, 1.75] | PASS |
+| $2^{29}$ | 20 | 5675186.562 | 2823740.146 | 2.00x [1.82, 2.11] | PASS |
 
+Current upstream sboxU has no GPU backend. The completed GPU-server sweep below therefore combines a fair host-throughput comparison with a separate LibFWHT device-kernel measurement; the GPU column is not a speedup against sboxU.
+
+**Configuration:** current upstream sboxU `7066b825c979ceefa901e7be3b2afcc63f587bcf`; same Boolean truth table and unnormalized $0 \mapsto +1$, $1 \mapsto -1$ convention; exact coefficient equality checked before timing. LibFWHT used its serial CPU path at $2^{10}$ through $2^{12}$. At $2^{13}$ through $2^{27}$, both implementations processed the same batch of 12 independent Boolean WHTs across 12 host workers. GPU values are LibFWHT kernel-only timings with input-reset transfer time excluded.
+
+```bash
+make -C bench sboxu CXX=g++
+./build/compare_sboxu_fwht_parallel \
+  --mode host \
+  --host-strategy auto \
+  --threads 12 \
+  --min-exp 10 \
+  --max-exp 27 \
+  --csv build/sboxu_host_parallel.csv
+./build/compare_sboxu_fwht_parallel \
+  --mode gpu \
+  --min-exp 10 \
+  --max-exp 27 \
+  --csv build/sboxu_gpu_kernel.csv
+python3 bench/summarize_sboxu_parallel.py \
+  --host-csv build/sboxu_host_parallel.csv \
+  --gpu-csv build/sboxu_gpu_kernel.csv \
+  --output build/sboxu_parallel_table.md
+```
+
+| n | Host strategy | Workers | Batch | sboxU (us/transform) | LibFWHT host (us/transform) | LibFWHT / sboxU throughput | LibFWHT GPU kernel (us/transform) | GPU / LibFWHT-host throughput | Check |
+| --: | :-- | --: | --: | --: | --: | --: | --: | --: | :-- |
+| $2^{10}$ | cpu | 1 | 1 | 3.245 | 3.856 | 0.84x | 6.620 | 0.58x | PASS |
+| $2^{11}$ | cpu | 1 | 1 | 6.965 | 7.426 | 0.94x | 32.432 | 0.23x | PASS |
+| $2^{12}$ | cpu | 1 | 1 | 15.465 | 15.894 | 0.97x | 35.437 | 0.45x | PASS |
+| $2^{13}$ | openmp-batch | 12 | 12 | 3.142 | 2.743 | 1.15x | 38.020 | 0.07x | PASS |
+| $2^{14}$ | openmp-batch | 12 | 12 | 6.232 | 5.391 | 1.16x | 41.945 | 0.13x | PASS |
+| $2^{15}$ | openmp-batch | 12 | 12 | 12.772 | 10.416 | 1.23x | 44.385 | 0.23x | PASS |
+| $2^{16}$ | openmp-batch | 12 | 12 | 26.980 | 30.409 | 0.89x | 47.858 | 0.64x | PASS |
+| $2^{17}$ | openmp-batch | 12 | 12 | 57.660 | 69.650 | 0.83x | 51.584 | 1.35x | PASS |
+| $2^{18}$ | openmp-batch | 12 | 12 | 122.395 | 142.920 | 0.86x | 56.386 | 2.53x | PASS |
+| $2^{19}$ | openmp-batch | 12 | 12 | 271.702 | 290.760 | 0.93x | 67.754 | 4.29x | PASS |
+| $2^{20}$ | openmp-batch | 12 | 12 | 1745.590 | 594.122 | 2.94x | 96.693 | 6.14x | PASS |
+| $2^{21}$ | openmp-batch | 12 | 12 | 4807.740 | 2155.030 | 2.23x | 147.388 | 14.62x | PASS |
+| $2^{22}$ | openmp-batch | 12 | 12 | 12334.300 | 6118.410 | 2.02x | 247.619 | 24.71x | PASS |
+| $2^{23}$ | openmp-batch | 12 | 12 | 28333.400 | 15035.000 | 1.88x | 585.713 | 25.67x | PASS |
+| $2^{24}$ | openmp-batch | 12 | 12 | 59609.400 | 33332.400 | 1.79x | 1393.690 | 23.92x | PASS |
+| $2^{25}$ | openmp-batch | 12 | 12 | 122249.000 | 69081.400 | 1.77x | 2803.480 | 24.64x | PASS |
+| $2^{26}$ | openmp-batch | 12 | 12 | 284625.000 | 141645.000 | 2.01x | 5725.570 | 24.74x | PASS |
 
 ## 2025-12-02 — libfwht AVX2 vs FFHT (single-threaded x86_64 CPU)
 **Description:** Direct performance comparison between libfwht's AVX2 intrinsics implementation and FFHT (Fast Fast Hadamard Transform), a highly optimized x86-only library using hand-written inline assembly. FFHT operates on `float` arrays while libfwht uses `int32_t`, but both compute the unnormalized Walsh-Hadamard transform. This benchmark measures single-threaded CPU performance across power-of-2 sizes from 2⁸ to 2²⁵.
