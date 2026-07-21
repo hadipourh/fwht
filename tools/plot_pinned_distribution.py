@@ -159,17 +159,30 @@ def plot(csv_path, out_base=None, bins=45, kde=True):
 
     # Read data rows
     values_list = []
-    with open(csv_path) as fh:
-        for line in fh:
-            line = line.strip()
-            if not line or line.startswith("#") or line.startswith("key_index"):
-                continue
-            parts = line.split(",")
-            if len(parts) >= 3:
-                try:
-                    values_list.append(float(parts[2]))
-                except ValueError:
-                    pass
+    with open(csv_path, newline="") as fh:
+        # Skip comment lines
+        rows = (line for line in fh if not line.startswith("#"))
+
+        reader = csv.DictReader(rows)
+
+        if "metric_pow2" in reader.fieldnames:
+            value_column = "metric_pow2"
+        elif "value_pow2" in reader.fieldnames:
+            value_column = "value_pow2"
+        elif "value" in reader.fieldnames:
+            value_column = "value"
+        else:
+            raise RuntimeError(
+                f"Don't know which column to plot. Columns are {reader.fieldnames}"
+            )
+
+        for row in reader:
+            # print(row[value_column], float(row[value_column][3:-1]))
+            try:
+                # values_list.append(float(row[value_column][2:]))
+                values_list.append(2 ** float(row[value_column][3:-1]))
+            except (ValueError, TypeError):
+                pass
     data = np.array(values_list, dtype=np.float64)
 
     analysis_type = meta.get("type", "Unknown")
