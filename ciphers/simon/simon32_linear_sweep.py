@@ -358,12 +358,6 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=parse_int, default=None, help="seed for the random multi-key experiment")
     parser.add_argument("--top-k", type=int, default=5, help="top results per fixed mask")
     parser.add_argument(
-        "--fixed-side",
-        choices=["input", "output", "both"],
-        default="both",
-        help="which fixed-mask sweep to run (default: both)",
-    )
-    parser.add_argument(
         "--output-dir",
         type=Path,
         default=Path.cwd(),
@@ -418,71 +412,80 @@ def main() -> int:
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    targets = []
-    if args.fixed_side in ("input", "both"):
-        targets.append(
-            (
-                "input",
-                output_path_for(
-                    output_dir,
-                    args.rounds,
-                    key_mode,
-                    "linear_fixed_input_masks",
-                    args.top_k,
-                ),
-            )
-        )
-    if args.fixed_side in ("output", "both"):
-        targets.append(
-            (
-                "output",
-                output_path_for(
-                    output_dir,
-                    args.rounds,
-                    key_mode,
-                    "linear_fixed_output_masks",
-                    args.top_k,
-                ),
-            )
-        )
+    input_path = output_path_for(
+        output_dir,
+        args.rounds,
+        key_mode,
+        "linear_fixed_input_masks",
+        args.top_k,
+    )
+    output_path = output_path_for(
+        output_dir,
+        args.rounds,
+        key_mode,
+        "linear_fixed_output_masks",
+        args.top_k,
+    )
 
     if use_shared_backend:
         print(
             f"using shared-process sweep backend: {sweep_binary_path}",
             file=sys.stderr,
         )
-        for fixed_side, target_path in targets:
-            run_backend_sweep(
-                binary_path=sweep_binary_path,
-                fwht_root=fwht_root,
-                rounds=args.rounds,
-                key_mode=key_mode,
-                fixed_side=fixed_side,
-                output_path=target_path,
-                top_k=args.top_k,
-                use_codebook=args.codebook,
-                unsafe_memory=args.unsafe_memory,
-                omp_threads=args.omp_threads,
-                chunk_size=args.chunk_size,
-            )
+        run_backend_sweep(
+            binary_path=sweep_binary_path,
+            fwht_root=fwht_root,
+            rounds=args.rounds,
+            key_mode=key_mode,
+            fixed_side="input",
+            output_path=input_path,
+            top_k=args.top_k,
+            use_codebook=args.codebook,
+            unsafe_memory=args.unsafe_memory,
+            omp_threads=args.omp_threads,
+            chunk_size=args.chunk_size,
+        )
+        run_backend_sweep(
+            binary_path=sweep_binary_path,
+            fwht_root=fwht_root,
+            rounds=args.rounds,
+            key_mode=key_mode,
+            fixed_side="output",
+            output_path=output_path,
+            top_k=args.top_k,
+            use_codebook=args.codebook,
+            unsafe_memory=args.unsafe_memory,
+            omp_threads=args.omp_threads,
+            chunk_size=args.chunk_size,
+        )
     else:
-        for fixed_side, target_path in targets:
-            write_sweep(
-                binary_path=binary_path,
-                fwht_root=fwht_root,
-                rounds=args.rounds,
-                key_mode=key_mode,
-                fixed_side=fixed_side,
-                output_path=target_path,
-                top_k=args.top_k,
-                use_codebook=args.codebook,
-                unsafe_memory=args.unsafe_memory,
-                omp_threads=args.omp_threads,
-            )
+        write_sweep(
+            binary_path=binary_path,
+            fwht_root=fwht_root,
+            rounds=args.rounds,
+            key_mode=key_mode,
+            fixed_side="input",
+            output_path=input_path,
+            top_k=args.top_k,
+            use_codebook=args.codebook,
+            unsafe_memory=args.unsafe_memory,
+            omp_threads=args.omp_threads,
+        )
+        write_sweep(
+            binary_path=binary_path,
+            fwht_root=fwht_root,
+            rounds=args.rounds,
+            key_mode=key_mode,
+            fixed_side="output",
+            output_path=output_path,
+            top_k=args.top_k,
+            use_codebook=args.codebook,
+            unsafe_memory=args.unsafe_memory,
+            omp_threads=args.omp_threads,
+        )
 
-    if not use_shared_backend:
-        for _, target_path in targets:
-            print(f"wrote {target_path}")
+    print(f"wrote {input_path}")
+    print(f"wrote {output_path}")
     return 0
 
 

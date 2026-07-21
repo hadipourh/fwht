@@ -184,6 +184,18 @@ BYTE4_LINEAR_SRC = $(TOOLS_DIR)/byte4_linear.c
 BYTE4_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/byte4_linear_sweep.c
 BYTE4_DL_SRC = $(TOOLS_DIR)/byte4_dl.c
 BYTE4_DL_SWEEP_SRC = $(TOOLS_DIR)/byte4_dl_sweep.c
+BEANIE_CIPHER_DIR = ciphers/beanie
+BEANIE_TEST_BIN = $(BUILD_DIR)/test_beanie_exact
+BEANIE_LINEAR_BIN = $(BUILD_DIR)/beanie_linear
+BEANIE_LINEAR_SWEEP_BIN = $(BUILD_DIR)/beanie_linear_sweep
+BEANIE_DL_BIN = $(BUILD_DIR)/beanie_dl
+BEANIE_DL_SWEEP_BIN = $(BUILD_DIR)/beanie_dl_sweep
+BEANIE_MODULE_SRC = $(BEANIE_CIPHER_DIR)/beanie_exact.c
+BEANIE_TEST_SRC = $(BEANIE_CIPHER_DIR)/test_beanie_exact.c
+BEANIE_LINEAR_SRC = $(TOOLS_DIR)/beanie_linear.c
+BEANIE_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/beanie_linear_sweep.c
+BEANIE_DL_SRC = $(TOOLS_DIR)/beanie_dl.c
+BEANIE_DL_SWEEP_SRC = $(TOOLS_DIR)/beanie_dl_sweep.c
 
 # Source files (CPU)
 SRCS = $(wildcard $(SRC_DIR)/*.c)
@@ -284,8 +296,8 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep FORCE
 
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -679,6 +691,34 @@ byte4-dl-sweep: directories lib
 	$(CC) $(CFLAGS) $(BYTE4_DL_SWEEP_SRC) $(BYTE4_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE4_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(BYTE4_DL_SWEEP_BIN) --help"
 
+test-beanie: directories lib
+	@echo "Building BEANIE exact self-test..."
+	$(CC) $(CFLAGS) $(BEANIE_TEST_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running BEANIE exact self-test..."
+	@$(BEANIE_TEST_BIN)
+
+beanie-linear: directories lib
+	@echo "Building BEANIE linear-analysis tool..."
+	$(CC) $(CFLAGS) $(BEANIE_LINEAR_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BEANIE_LINEAR_BIN) --help"
+	@$(MAKE) beanie-linear-sweep NO_CUDA=$(NO_CUDA)
+
+beanie-linear-sweep: directories lib
+	@echo "Building BEANIE linear sweep backend..."
+	$(CC) $(CFLAGS) $(BEANIE_LINEAR_SWEEP_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BEANIE_LINEAR_SWEEP_BIN) --help"
+
+beanie-dl: directories lib
+	@echo "Building BEANIE differential-linear tool..."
+	$(CC) $(CFLAGS) $(BEANIE_DL_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BEANIE_DL_BIN) --help"
+	@$(MAKE) beanie-dl-sweep NO_CUDA=$(NO_CUDA)
+
+beanie-dl-sweep: directories lib
+	@echo "Building BEANIE differential-linear sweep backend..."
+	$(CC) $(CFLAGS) $(BEANIE_DL_SWEEP_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BEANIE_DL_SWEEP_BIN) --help"
+
 # Build and run GPU callback tests
 test-gpu-callbacks: directories lib
 	@echo "Building GPU callback test suite..."
@@ -795,6 +835,9 @@ help:
 	@echo "  test-byte4 - Build and run the byte4 exact self-test"
 	@echo "  byte4-linear - Build the byte4 exact linear-analysis tool"
 	@echo "  byte4-dl - Build the byte4 exact differential-linear tool"
+	@echo "  test-beanie - Build and run the BEANIE exact self-test"
+	@echo "  beanie-linear - Build the BEANIE exact linear-analysis tool"
+	@echo "  beanie-dl - Build the BEANIE exact differential-linear tool"
 	@echo "  cli       - Build the fwht_cli command-line tool"
 	@echo "  sbox-bench - Generate random S-boxes and benchmark LAT"
 	@echo "  examples  - Build example programs under $(EXAMPLES_DIR)/"
