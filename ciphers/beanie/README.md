@@ -59,9 +59,14 @@ make beanie-linear NO_CUDA=1
 make beanie-dl NO_CUDA=1
 ```
 
-BEANIE has no GPU backend yet: `beanie_exact_gpu_*` are stubs that always
-report `FWHT_ERROR_BACKEND_UNAVAILABLE`, the same way `byte2`/`byte4` behave.
-`USE_CUDA=1` still builds, it just runs the CPU/OpenMP path.
+When `nvcc` is installed and usable, libfwht enables CUDA automatically and
+`ciphers/beanie/beanie_gpu.cu` provides a real `beanie_exact_gpu_*` backend
+(codebook or on-the-fly evaluation, selected per call via `--codebook`),
+mirroring `ciphers/katan/katan32_gpu.cu`. Without a usable `nvcc`, or with
+`NO_CUDA=1`, `beanie_exact_gpu_*` fall back to stubs that report
+`FWHT_ERROR_BACKEND_UNAVAILABLE`, the same way `byte2`/`byte4` behave; the
+CPU/OpenMP path still works either way. U-shape mode is CPU/OpenMP-only (the
+GPU pipeline is single-schedule).
 
 The `beanie-linear` target also builds `build/beanie_linear_sweep`, and
 `beanie-dl` also builds `build/beanie_dl_sweep`.

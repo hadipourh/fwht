@@ -1,0 +1,1329 @@
+/* BEANIE exact codebook CUDA helpers. */
+
+#ifndef USE_CUDA
+#define USE_CUDA
+#endif
+
+#include "../../src/fwht_internal.h"
+#include "beanie_exact.h"
+
+#include <cuda_runtime.h>
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct BeanieGpuRawCandidate {
+    int64_t value;
+    uint32_t mask;
+    int valid;
+};
+
+struct BeanieGpuRmsCandidate {
+    double sum_squared;
+    uint32_t mask;
+    int valid;
+};
+
+struct beanie_exact_gpu_context {
+    size_t spectrum_length;
+    size_t max_chunk_size;
+    size_t max_top_k;
+    int gpu_device;
+    unsigned int max_grid_x;
+    unsigned int top_stage_blocks;
+
+    cudaStream_t stream;
+    uint32_t* d_round_keys;
+    uint32_t* d_codebook;
+    int64_t* d_spectra;
+    double* d_rms_accum;
+    uint32_t* d_excluded_masks;
+    BeanieGpuRawCandidate* d_raw_top_stage;
+    BeanieGpuRawCandidate* d_raw_top_result;
+    BeanieGpuRmsCandidate* d_rms_top_stage;
+    BeanieGpuRmsCandidate* d_rms_top_result;
+
+    uint32_t cached_round_keys[BEANIE_EXACT_MAX_ROUND_KEYS];
+    unsigned int cached_rounds;
+    bool round_keys_ready;
+    bool codebook_ready;
+    bool codebook_inverse;
+};
+
+namespace {
+
+constexpr unsigned int kBeanieCodebookThreads = 256u;
+constexpr unsigned int kBeanieFwhtThreads = 256u;
+constexpr unsigned int kBeanieLocalFwhtBits = 8u;
+constexpr unsigned int kBeanieTopKMax = 64u;
+constexpr unsigned int kBeanieTopStageBlockCap = 65535u;
+constexpr uint64_t kBeanieDomainSize = UINT64_C(1) << BEANIE_EXACT_BLOCK_BITS;
+constexpr double kBeanieNormalization = 1.0 / 4294967296.0;
+
+__device__ __constant__ uint8_t kBeanieGpuSBox[16] = {
+    0, 4, 2, 11, 10, 12, 9, 8, 5, 15, 13, 3, 7, 1, 6, 14
+};
+__device__ __constant__ uint8_t kBeanieGpuSBoxInv[16] = {
+    0, 13, 2, 11, 1, 8, 14, 12, 7, 6, 4, 3, 5, 10, 15, 9
+};
+
+static fwht_status_t beanie_gpu_error(cudaError_t error, const char* file, int line) {
+    fprintf(stderr, "BEANIE GPU error at %s:%d: %s\n", file, line, cudaGetErrorString(error));
+    return FWHT_ERROR_CUDA;
+}
+
+/* ---- device datapath primitives (mirrors beanie_exact.c's S-box, nibble
+   ShiftRows-style shuffle, and GF(2^4) MDS MixColumns) ------------------- */
+
+__device__ __forceinline__ uint32_t beanie_gpu_sbox(uint32_t state) {
+    uint32_t out = 0u;
+
+#pragma unroll
+    for (unsigned int i = 0u; i < 8u; ++i) {
+        out |= (uint32_t)kBeanieGpuSBox[(state >> (4u * i)) & 0xFu] << (4u * i);
+    }
+    return out;
+}
+
+__device__ __forceinline__ uint32_t beanie_gpu_sbox_inv(uint32_t state) {
+    uint32_t out = 0u;
+
+#pragma unroll
+    for (unsigned int i = 0u; i < 8u; ++i) {
+        out |= (uint32_t)kBeanieGpuSBoxInv[(state >> (4u * i)) & 0xFu] << (4u * i);
+    }
+    return out;
+}
+
+__device__ __forceinline__ uint32_t beanie_gpu_shift_rows(uint32_t state) {
+    uint32_t shifted = state & 0xf0f0f0f0u;
+
+    shifted |= (state & 0x0f0f0000u) >> 16u;
+    shifted |= (state & 0x00000f0fu) << 16u;
+    return shifted;
+}
+
+__device__ __forceinline__ uint8_t beanie_gpu_gf16_xtime(uint8_t x) {
+    return (uint8_t)(0xFu & ((unsigned int)(x << 1) ^ (((unsigned int)(x >> 3) & 1u) * 0x3u)));
+}
+
+__device__ __forceinline__ uint8_t beanie_gpu_gf16_mul(uint8_t x, uint8_t y) {
+    return (uint8_t)((((unsigned int)y & 1u) * x)
+        ^ ((((unsigned int)y >> 1) & 1u) * beanie_gpu_gf16_xtime(x))
+        ^ ((((unsigned int)y >> 2) & 1u) * beanie_gpu_gf16_xtime(beanie_gpu_gf16_xtime(x)))
+        ^ ((((unsigned int)y >> 3) & 1u) * beanie_gpu_gf16_xtime(beanie_gpu_gf16_xtime(beanie_gpu_gf16_xtime(x)))));
+}
+
+__device__ __forceinline__ uint16_t beanie_gpu_mix_one_column(uint16_t column) {
+    const uint8_t c0 = (uint8_t)((column >> 12) & 0xFu);
+    const uint8_t c1 = (uint8_t)((column >> 8) & 0xFu);
+    const uint8_t c2 = (uint8_t)((column >> 4) & 0xFu);
+    const uint8_t c3 = (uint8_t)(column & 0xFu);
+    const uint8_t o0 = (uint8_t)(beanie_gpu_gf16_mul(c0, 0x2u) ^ beanie_gpu_gf16_mul(c1, 0x1u)
+        ^ beanie_gpu_gf16_mul(c2, 0x1u) ^ beanie_gpu_gf16_mul(c3, 0x9u));
+    const uint8_t o1 = (uint8_t)(beanie_gpu_gf16_mul(c0, 0x1u) ^ beanie_gpu_gf16_mul(c1, 0x4u)
+        ^ beanie_gpu_gf16_mul(c2, 0xFu) ^ beanie_gpu_gf16_mul(c3, 0x1u));
+    const uint8_t o2 = (uint8_t)(beanie_gpu_gf16_mul(c0, 0xDu) ^ beanie_gpu_gf16_mul(c1, 0x9u)
+        ^ beanie_gpu_gf16_mul(c2, 0x4u) ^ beanie_gpu_gf16_mul(c3, 0x1u));
+    const uint8_t o3 = (uint8_t)(beanie_gpu_gf16_mul(c0, 0x1u) ^ beanie_gpu_gf16_mul(c1, 0xDu)
+        ^ beanie_gpu_gf16_mul(c2, 0x1u) ^ beanie_gpu_gf16_mul(c3, 0x2u));
+
+    return (uint16_t)(((uint16_t)o0 << 12) | ((uint16_t)o1 << 8) | ((uint16_t)o2 << 4) | (uint16_t)o3);
+}
+
+__device__ __forceinline__ uint32_t beanie_gpu_mix_columns(uint32_t state) {
+    const uint16_t hi = beanie_gpu_mix_one_column((uint16_t)(state >> 16));
+    const uint16_t lo = beanie_gpu_mix_one_column((uint16_t)(state & 0xFFFFu));
+
+    return ((uint32_t)hi << 16) | (uint32_t)lo;
+}
+
+__device__ __forceinline__ uint32_t beanie_gpu_encrypt_device(const uint32_t* round_keys,
+                                                                unsigned int rounds,
+                                                                uint32_t plaintext) {
+    uint32_t state = plaintext;
+
+    for (unsigned int round = 0u; round < rounds - 1u; ++round) {
+        state ^= round_keys[round];
+        state = beanie_gpu_sbox(state);
+        state = beanie_gpu_shift_rows(state);
+        state = beanie_gpu_mix_columns(state);
+    }
+
+    state ^= round_keys[rounds - 1u];
+    state = beanie_gpu_sbox(state);
+    state = beanie_gpu_shift_rows(state);
+    state ^= round_keys[rounds];
+
+    return state;
+}
+
+__device__ __forceinline__ uint32_t beanie_gpu_decrypt_device(const uint32_t* round_keys,
+                                                                unsigned int rounds,
+                                                                uint32_t ciphertext) {
+    uint32_t state = ciphertext;
+
+    state ^= round_keys[rounds];
+    state = beanie_gpu_shift_rows(state);
+    state = beanie_gpu_sbox_inv(state);
+    state ^= round_keys[rounds - 1u];
+
+    for (int round = (int)rounds - 2; round >= 0; --round) {
+        state = beanie_gpu_mix_columns(state);
+        state = beanie_gpu_shift_rows(state);
+        state = beanie_gpu_sbox_inv(state);
+        state ^= round_keys[round];
+    }
+
+    return state;
+}
+
+template <bool Inverse>
+__global__ void beanie_gpu_codebook_kernel(const uint32_t* round_keys,
+                                            unsigned int rounds,
+                                            uint32_t* codebook,
+                                            uint64_t length) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < length) {
+        const uint32_t point = static_cast<uint32_t>(index);
+        codebook[static_cast<size_t>(index)] = Inverse
+            ? beanie_gpu_decrypt_device(round_keys, rounds, point)
+            : beanie_gpu_encrypt_device(round_keys, rounds, point);
+        index += stride;
+    }
+}
+
+static unsigned int beanie_gpu_grid_size(const beanie_exact_gpu_context_t* ctx,
+                                          uint64_t work_items) {
+    const uint64_t needed_blocks = (work_items + kBeanieFwhtThreads - 1u) /
+        kBeanieFwhtThreads;
+    uint64_t block_limit = ctx->max_grid_x;
+
+    if (block_limit > kBeanieTopStageBlockCap) {
+        block_limit = kBeanieTopStageBlockCap;
+    }
+    if (block_limit == 0u) {
+        block_limit = 1u;
+    }
+    if (needed_blocks < block_limit) {
+        block_limit = needed_blocks;
+    }
+    return static_cast<unsigned int>(block_limit == 0u ? 1u : block_limit);
+}
+
+static fwht_status_t beanie_gpu_ensure_codebook_buffer(beanie_exact_gpu_context_t* ctx) {
+    cudaError_t error;
+
+    if (ctx->d_codebook != NULL) {
+        return FWHT_SUCCESS;
+    }
+    error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_codebook),
+                       static_cast<size_t>(kBeanieDomainSize) * sizeof(*ctx->d_codebook));
+    if (error != cudaSuccess) {
+        return beanie_gpu_error(error, __FILE__, __LINE__);
+    }
+    return FWHT_SUCCESS;
+}
+
+/* Uploads round_keys to ctx->d_round_keys if they differ from what is
+   currently resident; invalidates any cached codebook when they change,
+   since a stale codebook would no longer match the active schedule. */
+static fwht_status_t beanie_gpu_ensure_round_keys(beanie_exact_gpu_context_t* ctx,
+                                                   const uint32_t* round_keys,
+                                                   unsigned int rounds) {
+    cudaError_t error;
+
+    if (ctx->round_keys_ready && ctx->cached_rounds == rounds &&
+        memcmp(ctx->cached_round_keys, round_keys, sizeof(ctx->cached_round_keys)) == 0) {
+        return FWHT_SUCCESS;
+    }
+
+    error = cudaMemcpyAsync(ctx->d_round_keys,
+                            round_keys,
+                            sizeof(ctx->cached_round_keys),
+                            cudaMemcpyHostToDevice,
+                            ctx->stream);
+    if (error != cudaSuccess) {
+        return beanie_gpu_error(error, __FILE__, __LINE__);
+    }
+
+    memcpy(ctx->cached_round_keys, round_keys, sizeof(ctx->cached_round_keys));
+    ctx->cached_rounds = rounds;
+    ctx->round_keys_ready = true;
+    ctx->codebook_ready = false;
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t beanie_gpu_ensure_codebook(beanie_exact_gpu_context_t* ctx,
+                                                 const uint32_t* round_keys,
+                                                 unsigned int rounds,
+                                                 bool inverse) {
+    const unsigned int grid_size = beanie_gpu_grid_size(ctx, kBeanieDomainSize);
+    fwht_status_t status;
+    cudaError_t error;
+
+    status = beanie_gpu_ensure_round_keys(ctx, round_keys, rounds);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (ctx->codebook_ready && ctx->codebook_inverse == inverse) {
+        return FWHT_SUCCESS;
+    }
+
+    status = beanie_gpu_ensure_codebook_buffer(ctx);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    if (inverse) {
+        beanie_gpu_codebook_kernel<true><<<grid_size, kBeanieCodebookThreads, 0u, ctx->stream>>>(
+            ctx->d_round_keys, rounds, ctx->d_codebook, kBeanieDomainSize);
+    } else {
+        beanie_gpu_codebook_kernel<false><<<grid_size, kBeanieCodebookThreads, 0u, ctx->stream>>>(
+            ctx->d_round_keys, rounds, ctx->d_codebook, kBeanieDomainSize);
+    }
+    error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        return beanie_gpu_error(error, __FILE__, __LINE__);
+    }
+
+    ctx->codebook_ready = true;
+    ctx->codebook_inverse = inverse;
+    return FWHT_SUCCESS;
+}
+
+__global__ void beanie_gpu_fill_linear_codebook_kernel(const uint32_t* codebook,
+                                                        uint32_t fixed_mask,
+                                                        int64_t* spectrum,
+                                                        uint64_t length) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < length) {
+        const uint32_t mapped_value = codebook[static_cast<size_t>(index)];
+        spectrum[static_cast<size_t>(index)] = (__popc(mapped_value & fixed_mask) & 1u) != 0u
+            ? -INT64_C(1)
+            : INT64_C(1);
+        index += stride;
+    }
+}
+
+template <bool Inverse>
+__global__ void beanie_gpu_fill_linear_streaming_kernel(const uint32_t* round_keys,
+                                                         unsigned int rounds,
+                                                         uint32_t fixed_mask,
+                                                         int64_t* spectrum,
+                                                         uint64_t length) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < length) {
+        const uint32_t point = static_cast<uint32_t>(index);
+        const uint32_t mapped_value = Inverse
+            ? beanie_gpu_decrypt_device(round_keys, rounds, point)
+            : beanie_gpu_encrypt_device(round_keys, rounds, point);
+
+        spectrum[static_cast<size_t>(index)] = (__popc(mapped_value & fixed_mask) & 1u) != 0u
+            ? -INT64_C(1)
+            : INT64_C(1);
+        index += stride;
+    }
+}
+
+__device__ __forceinline__ uint64_t beanie_gpu_expand_zero_bit(uint64_t compressed_value,
+                                                                 unsigned int zero_bit_index) {
+    const uint64_t lower_mask = zero_bit_index == 0u
+        ? 0u
+        : ((UINT64_C(1) << zero_bit_index) - 1u);
+    const uint64_t lower = compressed_value & lower_mask;
+    const uint64_t upper = compressed_value & ~lower_mask;
+
+    return lower | (upper << 1u);
+}
+
+__global__ void beanie_gpu_fill_dl_histogram_codebook_kernel(const uint32_t* forward_codebook,
+                                                              uint32_t input_difference,
+                                                              int64_t* histogram,
+                                                              uint64_t pair_count) {
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const unsigned int split_bit = __ffs(static_cast<int>(input_difference)) - 1;
+
+    while (pair_index < pair_count) {
+        const uint64_t value = beanie_gpu_expand_zero_bit(pair_index, split_bit);
+        const uint64_t paired = value ^ static_cast<uint64_t>(input_difference);
+        const uint32_t output_difference = forward_codebook[static_cast<size_t>(value)] ^
+            forward_codebook[static_cast<size_t>(paired)];
+
+        atomicAdd(reinterpret_cast<unsigned long long*>(histogram + output_difference), 2ULL);
+        pair_index += stride;
+    }
+}
+
+__global__ void beanie_gpu_fill_dl_histogram_streaming_kernel(const uint32_t* round_keys,
+                                                               unsigned int rounds,
+                                                               uint32_t input_difference,
+                                                               int64_t* histogram,
+                                                               uint64_t pair_count) {
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const unsigned int split_bit = __ffs(static_cast<int>(input_difference)) - 1;
+
+    while (pair_index < pair_count) {
+        const uint64_t value = beanie_gpu_expand_zero_bit(pair_index, split_bit);
+        const uint64_t paired = value ^ static_cast<uint64_t>(input_difference);
+        const uint32_t left = beanie_gpu_encrypt_device(round_keys, rounds, static_cast<uint32_t>(value));
+        const uint32_t right = beanie_gpu_encrypt_device(round_keys, rounds, static_cast<uint32_t>(paired));
+        const uint32_t output_difference = left ^ right;
+
+        atomicAdd(reinterpret_cast<unsigned long long*>(histogram + output_difference), 2ULL);
+        pair_index += stride;
+    }
+}
+
+__global__ void beanie_gpu_fwht_local_kernel(int64_t* values, uint64_t length) {
+    __shared__ int64_t tile[1u << kBeanieLocalFwhtBits];
+    const uint64_t tile_count = length >> kBeanieLocalFwhtBits;
+    uint64_t tile_index = blockIdx.x;
+
+    while (tile_index < tile_count) {
+        const uint64_t base = tile_index << kBeanieLocalFwhtBits;
+        const unsigned int lane = threadIdx.x;
+
+        tile[lane] = values[static_cast<size_t>(base + lane)];
+        __syncthreads();
+        for (unsigned int half = 1u; half < (1u << kBeanieLocalFwhtBits); half <<= 1u) {
+            if ((lane & half) == 0u) {
+                const int64_t left = tile[lane];
+                const int64_t right = tile[lane + half];
+
+                tile[lane] = left + right;
+                tile[lane + half] = left - right;
+            }
+            __syncthreads();
+        }
+        values[static_cast<size_t>(base + lane)] = tile[lane];
+        __syncthreads();
+        tile_index += gridDim.x;
+    }
+}
+
+__global__ void beanie_gpu_fwht_global_stage_kernel(int64_t* values,
+                                                     uint64_t length,
+                                                     uint64_t half) {
+    uint64_t butterfly_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t butterfly_count = length >> 1u;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (butterfly_index < butterfly_count) {
+        const uint64_t group = butterfly_index / half;
+        const uint64_t offset = butterfly_index - group * half;
+        const uint64_t left_index = group * (half << 1u) + offset;
+        const uint64_t right_index = left_index + half;
+        const int64_t left = values[static_cast<size_t>(left_index)];
+        const int64_t right = values[static_cast<size_t>(right_index)];
+
+        values[static_cast<size_t>(left_index)] = left + right;
+        values[static_cast<size_t>(right_index)] = left - right;
+        butterfly_index += stride;
+    }
+}
+
+static fwht_status_t beanie_gpu_transform_i64(beanie_exact_gpu_context_t* ctx,
+                                               int64_t* spectrum) {
+    cudaError_t error;
+    const unsigned int local_grid = beanie_gpu_grid_size(ctx,
+                                                          kBeanieDomainSize >> kBeanieLocalFwhtBits);
+    const unsigned int global_grid = beanie_gpu_grid_size(ctx, kBeanieDomainSize >> 1u);
+
+    beanie_gpu_fwht_local_kernel<<<local_grid, kBeanieFwhtThreads, 0u, ctx->stream>>>(
+        spectrum, kBeanieDomainSize);
+    error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        return beanie_gpu_error(error, __FILE__, __LINE__);
+    }
+    for (unsigned int bit = kBeanieLocalFwhtBits; bit < BEANIE_EXACT_BLOCK_BITS; ++bit) {
+        beanie_gpu_fwht_global_stage_kernel<<<global_grid, kBeanieFwhtThreads, 0u, ctx->stream>>>(
+            spectrum, kBeanieDomainSize, UINT64_C(1) << bit);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+    }
+    return FWHT_SUCCESS;
+}
+
+__global__ void beanie_gpu_accumulate_rms_kernel(double* sum_squared,
+                                                  const int64_t* spectrum,
+                                                  uint64_t length) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < length) {
+        const double normalized = static_cast<double>(spectrum[static_cast<size_t>(index)]) *
+            kBeanieNormalization;
+
+        sum_squared[static_cast<size_t>(index)] += normalized * normalized;
+        index += stride;
+    }
+}
+
+static fwht_status_t beanie_gpu_ensure_rms_buffer(beanie_exact_gpu_context_t* ctx) {
+    cudaError_t error;
+    size_t rms_bytes;
+
+    if (ctx->d_rms_accum != NULL) {
+        return FWHT_SUCCESS;
+    }
+    if (ctx->max_chunk_size > SIZE_MAX / kBeanieDomainSize ||
+        ctx->max_chunk_size * static_cast<size_t>(kBeanieDomainSize) >
+            SIZE_MAX / sizeof(*ctx->d_rms_accum)) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
+    rms_bytes = ctx->max_chunk_size * static_cast<size_t>(kBeanieDomainSize) *
+        sizeof(*ctx->d_rms_accum);
+    error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_rms_accum), rms_bytes);
+    if (error != cudaSuccess) {
+        return beanie_gpu_error(error, __FILE__, __LINE__);
+    }
+    return FWHT_SUCCESS;
+}
+
+__device__ __forceinline__ BeanieGpuRawCandidate beanie_gpu_invalid_raw_candidate(void) {
+    BeanieGpuRawCandidate candidate;
+
+    candidate.value = 0;
+    candidate.mask = 0u;
+    candidate.valid = 0;
+    return candidate;
+}
+
+__device__ __forceinline__ bool beanie_gpu_raw_better(BeanieGpuRawCandidate left,
+                                                       BeanieGpuRawCandidate right) {
+    const uint64_t left_score = left.value < 0
+        ? static_cast<uint64_t>(-left.value)
+        : static_cast<uint64_t>(left.value);
+    const uint64_t right_score = right.value < 0
+        ? static_cast<uint64_t>(-right.value)
+        : static_cast<uint64_t>(right.value);
+
+    if (!left.valid) {
+        return false;
+    }
+    if (!right.valid) {
+        return true;
+    }
+    return left_score > right_score || (left_score == right_score && left.mask < right.mask);
+}
+
+__device__ __forceinline__ BeanieGpuRmsCandidate beanie_gpu_invalid_rms_candidate(void) {
+    BeanieGpuRmsCandidate candidate;
+
+    candidate.sum_squared = 0.0;
+    candidate.mask = 0u;
+    candidate.valid = 0;
+    return candidate;
+}
+
+__device__ __forceinline__ bool beanie_gpu_rms_better(BeanieGpuRmsCandidate left,
+                                                       BeanieGpuRmsCandidate right) {
+    if (!left.valid) {
+        return false;
+    }
+    if (!right.valid) {
+        return true;
+    }
+    return left.sum_squared > right.sum_squared ||
+        (left.sum_squared == right.sum_squared && left.mask < right.mask);
+}
+
+__device__ __forceinline__ bool beanie_gpu_is_excluded(uint32_t mask,
+                                                        const uint32_t* excluded_masks,
+                                                        unsigned int excluded_count) {
+    for (unsigned int index = 0u; index < excluded_count; ++index) {
+        if (excluded_masks[index] == mask) {
+            return true;
+        }
+    }
+    return false;
+}
+
+__global__ void beanie_gpu_raw_top_stage_kernel(const int64_t* spectrum,
+                                                 uint64_t length,
+                                                 const uint32_t* excluded_masks,
+                                                 unsigned int excluded_count,
+                                                 int skip_zero,
+                                                 BeanieGpuRawCandidate* out_candidates) {
+    __shared__ BeanieGpuRawCandidate candidates[kBeanieFwhtThreads];
+    BeanieGpuRawCandidate best = beanie_gpu_invalid_raw_candidate();
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < length) {
+        const uint32_t mask = static_cast<uint32_t>(index);
+
+        if ((!skip_zero || mask != 0u) &&
+            !beanie_gpu_is_excluded(mask, excluded_masks, excluded_count)) {
+            BeanieGpuRawCandidate candidate;
+
+            candidate.value = spectrum[static_cast<size_t>(index)];
+            candidate.mask = mask;
+            candidate.valid = 1;
+            if (beanie_gpu_raw_better(candidate, best)) {
+                best = candidate;
+            }
+        }
+        index += stride;
+    }
+    candidates[threadIdx.x] = best;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset &&
+            beanie_gpu_raw_better(candidates[threadIdx.x + offset], candidates[threadIdx.x])) {
+            candidates[threadIdx.x] = candidates[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        out_candidates[blockIdx.x] = candidates[0];
+    }
+}
+
+__global__ void beanie_gpu_raw_top_finalize_kernel(const BeanieGpuRawCandidate* candidates,
+                                                    unsigned int candidate_count,
+                                                    BeanieGpuRawCandidate* out_candidate) {
+    __shared__ BeanieGpuRawCandidate reduced[kBeanieFwhtThreads];
+    BeanieGpuRawCandidate best = beanie_gpu_invalid_raw_candidate();
+
+    for (unsigned int index = threadIdx.x; index < candidate_count; index += blockDim.x) {
+        const BeanieGpuRawCandidate candidate = candidates[index];
+
+        if (beanie_gpu_raw_better(candidate, best)) {
+            best = candidate;
+        }
+    }
+    reduced[threadIdx.x] = best;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset &&
+            beanie_gpu_raw_better(reduced[threadIdx.x + offset], reduced[threadIdx.x])) {
+            reduced[threadIdx.x] = reduced[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        *out_candidate = reduced[0];
+    }
+}
+
+__global__ void beanie_gpu_rms_top_stage_kernel(const double* sum_squared,
+                                                 uint64_t length,
+                                                 const uint32_t* excluded_masks,
+                                                 unsigned int excluded_count,
+                                                 int skip_zero,
+                                                 BeanieGpuRmsCandidate* out_candidates) {
+    __shared__ BeanieGpuRmsCandidate candidates[kBeanieFwhtThreads];
+    BeanieGpuRmsCandidate best = beanie_gpu_invalid_rms_candidate();
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < length) {
+        const uint32_t mask = static_cast<uint32_t>(index);
+
+        if ((!skip_zero || mask != 0u) &&
+            !beanie_gpu_is_excluded(mask, excluded_masks, excluded_count)) {
+            BeanieGpuRmsCandidate candidate;
+
+            candidate.sum_squared = sum_squared[static_cast<size_t>(index)];
+            candidate.mask = mask;
+            candidate.valid = 1;
+            if (beanie_gpu_rms_better(candidate, best)) {
+                best = candidate;
+            }
+        }
+        index += stride;
+    }
+    candidates[threadIdx.x] = best;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset &&
+            beanie_gpu_rms_better(candidates[threadIdx.x + offset], candidates[threadIdx.x])) {
+            candidates[threadIdx.x] = candidates[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        out_candidates[blockIdx.x] = candidates[0];
+    }
+}
+
+__global__ void beanie_gpu_rms_top_finalize_kernel(const BeanieGpuRmsCandidate* candidates,
+                                                    unsigned int candidate_count,
+                                                    BeanieGpuRmsCandidate* out_candidate) {
+    __shared__ BeanieGpuRmsCandidate reduced[kBeanieFwhtThreads];
+    BeanieGpuRmsCandidate best = beanie_gpu_invalid_rms_candidate();
+
+    for (unsigned int index = threadIdx.x; index < candidate_count; index += blockDim.x) {
+        const BeanieGpuRmsCandidate candidate = candidates[index];
+
+        if (beanie_gpu_rms_better(candidate, best)) {
+            best = candidate;
+        }
+    }
+    reduced[threadIdx.x] = best;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset &&
+            beanie_gpu_rms_better(reduced[threadIdx.x + offset], reduced[threadIdx.x])) {
+            reduced[threadIdx.x] = reduced[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        *out_candidate = reduced[0];
+    }
+}
+
+static fwht_status_t beanie_gpu_find_raw_topk(beanie_exact_gpu_context_t* ctx,
+                                              const int64_t* spectrum,
+                                              size_t top_k,
+                                              bool skip_zero,
+                                              beanie_exact_top_entry_t* out_entries) {
+    for (size_t rank = 0u; rank < top_k; ++rank) {
+        BeanieGpuRawCandidate candidate;
+        cudaError_t error;
+
+        beanie_gpu_raw_top_stage_kernel<<<ctx->top_stage_blocks,
+                                           kBeanieFwhtThreads,
+                                           0u,
+                                           ctx->stream>>>(spectrum,
+                                                          kBeanieDomainSize,
+                                                          ctx->d_excluded_masks,
+                                                          static_cast<unsigned int>(rank),
+                                                          skip_zero ? 1 : 0,
+                                                          ctx->d_raw_top_stage);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+        beanie_gpu_raw_top_finalize_kernel<<<1u, kBeanieFwhtThreads, 0u, ctx->stream>>>(
+            ctx->d_raw_top_stage, ctx->top_stage_blocks, ctx->d_raw_top_result);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+        error = cudaMemcpyAsync(&candidate,
+                                ctx->d_raw_top_result,
+                                sizeof(candidate),
+                                cudaMemcpyDeviceToHost,
+                                ctx->stream);
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+        error = cudaStreamSynchronize(ctx->stream);
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+        if (!candidate.valid) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+        error = cudaMemcpyAsync(ctx->d_excluded_masks + rank,
+                                &candidate.mask,
+                                sizeof(candidate.mask),
+                                cudaMemcpyHostToDevice,
+                                ctx->stream);
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+        out_entries[rank].mask = candidate.mask;
+        out_entries[rank].value = static_cast<double>(candidate.value) * kBeanieNormalization;
+        out_entries[rank].score = fabs(out_entries[rank].value);
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t beanie_gpu_find_rms_topk(beanie_exact_gpu_context_t* ctx,
+                                              const double* sum_squared,
+                                              size_t key_count,
+                                              size_t top_k,
+                                              bool skip_zero,
+                                              beanie_exact_top_entry_t* out_entries) {
+    for (size_t rank = 0u; rank < top_k; ++rank) {
+        BeanieGpuRmsCandidate candidate;
+        cudaError_t error;
+
+        beanie_gpu_rms_top_stage_kernel<<<ctx->top_stage_blocks,
+                                           kBeanieFwhtThreads,
+                                           0u,
+                                           ctx->stream>>>(sum_squared,
+                                                          kBeanieDomainSize,
+                                                          ctx->d_excluded_masks,
+                                                          static_cast<unsigned int>(rank),
+                                                          skip_zero ? 1 : 0,
+                                                          ctx->d_rms_top_stage);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+        beanie_gpu_rms_top_finalize_kernel<<<1u, kBeanieFwhtThreads, 0u, ctx->stream>>>(
+            ctx->d_rms_top_stage, ctx->top_stage_blocks, ctx->d_rms_top_result);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+        error = cudaMemcpyAsync(&candidate,
+                                ctx->d_rms_top_result,
+                                sizeof(candidate),
+                                cudaMemcpyDeviceToHost,
+                                ctx->stream);
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+        error = cudaStreamSynchronize(ctx->stream);
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+        if (!candidate.valid) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+        error = cudaMemcpyAsync(ctx->d_excluded_masks + rank,
+                                &candidate.mask,
+                                sizeof(candidate.mask),
+                                cudaMemcpyHostToDevice,
+                                ctx->stream);
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+        out_entries[rank].mask = candidate.mask;
+        out_entries[rank].value = sqrt(candidate.sum_squared / static_cast<double>(key_count));
+        out_entries[rank].score = out_entries[rank].value;
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t beanie_gpu_sweep_chunk(beanie_exact_gpu_context_t* ctx,
+                                             unsigned int rounds,
+                                             const uint8_t* master_keys,
+                                             size_t key_count,
+                                             int fixed_input_side,
+                                             const uint32_t* selectors,
+                                             size_t selector_count,
+                                             int use_codebook,
+                                             size_t top_k,
+                                             bool differential_linear,
+                                             beanie_exact_top_entry_t* out_top_entries) {
+    const bool use_rms = key_count > 1u;
+    const bool inverse_direction = !differential_linear && fixed_input_side != 0;
+    const unsigned int fill_grid = beanie_gpu_grid_size(ctx, kBeanieDomainSize);
+    const unsigned int pair_grid = beanie_gpu_grid_size(ctx, kBeanieDomainSize >> 1u);
+    fwht_status_t status;
+
+    if (ctx == NULL || master_keys == NULL || selectors == NULL || out_top_entries == NULL ||
+        key_count == 0u || selector_count == 0u || selector_count > ctx->max_chunk_size ||
+        top_k == 0u || top_k > ctx->max_top_k || top_k > kBeanieTopKMax ||
+        (fixed_input_side != 0 && fixed_input_side != 1) ||
+        !beanie_exact_rounds_supported(rounds)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (use_rms) {
+        size_t rms_bytes;
+        cudaError_t error;
+
+        status = beanie_gpu_ensure_rms_buffer(ctx);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        rms_bytes = selector_count * static_cast<size_t>(kBeanieDomainSize) *
+            sizeof(*ctx->d_rms_accum);
+        error = cudaMemsetAsync(ctx->d_rms_accum, 0, rms_bytes, ctx->stream);
+        if (error != cudaSuccess) {
+            return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+    }
+
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        beanie_exact_key_t schedule;
+
+        if (!beanie_exact_init_key(&schedule,
+                                   master_keys + key_index * BEANIE_EXACT_KEY_BYTES,
+                                   rounds)) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+
+        if (use_codebook) {
+            status = beanie_gpu_ensure_codebook(ctx, schedule.round_keys, rounds, inverse_direction);
+        } else {
+            status = beanie_gpu_ensure_round_keys(ctx, schedule.round_keys, rounds);
+        }
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+
+        for (size_t selector_index = 0u; selector_index < selector_count; ++selector_index) {
+            int64_t* spectrum = ctx->d_spectra + selector_index * static_cast<size_t>(kBeanieDomainSize);
+            cudaError_t error;
+
+            if (differential_linear) {
+                error = cudaMemsetAsync(spectrum,
+                                        0,
+                                        static_cast<size_t>(kBeanieDomainSize) * sizeof(*spectrum),
+                                        ctx->stream);
+                if (error != cudaSuccess) {
+                    return beanie_gpu_error(error, __FILE__, __LINE__);
+                }
+                if (use_codebook) {
+                    beanie_gpu_fill_dl_histogram_codebook_kernel<<<pair_grid,
+                                                                    kBeanieFwhtThreads,
+                                                                    0u,
+                                                                    ctx->stream>>>(ctx->d_codebook,
+                                                                                   selectors[selector_index],
+                                                                                   spectrum,
+                                                                                   kBeanieDomainSize >> 1u);
+                } else {
+                    beanie_gpu_fill_dl_histogram_streaming_kernel<<<pair_grid,
+                                                                     kBeanieFwhtThreads,
+                                                                     0u,
+                                                                     ctx->stream>>>(ctx->d_round_keys,
+                                                                                    rounds,
+                                                                                    selectors[selector_index],
+                                                                                    spectrum,
+                                                                                    kBeanieDomainSize >> 1u);
+                }
+            } else {
+                if (use_codebook) {
+                    beanie_gpu_fill_linear_codebook_kernel<<<fill_grid,
+                                                              kBeanieFwhtThreads,
+                                                              0u,
+                                                              ctx->stream>>>(ctx->d_codebook,
+                                                                             selectors[selector_index],
+                                                                             spectrum,
+                                                                             kBeanieDomainSize);
+                } else if (inverse_direction) {
+                    beanie_gpu_fill_linear_streaming_kernel<true><<<fill_grid,
+                                                                     kBeanieFwhtThreads,
+                                                                     0u,
+                                                                     ctx->stream>>>(ctx->d_round_keys,
+                                                                                    rounds,
+                                                                                    selectors[selector_index],
+                                                                                    spectrum,
+                                                                                    kBeanieDomainSize);
+                } else {
+                    beanie_gpu_fill_linear_streaming_kernel<false><<<fill_grid,
+                                                                      kBeanieFwhtThreads,
+                                                                      0u,
+                                                                      ctx->stream>>>(ctx->d_round_keys,
+                                                                                     rounds,
+                                                                                     selectors[selector_index],
+                                                                                     spectrum,
+                                                                                     kBeanieDomainSize);
+                }
+            }
+            error = cudaGetLastError();
+            if (error != cudaSuccess) {
+                return beanie_gpu_error(error, __FILE__, __LINE__);
+            }
+            status = beanie_gpu_transform_i64(ctx, spectrum);
+            if (status != FWHT_SUCCESS) {
+                return status;
+            }
+            if (use_rms) {
+                beanie_gpu_accumulate_rms_kernel<<<fill_grid,
+                                                    kBeanieFwhtThreads,
+                                                    0u,
+                                                    ctx->stream>>>(
+                    ctx->d_rms_accum + selector_index * static_cast<size_t>(kBeanieDomainSize),
+                    spectrum,
+                    kBeanieDomainSize);
+                error = cudaGetLastError();
+                if (error != cudaSuccess) {
+                    return beanie_gpu_error(error, __FILE__, __LINE__);
+                }
+            }
+        }
+    }
+
+    for (size_t selector_index = 0u; selector_index < selector_count; ++selector_index) {
+        beanie_exact_top_entry_t* entries = out_top_entries + selector_index * top_k;
+
+        status = use_rms
+            ? beanie_gpu_find_rms_topk(ctx,
+                                       ctx->d_rms_accum +
+                                           selector_index * static_cast<size_t>(kBeanieDomainSize),
+                                       key_count,
+                                       top_k,
+                                       differential_linear,
+                                       entries)
+            : beanie_gpu_find_raw_topk(ctx,
+                                       ctx->d_spectra +
+                                           selector_index * static_cast<size_t>(kBeanieDomainSize),
+                                       top_k,
+                                       differential_linear,
+                                       entries);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+    return FWHT_SUCCESS;
+}
+
+static unsigned int beanie_gpu_host_lowest_set_bit(uint32_t value) {
+    unsigned int index = 0u;
+
+    while ((value & 1u) == 0u) {
+        value >>= 1u;
+        ++index;
+    }
+    return index;
+}
+
+__global__ void beanie_gpu_pinned_dl_reduce_kernel(const uint32_t* round_keys,
+                                                    unsigned int rounds,
+                                                    uint32_t input_difference,
+                                                    uint32_t output_mask,
+                                                    unsigned int split_bit,
+                                                    uint64_t pair_count,
+                                                    long long* block_sums) {
+    __shared__ long long tile[kBeanieFwhtThreads];
+    long long local_sum = 0;
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (pair_index < pair_count) {
+        const uint64_t value = beanie_gpu_expand_zero_bit(pair_index, split_bit);
+        const uint64_t paired = value ^ static_cast<uint64_t>(input_difference);
+        const uint32_t ct0 = beanie_gpu_encrypt_device(round_keys, rounds, static_cast<uint32_t>(value));
+        const uint32_t ct1 = beanie_gpu_encrypt_device(round_keys, rounds, static_cast<uint32_t>(paired));
+        const uint32_t deriv = ct0 ^ ct1;
+        const unsigned int bit = __popc(deriv & output_mask) & 1u;
+
+        local_sum += bit ? -2LL : 2LL;
+        pair_index += stride;
+    }
+
+    tile[threadIdx.x] = local_sum;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset) {
+            tile[threadIdx.x] += tile[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        block_sums[blockIdx.x] = tile[0];
+    }
+}
+
+} /* namespace */
+
+extern "C" {
+
+beanie_exact_gpu_context_t* fwht_beanie_gpu_context_create(size_t spectrum_length,
+                                                            size_t max_chunk_size,
+                                                            size_t max_top_k,
+                                                            int gpu_device) {
+    beanie_exact_gpu_context_t* ctx;
+    cudaDeviceProp properties;
+    size_t spectrum_bytes;
+    cudaError_t error;
+
+    if (spectrum_length != static_cast<size_t>(kBeanieDomainSize) || max_chunk_size == 0u ||
+        max_top_k == 0u || max_top_k > kBeanieTopKMax ||
+        max_chunk_size > SIZE_MAX / spectrum_length ||
+        max_chunk_size * spectrum_length > SIZE_MAX / sizeof(int64_t)) {
+        return NULL;
+    }
+    if (fwht_cuda_select_device(gpu_device) != FWHT_SUCCESS) {
+        return NULL;
+    }
+    error = cudaGetDeviceProperties(&properties, gpu_device);
+    if (error != cudaSuccess) {
+        beanie_gpu_error(error, __FILE__, __LINE__);
+        return NULL;
+    }
+    ctx = static_cast<beanie_exact_gpu_context_t*>(calloc(1u, sizeof(*ctx)));
+    if (ctx == NULL) {
+        return NULL;
+    }
+    ctx->spectrum_length = spectrum_length;
+    ctx->max_chunk_size = max_chunk_size;
+    ctx->max_top_k = max_top_k;
+    ctx->gpu_device = gpu_device;
+    ctx->max_grid_x = static_cast<unsigned int>(properties.maxGridSize[0]);
+    ctx->top_stage_blocks = ctx->max_grid_x > kBeanieTopStageBlockCap
+        ? kBeanieTopStageBlockCap
+        : ctx->max_grid_x;
+    if (ctx->top_stage_blocks == 0u) {
+        ctx->top_stage_blocks = 1u;
+    }
+    spectrum_bytes = max_chunk_size * spectrum_length * sizeof(*ctx->d_spectra);
+
+    error = cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking);
+    if (error != cudaSuccess) {
+        beanie_gpu_error(error, __FILE__, __LINE__);
+        fwht_beanie_gpu_context_destroy(ctx);
+        return NULL;
+    }
+    error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_round_keys),
+                       BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*ctx->d_round_keys));
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_spectra), spectrum_bytes);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_excluded_masks),
+                           max_top_k * sizeof(*ctx->d_excluded_masks));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_raw_top_stage),
+                           ctx->top_stage_blocks * sizeof(*ctx->d_raw_top_stage));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_raw_top_result),
+                           sizeof(*ctx->d_raw_top_result));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_rms_top_stage),
+                           ctx->top_stage_blocks * sizeof(*ctx->d_rms_top_stage));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_rms_top_result),
+                           sizeof(*ctx->d_rms_top_result));
+    }
+    if (error != cudaSuccess) {
+        beanie_gpu_error(error, __FILE__, __LINE__);
+        fwht_beanie_gpu_context_destroy(ctx);
+        return NULL;
+    }
+    return ctx;
+}
+
+void fwht_beanie_gpu_context_destroy(beanie_exact_gpu_context_t* ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    if (ctx->d_rms_top_result != NULL) {
+        cudaFree(ctx->d_rms_top_result);
+    }
+    if (ctx->d_rms_top_stage != NULL) {
+        cudaFree(ctx->d_rms_top_stage);
+    }
+    if (ctx->d_raw_top_result != NULL) {
+        cudaFree(ctx->d_raw_top_result);
+    }
+    if (ctx->d_raw_top_stage != NULL) {
+        cudaFree(ctx->d_raw_top_stage);
+    }
+    if (ctx->d_excluded_masks != NULL) {
+        cudaFree(ctx->d_excluded_masks);
+    }
+    if (ctx->d_rms_accum != NULL) {
+        cudaFree(ctx->d_rms_accum);
+    }
+    if (ctx->d_spectra != NULL) {
+        cudaFree(ctx->d_spectra);
+    }
+    if (ctx->d_codebook != NULL) {
+        cudaFree(ctx->d_codebook);
+    }
+    if (ctx->d_round_keys != NULL) {
+        cudaFree(ctx->d_round_keys);
+    }
+    if (ctx->stream != NULL) {
+        cudaStreamDestroy(ctx->stream);
+    }
+    free(ctx);
+}
+
+fwht_status_t fwht_beanie_gpu_linear_sweep_chunk_topk(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint8_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries) {
+    return beanie_gpu_sweep_chunk(ctx,
+                                  rounds,
+                                  master_keys,
+                                  key_count,
+                                  fixed_input_side,
+                                  fixed_masks,
+                                  mask_count,
+                                  use_codebook,
+                                  top_k,
+                                  false,
+                                  out_top_entries);
+}
+
+fwht_status_t fwht_beanie_gpu_dl_sweep_chunk_topk(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint8_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries) {
+    return beanie_gpu_sweep_chunk(ctx,
+                                  rounds,
+                                  master_keys,
+                                  key_count,
+                                  0,
+                                  input_differences,
+                                  difference_count,
+                                  use_codebook,
+                                  top_k,
+                                  true,
+                                  out_top_entries);
+}
+
+fwht_status_t fwht_beanie_gpu_dl_pinned_coefficients(beanie_exact_gpu_context_t* ctx,
+                                                      unsigned int rounds,
+                                                      const uint8_t* master_keys,
+                                                      size_t key_count,
+                                                      uint32_t input_difference,
+                                                      uint32_t output_mask,
+                                                      double* out_values,
+                                                      double* out_rms,
+                                                      int gpu_device) {
+    fwht_status_t status;
+    cudaDeviceProp properties;
+    cudaError_t error;
+    uint32_t* d_round_keys = NULL;
+    long long* d_block_sums = NULL;
+    long long* h_block_sums = NULL;
+    unsigned int grid_size;
+    double sum_squared = 0.0;
+    size_t key_index;
+
+    (void)ctx;
+
+    if (master_keys == NULL || out_values == NULL || key_count == 0u ||
+        !beanie_exact_rounds_supported(rounds)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    if (input_difference == 0u) {
+        for (key_index = 0u; key_index < key_count; ++key_index) {
+            out_values[key_index] = 1.0;
+        }
+        if (out_rms != NULL) {
+            *out_rms = 1.0;
+        }
+        return FWHT_SUCCESS;
+    }
+
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    error = cudaGetDeviceProperties(&properties, gpu_device);
+    if (error != cudaSuccess) {
+        return beanie_gpu_error(error, __FILE__, __LINE__);
+    }
+
+    {
+        const uint64_t pair_count = kBeanieDomainSize >> 1u;
+        const uint64_t needed_blocks = (pair_count + kBeanieFwhtThreads - 1u) / kBeanieFwhtThreads;
+        uint64_t block_limit = static_cast<uint64_t>(properties.maxGridSize[0]);
+
+        if (block_limit > kBeanieTopStageBlockCap) {
+            block_limit = kBeanieTopStageBlockCap;
+        }
+        if (block_limit == 0u) {
+            block_limit = 1u;
+        }
+        if (needed_blocks < block_limit) {
+            block_limit = needed_blocks;
+        }
+        grid_size = static_cast<unsigned int>(block_limit == 0u ? 1u : block_limit);
+    }
+
+    error = cudaMalloc(reinterpret_cast<void**>(&d_round_keys),
+                       BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*d_round_keys));
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_block_sums), grid_size * sizeof(*d_block_sums));
+    }
+    if (error != cudaSuccess) {
+        status = beanie_gpu_error(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    h_block_sums = static_cast<long long*>(malloc(grid_size * sizeof(*h_block_sums)));
+    if (h_block_sums == NULL) {
+        status = FWHT_ERROR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+
+    {
+        const unsigned int split_bit = beanie_gpu_host_lowest_set_bit(input_difference);
+        const uint64_t pair_count = kBeanieDomainSize >> 1u;
+
+        for (key_index = 0u; key_index < key_count; ++key_index) {
+            beanie_exact_key_t schedule;
+            double value;
+            long long accum = 0;
+            unsigned int block_index;
+
+            if (!beanie_exact_init_key(&schedule,
+                                       master_keys + key_index * BEANIE_EXACT_KEY_BYTES,
+                                       rounds)) {
+                status = FWHT_ERROR_INVALID_ARGUMENT;
+                goto cleanup;
+            }
+            error = cudaMemcpy(d_round_keys,
+                               schedule.round_keys,
+                               BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*d_round_keys),
+                               cudaMemcpyHostToDevice);
+            if (error != cudaSuccess) {
+                status = beanie_gpu_error(error, __FILE__, __LINE__);
+                goto cleanup;
+            }
+
+            beanie_gpu_pinned_dl_reduce_kernel<<<grid_size, kBeanieFwhtThreads>>>(
+                d_round_keys, rounds, input_difference, output_mask, split_bit, pair_count, d_block_sums);
+            error = cudaGetLastError();
+            if (error != cudaSuccess) {
+                status = beanie_gpu_error(error, __FILE__, __LINE__);
+                goto cleanup;
+            }
+            error = cudaMemcpy(h_block_sums, d_block_sums, grid_size * sizeof(*h_block_sums),
+                               cudaMemcpyDeviceToHost);
+            if (error != cudaSuccess) {
+                status = beanie_gpu_error(error, __FILE__, __LINE__);
+                goto cleanup;
+            }
+
+            for (block_index = 0u; block_index < grid_size; ++block_index) {
+                accum += h_block_sums[block_index];
+            }
+            value = static_cast<double>(accum) / 4294967296.0;
+            out_values[key_index] = value;
+            sum_squared += value * value;
+        }
+    }
+
+    if (out_rms != NULL) {
+        *out_rms = sqrt(sum_squared / static_cast<double>(key_count));
+    }
+    status = FWHT_SUCCESS;
+
+cleanup:
+    free(h_block_sums);
+    if (d_block_sums != NULL) {
+        cudaFree(d_block_sums);
+    }
+    if (d_round_keys != NULL) {
+        cudaFree(d_round_keys);
+    }
+    return status;
+}
+
+} /* extern "C" */
