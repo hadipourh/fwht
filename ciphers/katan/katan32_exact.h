@@ -112,6 +112,33 @@ typedef struct {
     double score;
 } katan32_exact_top_entry_t;
 
+typedef struct katan32_exact_gpu_context katan32_exact_gpu_context_t;
+
+katan32_exact_gpu_context_t* katan32_exact_gpu_context_create(size_t spectrum_length,
+                                                               size_t max_chunk_size,
+                                                               size_t max_top_k,
+                                                               int gpu_device);
+void katan32_exact_gpu_context_destroy(katan32_exact_gpu_context_t* ctx);
+
+fwht_status_t katan32_exact_gpu_linear_sweep_chunk_topk(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t katan32_exact_gpu_dl_sweep_chunk_topk(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries);
+
 void katan32_exact_accumulate_squared_values(double* sum_squared,
                                              const double* values,
                                              size_t length);

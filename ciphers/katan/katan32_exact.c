@@ -627,6 +627,28 @@ extern fwht_status_t fwht_katan32_gpu_build_inverse_codebook(const katan32_exact
                                                               uint32_t* codebook,
                                                               size_t codebook_length,
                                                               int gpu_device);
+extern katan32_exact_gpu_context_t* fwht_katan32_gpu_context_create(size_t spectrum_length,
+                                                                     size_t max_chunk_size,
+                                                                     size_t max_top_k,
+                                                                     int gpu_device);
+extern void fwht_katan32_gpu_context_destroy(katan32_exact_gpu_context_t* ctx);
+extern fwht_status_t fwht_katan32_gpu_linear_sweep_chunk_topk(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_katan32_gpu_dl_sweep_chunk_topk(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries);
 #endif
 
 fwht_status_t katan32_exact_gpu_build_forward_codebook(const katan32_exact_key_t* schedule,
@@ -655,6 +677,91 @@ fwht_status_t katan32_exact_gpu_build_inverse_codebook(const katan32_exact_key_t
     (void)codebook;
     (void)codebook_length;
     (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+katan32_exact_gpu_context_t* katan32_exact_gpu_context_create(size_t spectrum_length,
+                                                               size_t max_chunk_size,
+                                                               size_t max_top_k,
+                                                               int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_context_create(spectrum_length,
+                                           max_chunk_size,
+                                           max_top_k,
+                                           gpu_device);
+#else
+    (void)spectrum_length;
+    (void)max_chunk_size;
+    (void)max_top_k;
+    (void)gpu_device;
+    return NULL;
+#endif
+}
+
+void katan32_exact_gpu_context_destroy(katan32_exact_gpu_context_t* ctx) {
+#ifdef USE_CUDA
+    fwht_katan32_gpu_context_destroy(ctx);
+#else
+    (void)ctx;
+#endif
+}
+
+fwht_status_t katan32_exact_gpu_linear_sweep_chunk_topk(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_linear_sweep_chunk_topk(ctx,
+                                                     schedules,
+                                                     key_count,
+                                                     fixed_input_side,
+                                                     fixed_masks,
+                                                     mask_count,
+                                                     top_k,
+                                                     out_top_entries);
+#else
+    (void)ctx;
+    (void)schedules;
+    (void)key_count;
+    (void)fixed_input_side;
+    (void)fixed_masks;
+    (void)mask_count;
+    (void)top_k;
+    (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t katan32_exact_gpu_dl_sweep_chunk_topk(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_dl_sweep_chunk_topk(ctx,
+                                                 schedules,
+                                                 key_count,
+                                                 input_differences,
+                                                 difference_count,
+                                                 top_k,
+                                                 out_top_entries);
+#else
+    (void)ctx;
+    (void)schedules;
+    (void)key_count;
+    (void)input_differences;
+    (void)difference_count;
+    (void)top_k;
+    (void)out_top_entries;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif
 }

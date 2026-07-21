@@ -67,6 +67,12 @@ ifeq ($(shell [ "$(CUDA_MAJOR)" -ge 12 ] 2>/dev/null && echo 1 || echo 0),1)
 else
     CUDA_ARCH_LIST ?= 70 75 80 86 89 90
 endif
+CUDA_SUPPORTED_ARCHS := $(shell nvcc --list-gpu-arch 2>/dev/null)
+ifeq ($(origin CUDA_ARCH_LIST), file)
+ifneq ($(filter compute_120,$(CUDA_SUPPORTED_ARCHS)),)
+	CUDA_ARCH_LIST += 120
+endif
+endif
 else
 CUDA_ARCH_LIST ?= 70 75 80 86 89 90
 endif
@@ -140,6 +146,8 @@ KATAN32_MODULE_SRC = $(KATAN32_CIPHER_DIR)/katan32_exact.c
 KATAN32_TEST_SRC = $(KATAN32_CIPHER_DIR)/test_katan32_exact.c
 KATAN32_ANALYSIS_SRC = $(TOOLS_DIR)/katan32_analysis.c
 KATAN32_SWEEP_SRC = $(TOOLS_DIR)/katan32_sweep.c
+KATAN32_MODULE_OBJ = $(BUILD_DIR)/katan32_exact.o
+KATAN32_SWEEP_OBJ = $(BUILD_DIR)/katan32_sweep.o
 SIMON32_CIPHER_DIR = ciphers/simon
 SIMON32_TEST_BIN = $(BUILD_DIR)/test_simon32_exact
 SIMON32_LINEAR_BIN = $(BUILD_DIR)/simon32_linear
@@ -379,6 +387,14 @@ $(BUILD_DIR)/ciphers/%.o: ciphers/%.cu $(BUILD_PLATFORM_STAMP)
 	@echo "Compiling CUDA: $<"
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
+$(KATAN32_MODULE_OBJ): $(KATAN32_MODULE_SRC) $(BUILD_PLATFORM_STAMP)
+	@echo "Compiling: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(KATAN32_SWEEP_OBJ): $(KATAN32_SWEEP_SRC) $(BUILD_PLATFORM_STAMP)
+	@echo "Compiling: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
 # Compile test files
 $(BUILD_DIR)/%.o: $(TEST_DIR)/%.c $(BUILD_PLATFORM_STAMP)
 	@echo "Compiling test: $<"
@@ -533,9 +549,13 @@ katan32-linear: directories lib
 	@echo "Run with: $(KATAN32_LINEAR_BIN) --help"
 	@$(MAKE) katan32-linear-sweep NO_CUDA=$(NO_CUDA)
 
-katan32-linear-sweep: directories lib
+katan32-linear-sweep: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_SWEEP_OBJ)
 	@echo "Building KATAN32 linear sweep backend..."
+ifeq ($(USE_CUDA),1)
+	$(CXX) $(KATAN32_SWEEP_OBJ) $(KATAN32_MODULE_OBJ) $(STATIC_LIB) $(CUDA_LDFLAGS) $(LDFLAGS) -Wl,-rpath,$(CUDA_PATH)/lib64 -lm -o $(KATAN32_LINEAR_SWEEP_BIN)
+else
 	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+endif
 	@echo "Run with: $(KATAN32_LINEAR_SWEEP_BIN) --help"
 
 katan32-dl: directories lib
@@ -544,9 +564,13 @@ katan32-dl: directories lib
 	@echo "Run with: $(KATAN32_DL_BIN) --help"
 	@$(MAKE) katan32-dl-sweep NO_CUDA=$(NO_CUDA)
 
-katan32-dl-sweep: directories lib
+katan32-dl-sweep: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_SWEEP_OBJ)
 	@echo "Building KATAN32 differential-linear sweep backend..."
+ifeq ($(USE_CUDA),1)
+	$(CXX) $(KATAN32_SWEEP_OBJ) $(KATAN32_MODULE_OBJ) $(STATIC_LIB) $(CUDA_LDFLAGS) $(LDFLAGS) -Wl,-rpath,$(CUDA_PATH)/lib64 -lm -o $(KATAN32_DL_SWEEP_BIN)
+else
 	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+endif
 	@echo "Run with: $(KATAN32_DL_SWEEP_BIN) --help"
 
 speck32-linear: directories lib

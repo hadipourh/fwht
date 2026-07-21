@@ -18,6 +18,8 @@
 
 typedef enum { KATAN32_SWEEP_LINEAR, KATAN32_SWEEP_DL } katan32_sweep_kind_t;
 
+#define KATAN32_SWEEP_GPU_TOP_K_MAX 64u
+
 typedef struct {
     unsigned int start_round;
     unsigned int rounds;
@@ -173,6 +175,26 @@ static void katan32_sweep_write_top(FILE* output,
     free(entries);
 }
 
+static void katan32_sweep_write_gpu_top(FILE* output,
+                                        const katan32_exact_top_entry_t* entries,
+                                        uint32_t selector,
+                                        size_t top_k,
+                                        bool rms,
+                                        const char* selector_name) {
+    size_t index;
+
+    for (index = 0u; index < top_k; ++index) {
+        fprintf(output, "%s,0x%08" PRIx32 ",%zu,0x%08" PRIx32 ",%s,%.17g,%.17g\n",
+                selector_name,
+                selector,
+                index + 1u,
+                entries[index].mask,
+                rms ? "rms" : "value",
+                rms ? entries[index].score : entries[index].value,
+                entries[index].score);
+    }
+}
+
 static void katan32_sweep_usage(const char* program, katan32_sweep_kind_t kind) {
     fprintf(stderr,
             "Usage: %s --rounds N [--start-round S] (--key HEX80 | --num-keys N [--seed U64]) "
@@ -288,6 +310,7 @@ int main(int argc, char** argv) {
     fwht_context_t* context;
     fwht_config_t config;
     size_t selector_start;
+    bool use_gpu_pipeline;
 
     if (parse_status != 0) {
         katan32_sweep_usage(argv[0], kind);
@@ -296,6 +319,8 @@ int main(int argc, char** argv) {
     codebook_bytes = options.use_codebook ? katan32_exact_required_codebook_bytes() : 0u;
     key_count = options.has_key_count ? options.key_count : 1u;
     rms = key_count > 1u;
+    use_gpu_pipeline = options.backend == FWHT_BACKEND_GPU ||
+        (options.backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
     if (spectrum_bytes == 0u || options.chunk_size > SIZE_MAX / spectrum_bytes) {
         fprintf(stderr, "Invalid spectrum batch size.\n");
         return 1;
@@ -311,9 +336,116 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Refusing sweep without --force.\n");
         return 2;
     }
-    if (katan32_sweep_memory_bytes() != 0u && total_bytes > katan32_sweep_memory_bytes() && !options.unsafe_memory) {
+    if (!use_gpu_pipeline && katan32_sweep_memory_bytes() != 0u &&
+        total_bytes > katan32_sweep_memory_bytes() && !options.unsafe_memory) {
         fprintf(stderr, "Refusing sweep above detected physical memory.\n");
         return 2;
+    }
+    if (use_gpu_pipeline) {
+        katan32_exact_gpu_context_t* gpu_context;
+        katan32_exact_top_entry_t* gpu_top_entries;
+        katan32_exact_key_t* schedules;
+        uint64_t state = options.seed;
+
+        if (options.top_k > KATAN32_SWEEP_GPU_TOP_K_MAX) {
+            fprintf(stderr,
+                    "GPU KATAN32 sweep supports --top values up to %u.\n",
+                    KATAN32_SWEEP_GPU_TOP_K_MAX);
+            return 1;
+        }
+        schedules = (katan32_exact_key_t*)malloc(key_count * sizeof(*schedules));
+        gpu_top_entries = (katan32_exact_top_entry_t*)malloc(
+            options.chunk_size * options.top_k * sizeof(*gpu_top_entries));
+        if (schedules == NULL || gpu_top_entries == NULL) {
+            free(gpu_top_entries);
+            free(schedules);
+            return 1;
+        }
+        for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+            uint8_t key[KATAN32_EXACT_KEY_BYTES];
+
+            if (options.has_key) {
+                memcpy(key, options.key, sizeof(key));
+            } else {
+                katan32_sweep_random_key(&state, key);
+            }
+            if (!katan32_exact_init_key(&schedules[key_index], key, options.start_round, options.rounds)) {
+                free(gpu_top_entries);
+                free(schedules);
+                return 1;
+            }
+        }
+        gpu_context = katan32_exact_gpu_context_create(spectrum_length,
+                                                        options.chunk_size,
+                                                        options.top_k,
+                                                        0);
+        if (gpu_context == NULL) {
+            fprintf(stderr,
+                    "Unable to create the KATAN32 GPU sweep context; check CUDA availability and device memory.\n");
+            free(gpu_top_entries);
+            free(schedules);
+            return 1;
+        }
+        output = fopen(options.csv_output, "w");
+        if (output == NULL) {
+            katan32_exact_gpu_context_destroy(gpu_context);
+            free(gpu_top_entries);
+            free(schedules);
+            return 1;
+        }
+        fprintf(output, "fixed_selector_type,fixed_selector_hex,rank,free_mask_hex,metric,value,abs_value\n");
+        if (!options.use_codebook) {
+            fprintf(stderr, "GPU KATAN32 sweeps retain the required permutation codebook on device.\n");
+        }
+        for (selector_start = 0u; selector_start < selector_count; selector_start += options.chunk_size) {
+            const size_t active_selector_count = selector_count - selector_start < options.chunk_size
+                ? selector_count - selector_start
+                : options.chunk_size;
+            fwht_status_t status = kind == KATAN32_SWEEP_LINEAR
+                ? katan32_exact_gpu_linear_sweep_chunk_topk(gpu_context,
+                                                            schedules,
+                                                            key_count,
+                                                            options.fixed_input ? 1 : 0,
+                                                            selectors + selector_start,
+                                                            active_selector_count,
+                                                            options.top_k,
+                                                            gpu_top_entries)
+                : katan32_exact_gpu_dl_sweep_chunk_topk(gpu_context,
+                                                        schedules,
+                                                        key_count,
+                                                        selectors + selector_start,
+                                                        active_selector_count,
+                                                        options.top_k,
+                                                        gpu_top_entries);
+
+            if (status != FWHT_SUCCESS) {
+                fprintf(stderr, "KATAN32 GPU sweep failed: %s\n", fwht_error_string(status));
+                fclose(output);
+                katan32_exact_gpu_context_destroy(gpu_context);
+                free(gpu_top_entries);
+                free(schedules);
+                return 1;
+            }
+            for (size_t local_index = 0u; local_index < active_selector_count; ++local_index) {
+                const size_t selector_index = selector_start + local_index;
+
+                katan32_sweep_write_gpu_top(output,
+                                              gpu_top_entries + local_index * options.top_k,
+                                              selectors[selector_index],
+                                              options.top_k,
+                                              rms,
+                                              kind == KATAN32_SWEEP_LINEAR ? "mask" : "difference");
+                fprintf(stderr, "[%zu/%zu] 0x%08" PRIx32 "\n",
+                        selector_index + 1u,
+                        selector_count,
+                        selectors[selector_index]);
+            }
+        }
+        fclose(output);
+        katan32_exact_gpu_context_destroy(gpu_context);
+        free(gpu_top_entries);
+        free(schedules);
+        return 0;
     }
     spectrum = (double*)malloc(spectrum_buffer_bytes);
     if (spectrum == NULL) return 1;
