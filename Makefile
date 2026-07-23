@@ -136,6 +136,8 @@ SPECK32_LINEAR_SRC = $(TOOLS_DIR)/speck32_linear.c
 SPECK32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/speck32_linear_sweep.c
 SPECK32_DL_SRC = $(TOOLS_DIR)/speck32_dl.c
 SPECK32_DL_SWEEP_SRC = $(TOOLS_DIR)/speck32_dl_sweep.c
+SPECK32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_speck32_sweep_csv
+SPECK32_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_speck32_sweep_csv.c
 KATAN32_CIPHER_DIR = ciphers/katan
 KATAN32_TEST_BIN = $(BUILD_DIR)/test_katan32_exact
 KATAN32_LINEAR_BIN = $(BUILD_DIR)/katan32_linear
@@ -144,10 +146,24 @@ KATAN32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/katan32_linear_sweep
 KATAN32_DL_SWEEP_BIN = $(BUILD_DIR)/katan32_dl_sweep
 KATAN32_MODULE_SRC = $(KATAN32_CIPHER_DIR)/katan32_exact.c
 KATAN32_TEST_SRC = $(KATAN32_CIPHER_DIR)/test_katan32_exact.c
+KATAN32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_katan32_sweep_csv
+KATAN32_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_katan32_sweep_csv.c
 KATAN32_ANALYSIS_SRC = $(TOOLS_DIR)/katan32_analysis.c
 KATAN32_SWEEP_SRC = $(TOOLS_DIR)/katan32_sweep.c
 KATAN32_MODULE_OBJ = $(BUILD_DIR)/katan32_exact.o
+KATAN32_ANALYSIS_OBJ = $(BUILD_DIR)/katan32_analysis.o
 KATAN32_SWEEP_OBJ = $(BUILD_DIR)/katan32_sweep.o
+SMALLPRESENT_CIPHER_DIR = ciphers/smallpresent
+SMALLPRESENT_TEST_BIN = $(BUILD_DIR)/test_smallpresent
+SMALLPRESENT_LINEAR_BIN = $(BUILD_DIR)/smallpresent_linear
+SMALLPRESENT_LINEAR_SWEEP_BIN = $(BUILD_DIR)/smallpresent_linear_sweep
+SMALLPRESENT_DL_BIN = $(BUILD_DIR)/smallpresent_dl
+SMALLPRESENT_DL_SWEEP_BIN = $(BUILD_DIR)/smallpresent_dl_sweep
+SMALLPRESENT_MODULE_SRC = $(SMALLPRESENT_CIPHER_DIR)/smallpresent.c
+SMALLPRESENT_TEST_SRC = $(SMALLPRESENT_CIPHER_DIR)/test_smallpresent.c
+SMALLPRESENT_LINEAR_SRC = $(TOOLS_DIR)/smallpresent_linear.c
+SMALLPRESENT_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/smallpresent_linear_sweep.c
+SMALLPRESENT_DL_SRC = $(TOOLS_DIR)/smallpresent_dl.c
 SIMON32_CIPHER_DIR = ciphers/simon
 SIMON32_TEST_BIN = $(BUILD_DIR)/test_simon32_exact
 SIMON32_LINEAR_BIN = $(BUILD_DIR)/simon32_linear
@@ -296,8 +312,7 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep FORCE
-
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -400,6 +415,10 @@ $(BUILD_DIR)/ciphers/%.o: ciphers/%.cu $(BUILD_PLATFORM_STAMP)
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
 
 $(KATAN32_MODULE_OBJ): $(KATAN32_MODULE_SRC) $(BUILD_PLATFORM_STAMP)
+	@echo "Compiling: $<"
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(KATAN32_ANALYSIS_OBJ): $(KATAN32_ANALYSIS_SRC) $(BUILD_PLATFORM_STAMP)
 	@echo "Compiling: $<"
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -549,15 +568,58 @@ test-speck32: directories lib
 	@echo "Running Speck32 exact self-test..."
 	@$(SPECK32_TEST_BIN)
 
+test-speck32-sweep-csv: directories lib
+	@echo "Building Speck32 sweep CSV self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(SPECK32_SWEEP_CSV_TEST_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running Speck32 sweep CSV self-test..."
+	@$(SPECK32_SWEEP_CSV_TEST_BIN)
+
 test-katan32: directories lib
 	@echo "Building KATAN32 exact self-test..."
 	$(CC) $(CFLAGS) $(KATAN32_TEST_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Running KATAN32 exact self-test..."
 	@$(KATAN32_TEST_BIN)
 
-katan32-linear: directories lib
+test-katan32-sweep-csv: directories lib
+	@echo "Building KATAN32 sweep CSV self-test..."
+	$(CC) $(CFLAGS) $(KATAN32_SWEEP_CSV_TEST_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running KATAN32 sweep CSV self-test..."
+	@$(KATAN32_SWEEP_CSV_TEST_BIN)
+
+test-smallpresent: directories lib
+	@echo "Building SmallPRESENT specification-vector self-test..."
+	$(CC) $(CFLAGS) -I$(SMALLPRESENT_CIPHER_DIR) $(SMALLPRESENT_TEST_SRC) $(SMALLPRESENT_MODULE_SRC) -L$(LIB_DIR) -lfwht $(LDFLAGS) -lm -o $(SMALLPRESENT_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running SmallPRESENT specification-vector self-test..."
+	@$(SMALLPRESENT_TEST_BIN)
+
+smallpresent-linear: directories lib
+	@echo "Building SmallPRESENT CPU pinned linear evaluator..."
+	$(CC) $(CFLAGS) -I$(SMALLPRESENT_CIPHER_DIR) $(SMALLPRESENT_LINEAR_SRC) $(SMALLPRESENT_MODULE_SRC) $(LDFLAGS) -lm -o $(SMALLPRESENT_LINEAR_BIN)
+	@echo "Run with: $(SMALLPRESENT_LINEAR_BIN) --help"
+
+smallpresent-linear-sweep: directories lib
+	@echo "Building SmallPRESENT CPU linear-discovery tool..."
+	$(CC) $(CFLAGS) -I$(SMALLPRESENT_CIPHER_DIR) $(SMALLPRESENT_LINEAR_SWEEP_SRC) $(SMALLPRESENT_MODULE_SRC) -L$(LIB_DIR) -lfwht $(LDFLAGS) -lm -o $(SMALLPRESENT_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SMALLPRESENT_LINEAR_SWEEP_BIN) --help"
+
+smallpresent-dl: directories lib
+	@echo "Building SmallPRESENT CPU pinned differential-linear evaluator..."
+	$(CC) $(CFLAGS) -I$(SMALLPRESENT_CIPHER_DIR) $(SMALLPRESENT_DL_SRC) $(SMALLPRESENT_MODULE_SRC) $(LDFLAGS) -lm -o $(SMALLPRESENT_DL_BIN)
+	@echo "Run with: $(SMALLPRESENT_DL_BIN) --help"
+
+smallpresent-dl-sweep: directories lib
+	@echo "Building SmallPRESENT CPU differential-linear discovery tool..."
+	$(CC) $(CFLAGS) -DSMALLPRESENT_DIFFERENTIAL_LINEAR=1 -I$(SMALLPRESENT_CIPHER_DIR) $(SMALLPRESENT_LINEAR_SWEEP_SRC) $(SMALLPRESENT_MODULE_SRC) -L$(LIB_DIR) -lfwht $(LDFLAGS) -lm -o $(SMALLPRESENT_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SMALLPRESENT_DL_SWEEP_BIN) --help"
+
+katan32-linear: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_ANALYSIS_OBJ)
 	@echo "Building KATAN32 linear-analysis tool..."
+
+ifeq ($(USE_CUDA),1)
+	$(CXX) $(KATAN32_ANALYSIS_OBJ) $(KATAN32_MODULE_OBJ) $(STATIC_LIB) $(CUDA_LDFLAGS) $(LDFLAGS) -Wl,-rpath,$(CUDA_PATH)/lib64 -lm -o $(KATAN32_LINEAR_BIN)
+else
 	$(CC) $(CFLAGS) $(KATAN32_ANALYSIS_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+endif
 	@echo "Run with: $(KATAN32_LINEAR_BIN) --help"
 	@$(MAKE) katan32-linear-sweep NO_CUDA=$(NO_CUDA)
 
@@ -570,9 +632,14 @@ else
 endif
 	@echo "Run with: $(KATAN32_LINEAR_SWEEP_BIN) --help"
 
-katan32-dl: directories lib
+katan32-dl: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_ANALYSIS_OBJ)
 	@echo "Building KATAN32 differential-linear tool..."
+
+ifeq ($(USE_CUDA),1)
+	$(CXX) $(KATAN32_ANALYSIS_OBJ) $(KATAN32_MODULE_OBJ) $(STATIC_LIB) $(CUDA_LDFLAGS) $(LDFLAGS) -Wl,-rpath,$(CUDA_PATH)/lib64 -lm -o $(KATAN32_DL_BIN)
+else
 	$(CC) $(CFLAGS) $(KATAN32_ANALYSIS_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+endif
 	@echo "Run with: $(KATAN32_DL_BIN) --help"
 	@$(MAKE) katan32-dl-sweep NO_CUDA=$(NO_CUDA)
 

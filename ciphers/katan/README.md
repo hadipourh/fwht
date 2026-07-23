@@ -93,6 +93,26 @@ For more than one key, all spectral values are aggregated as RMS, not signed
 means. The same deterministic random key sample is regenerated for every fixed
 selector in a sweep.
 
+## Discovery Modes And Auxiliary Outputs
+
+The C sweep backends accept `--discovery-mode rms|stable`. `rms` is the default.
+`stable` ranks mean absolute coefficient minus its sample standard deviation and
+requires at least two random keys.
+
+Pass either `--zc-csv-output PATH` or `--v2-csv-output PATH` to enable exact
+auxiliary discovery. The missing path is derived from the primary CSV as
+`_zc.csv` or `_v2_top.csv`; `--v2-top N` chooses the retained divisibility
+candidate count. ZC rows are exactly zero for every tested key. `$v_2$` rows
+rank the minimum valuation of nonzero raw Walsh numerators, then the number of
+keys above that floor. Pairs that are zero for every key are emitted only in the
+ZC CSV.
+
+Auxiliary discovery is opt-in because it stores a packed ZC bitmap and two
+one-byte valuation arrays per active selector, about 8.5 GiB for a full
+`2^32` domain. CUDA updates this state directly after the raw FWHT and transfers
+only packed ZC words and compact `$v_2$` finalists to the host. The one-byte
+count-at-floor state limits an auxiliary run to 255 keys.
+
 ## Backends
 
 `--backend auto|cpu|openmp|gpu` controls the libfwht transform backend for

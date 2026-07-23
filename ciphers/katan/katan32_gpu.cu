@@ -27,6 +27,19 @@ struct Katan32GpuRmsCandidate {
     int valid;
 };
 
+struct Katan32GpuStableCandidate {
+    float score;
+    float mean_abs;
+    float stddev_abs;
+    uint32_t mask;
+    int valid;
+};
+
+struct Katan32GpuAuxCandidate {
+    katan32_exact_aux_v2_entry_t entry;
+    int valid;
+};
+
 struct katan32_exact_gpu_context {
     size_t spectrum_length;
     size_t max_chunk_size;
@@ -40,11 +53,22 @@ struct katan32_exact_gpu_context {
     uint32_t* d_codebook;
     int64_t* d_spectra;
     double* d_rms_accum;
+    float* d_stable_mean_abs;
+    float* d_stable_m2_abs;
     uint32_t* d_excluded_masks;
     Katan32GpuRawCandidate* d_raw_top_stage;
     Katan32GpuRawCandidate* d_raw_top_result;
     Katan32GpuRmsCandidate* d_rms_top_stage;
     Katan32GpuRmsCandidate* d_rms_top_result;
+    Katan32GpuStableCandidate* d_stable_top_stage;
+    Katan32GpuStableCandidate* d_stable_top_result;
+    uint64_t* d_aux_zero_survivors;
+    uint8_t* d_aux_min_walsh_v2;
+    uint8_t* d_aux_count_at_min_v2;
+    uint32_t* d_aux_excluded_masks;
+    Katan32GpuAuxCandidate* d_aux_top_stage;
+    Katan32GpuAuxCandidate* d_aux_top_result;
+    size_t aux_v2_top_capacity;
 
     uint8_t cached_round_key_bits[KATAN32_EXACT_ROUND_KEY_BITS];
     unsigned int cached_start_round;
@@ -60,8 +84,17 @@ constexpr unsigned int kKatan32FwhtThreads = 256u;
 constexpr unsigned int kKatan32LocalFwhtBits = 8u;
 constexpr unsigned int kKatan32TopKMax = 64u;
 constexpr unsigned int kKatan32TopStageBlockCap = 65535u;
+constexpr unsigned int kKatan32PinnedThreads = 256u;
+constexpr unsigned int kKatan32PinnedMaxBlocksPerKey = 1024u;
+constexpr unsigned int kKatan32PinnedTargetBlocks = 65536u;
 constexpr uint64_t kKatan32DomainSize = UINT64_C(1) << KATAN32_EXACT_BLOCK_BITS;
 constexpr double kKatan32Normalization = 1.0 / 4294967296.0;
+constexpr float kKatan32StableScale = 65536.0f;
+constexpr double kKatan32StableScaleInverse = 1.0 / 65536.0;
+constexpr uint8_t kKatan32DiscoveryV2Unseen = UINT8_C(0xfe);
+
+static_assert(sizeof(Katan32GpuAuxCandidate) == KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES,
+              "KATAN32 auxiliary memory accounting must match the reduction candidate size");
 
 __device__ __constant__ uint8_t kKatan32Ir[KATAN32_EXACT_MAX_ROUNDS] = {
     1, 1, 1, 1, 1, 1, 1, 0, 0, 0,
@@ -374,6 +407,241 @@ __global__ void katan32_gpu_fill_dl_histogram_kernel(const uint32_t* forward_cod
     }
 }
 
+template <bool DifferentialLinear>
+__global__ void katan32_gpu_pinned_coefficient_kernel(const katan32_exact_key_t* schedules,
+                                                       uint32_t input_value,
+                                                       uint32_t output_mask,
+                                                       unsigned int split_bit,
+                                                       unsigned int blocks_per_key,
+                                                       int64_t* partial_sums) {
+    __shared__ int64_t reduced[kKatan32PinnedThreads];
+    const uint64_t block_index = static_cast<uint64_t>(blockIdx.x);
+    const size_t key_index = static_cast<size_t>(block_index / blocks_per_key);
+    const unsigned int key_block_index = static_cast<unsigned int>(block_index % blocks_per_key);
+    const katan32_exact_key_t* schedule = schedules + key_index;
+    const uint64_t work_length = DifferentialLinear
+        ? (kKatan32DomainSize >> 1u)
+        : kKatan32DomainSize;
+    uint64_t work_index = static_cast<uint64_t>(key_block_index) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blocks_per_key) * blockDim.x;
+    int64_t sum = 0;
+
+    while (work_index < work_length) {
+        uint32_t value;
+        unsigned int parity;
+
+        if (DifferentialLinear) {
+            const uint64_t input = katan32_gpu_expand_zero_bit(work_index, split_bit);
+            const uint32_t output_difference =
+                katan32_gpu_encrypt_device(schedule->round_key_bits,
+                                           schedule->start_round,
+                                           schedule->rounds,
+                                           static_cast<uint32_t>(input)) ^
+                katan32_gpu_encrypt_device(schedule->round_key_bits,
+                                           schedule->start_round,
+                                           schedule->rounds,
+                                           static_cast<uint32_t>(input ^ input_value));
+
+            parity = __popc(output_difference & output_mask) & 1u;
+            sum += parity != 0u ? -INT64_C(2) : INT64_C(2);
+        } else {
+            const uint32_t output = katan32_gpu_encrypt_device(schedule->round_key_bits,
+                                                                 schedule->start_round,
+                                                                 schedule->rounds,
+                                                                 static_cast<uint32_t>(work_index));
+
+            value = static_cast<uint32_t>(work_index);
+            parity = (__popc(value & input_value) ^ __popc(output & output_mask)) & 1u;
+            sum += parity != 0u ? -INT64_C(1) : INT64_C(1);
+        }
+        work_index += stride;
+    }
+    reduced[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset) {
+            reduced[threadIdx.x] += reduced[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        partial_sums[static_cast<size_t>(block_index)] = reduced[0];
+    }
+}
+
+__global__ void katan32_gpu_pinned_reduce_kernel(const int64_t* partial_sums,
+                                                  size_t key_count,
+                                                  unsigned int blocks_per_key,
+                                                  double* out_values) {
+    __shared__ int64_t reduced[kKatan32PinnedThreads];
+    const size_t key_index = static_cast<size_t>(blockIdx.x);
+    int64_t sum = 0;
+
+    if (key_index >= key_count) {
+        return;
+    }
+    for (unsigned int partial_index = threadIdx.x;
+         partial_index < blocks_per_key;
+         partial_index += blockDim.x) {
+        sum += partial_sums[key_index * blocks_per_key + partial_index];
+    }
+    reduced[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset) {
+            reduced[threadIdx.x] += reduced[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        out_values[key_index] = static_cast<double>(reduced[0]) * kKatan32Normalization;
+    }
+}
+
+static fwht_status_t katan32_gpu_pinned_coefficients(const katan32_exact_key_t* schedules,
+                                                      size_t key_count,
+                                                      uint32_t input_value,
+                                                      uint32_t output_mask,
+                                                      bool differential_linear,
+                                                      double* out_values,
+                                                      int gpu_device) {
+    katan32_exact_key_t* d_schedules = NULL;
+    int64_t* d_partial_sums = NULL;
+    double* d_values = NULL;
+    cudaDeviceProp properties;
+    cudaError_t error;
+    fwht_status_t status = FWHT_SUCCESS;
+    size_t partial_count;
+    size_t schedule_bytes;
+    size_t partial_bytes;
+    size_t value_bytes;
+    unsigned int blocks_per_key;
+    unsigned int split_bit = 0u;
+    uint64_t direct_grid_size;
+
+    if (schedules == NULL || out_values == NULL || key_count == 0u) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        if (!katan32_exact_round_window_supported(schedules[key_index].start_round,
+                                                  schedules[key_index].rounds)) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    if (differential_linear && input_value == 0u) {
+        for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+            out_values[key_index] = 1.0;
+        }
+        return FWHT_SUCCESS;
+    }
+    if (differential_linear) {
+        split_bit = static_cast<unsigned int>(__builtin_ctz(input_value));
+    }
+    if (key_count > SIZE_MAX / sizeof(*d_schedules) ||
+        key_count > SIZE_MAX / sizeof(*d_values)) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
+
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    error = cudaGetDeviceProperties(&properties, gpu_device);
+    if (error != cudaSuccess) {
+        return katan32_gpu_error(error, __FILE__, __LINE__);
+    }
+    if (key_count > static_cast<size_t>(properties.maxGridSize[0])) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
+
+    blocks_per_key = static_cast<unsigned int>(kKatan32PinnedTargetBlocks / key_count);
+    if (blocks_per_key == 0u) {
+        blocks_per_key = 1u;
+    }
+    if (blocks_per_key > kKatan32PinnedMaxBlocksPerKey) {
+        blocks_per_key = kKatan32PinnedMaxBlocksPerKey;
+    }
+    if (key_count > SIZE_MAX / blocks_per_key) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
+    partial_count = key_count * blocks_per_key;
+    if (partial_count > SIZE_MAX / sizeof(*d_partial_sums)) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
+    direct_grid_size = static_cast<uint64_t>(partial_count);
+    if (direct_grid_size > static_cast<uint64_t>(properties.maxGridSize[0])) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
+
+    schedule_bytes = key_count * sizeof(*d_schedules);
+    partial_bytes = partial_count * sizeof(*d_partial_sums);
+    value_bytes = key_count * sizeof(*d_values);
+    error = cudaMalloc(reinterpret_cast<void**>(&d_schedules), schedule_bytes);
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_partial_sums), partial_bytes);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_values), value_bytes);
+    }
+    if (error != cudaSuccess) {
+        status = katan32_gpu_error(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    error = cudaMemcpy(d_schedules, schedules, schedule_bytes, cudaMemcpyHostToDevice);
+    if (error != cudaSuccess) {
+        status = katan32_gpu_error(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    if (differential_linear) {
+        katan32_gpu_pinned_coefficient_kernel<true><<<static_cast<unsigned int>(direct_grid_size),
+                                                       kKatan32PinnedThreads>>>(d_schedules,
+                                                                                 input_value,
+                                                                                 output_mask,
+                                                                                 split_bit,
+                                                                                 blocks_per_key,
+                                                                                 d_partial_sums);
+    } else {
+        katan32_gpu_pinned_coefficient_kernel<false><<<static_cast<unsigned int>(direct_grid_size),
+                                                        kKatan32PinnedThreads>>>(d_schedules,
+                                                                                  input_value,
+                                                                                  output_mask,
+                                                                                  0u,
+                                                                                  blocks_per_key,
+                                                                                  d_partial_sums);
+    }
+    error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        status = katan32_gpu_error(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    katan32_gpu_pinned_reduce_kernel<<<static_cast<unsigned int>(key_count),
+                                        kKatan32PinnedThreads>>>(d_partial_sums,
+                                                                  key_count,
+                                                                  blocks_per_key,
+                                                                  d_values);
+    error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        status = katan32_gpu_error(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    error = cudaMemcpy(out_values, d_values, value_bytes, cudaMemcpyDeviceToHost);
+    if (error != cudaSuccess) {
+        status = katan32_gpu_error(error, __FILE__, __LINE__);
+    }
+
+cleanup:
+    if (d_values != NULL) {
+        cudaFree(d_values);
+    }
+    if (d_partial_sums != NULL) {
+        cudaFree(d_partial_sums);
+    }
+    if (d_schedules != NULL) {
+        cudaFree(d_schedules);
+    }
+    return status;
+}
+
 __global__ void katan32_gpu_fwht_local_kernel(int64_t* values, uint64_t length) {
     __shared__ int64_t tile[1u << kKatan32LocalFwhtBits];
     const uint64_t tile_count = length >> kKatan32LocalFwhtBits;
@@ -461,6 +729,178 @@ __global__ void katan32_gpu_accumulate_rms_kernel(double* sum_squared,
     }
 }
 
+__global__ void katan32_gpu_accumulate_stable_kernel(float* mean_abs,
+                                                      float* m2_abs,
+                                                      const int64_t* spectrum,
+                                                      size_t sample_count,
+                                                      uint64_t length) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < length) {
+        const int64_t raw_value = spectrum[static_cast<size_t>(index)];
+        const uint64_t magnitude = raw_value < 0
+            ? static_cast<uint64_t>(-raw_value)
+            : static_cast<uint64_t>(raw_value);
+        const float scaled_magnitude = static_cast<float>(magnitude) / kKatan32StableScale;
+
+        const float previous_mean = mean_abs[static_cast<size_t>(index)];
+        const float delta = scaled_magnitude - previous_mean;
+        const float next_mean = previous_mean + delta / static_cast<float>(sample_count);
+
+        mean_abs[static_cast<size_t>(index)] = next_mean;
+        m2_abs[static_cast<size_t>(index)] += delta * (scaled_magnitude - next_mean);
+        index += stride;
+    }
+}
+
+__global__ void katan32_gpu_update_auxiliary_kernel(uint64_t* zero_survivors,
+                                                     uint8_t* min_walsh_v2,
+                                                     uint8_t* count_at_min_v2,
+                                                     const int64_t* spectrum,
+                                                     uint64_t length) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < length) {
+        const size_t offset = static_cast<size_t>(index);
+        const int64_t walsh = spectrum[offset];
+
+        if (index != 0u && walsh != 0) {
+            const uint64_t magnitude = walsh < 0
+                ? static_cast<uint64_t>(-(walsh + 1)) + UINT64_C(1)
+                : static_cast<uint64_t>(walsh);
+            const uint8_t valuation = static_cast<uint8_t>(__ffsll(static_cast<long long>(magnitude)) - 1);
+            const uint8_t previous_floor = min_walsh_v2[offset];
+
+            atomicAnd(reinterpret_cast<unsigned long long*>(zero_survivors + (index >> 6u)),
+                      ~(UINT64_C(1) << (index & 63u)));
+            if (previous_floor == kKatan32DiscoveryV2Unseen || valuation < previous_floor) {
+                min_walsh_v2[offset] = valuation;
+                count_at_min_v2[offset] = 1u;
+            } else if (valuation == previous_floor) {
+                ++count_at_min_v2[offset];
+            }
+        }
+        index += stride;
+    }
+}
+
+__device__ __forceinline__ Katan32GpuAuxCandidate katan32_gpu_invalid_aux_candidate(void) {
+    Katan32GpuAuxCandidate candidate;
+
+    candidate.entry.fixed_mask = 0u;
+    candidate.entry.free_mask = 0u;
+    candidate.entry.min_walsh_v2 = 0u;
+    candidate.entry.keys_above_min_v2 = 0u;
+    candidate.valid = 0;
+    return candidate;
+}
+
+__device__ __forceinline__ bool katan32_gpu_aux_better(Katan32GpuAuxCandidate left,
+                                                        Katan32GpuAuxCandidate right) {
+    if (!left.valid) {
+        return false;
+    }
+    if (!right.valid) {
+        return true;
+    }
+    if (left.entry.min_walsh_v2 != right.entry.min_walsh_v2) {
+        return left.entry.min_walsh_v2 > right.entry.min_walsh_v2;
+    }
+    if (left.entry.keys_above_min_v2 != right.entry.keys_above_min_v2) {
+        return left.entry.keys_above_min_v2 > right.entry.keys_above_min_v2;
+    }
+    if (left.entry.fixed_mask != right.entry.fixed_mask) {
+        return left.entry.fixed_mask < right.entry.fixed_mask;
+    }
+    return left.entry.free_mask < right.entry.free_mask;
+}
+
+__device__ __forceinline__ bool katan32_gpu_aux_is_excluded(uint32_t free_mask,
+                                                             const uint32_t* excluded_masks,
+                                                             unsigned int excluded_count) {
+    for (unsigned int index = 0u; index < excluded_count; ++index) {
+        if (excluded_masks[index] == free_mask) {
+            return true;
+        }
+    }
+    return false;
+}
+
+__global__ void katan32_gpu_aux_top_stage_kernel(const uint8_t* min_walsh_v2,
+                                                  const uint8_t* count_at_min_v2,
+                                                  size_t key_count,
+                                                  uint32_t fixed_mask,
+                                                  uint64_t length,
+                                                  const uint32_t* excluded_masks,
+                                                  unsigned int excluded_count,
+                                                  Katan32GpuAuxCandidate* out_candidates) {
+    __shared__ Katan32GpuAuxCandidate candidates[kKatan32FwhtThreads];
+    Katan32GpuAuxCandidate best = katan32_gpu_invalid_aux_candidate();
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < length) {
+        const size_t offset = static_cast<size_t>(index);
+        const uint8_t floor = min_walsh_v2[offset];
+        const uint32_t free_mask = static_cast<uint32_t>(index);
+
+        if (index != 0u && floor != kKatan32DiscoveryV2Unseen &&
+            !katan32_gpu_aux_is_excluded(free_mask, excluded_masks, excluded_count)) {
+            Katan32GpuAuxCandidate candidate;
+
+            candidate.entry.fixed_mask = fixed_mask;
+            candidate.entry.free_mask = free_mask;
+            candidate.entry.min_walsh_v2 = floor;
+            candidate.entry.keys_above_min_v2 =
+                static_cast<uint8_t>(key_count - count_at_min_v2[offset]);
+            candidate.valid = 1;
+            if (katan32_gpu_aux_better(candidate, best)) {
+                best = candidate;
+            }
+        }
+        index += stride;
+    }
+    candidates[threadIdx.x] = best;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset &&
+            katan32_gpu_aux_better(candidates[threadIdx.x + offset], candidates[threadIdx.x])) {
+            candidates[threadIdx.x] = candidates[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        out_candidates[blockIdx.x] = candidates[0];
+    }
+}
+
+__global__ void katan32_gpu_aux_top_finalize_kernel(const Katan32GpuAuxCandidate* candidates,
+                                                     unsigned int candidate_count,
+                                                     Katan32GpuAuxCandidate* out_candidate) {
+    __shared__ Katan32GpuAuxCandidate reduced[kKatan32FwhtThreads];
+    Katan32GpuAuxCandidate best = katan32_gpu_invalid_aux_candidate();
+
+    for (unsigned int index = threadIdx.x; index < candidate_count; index += blockDim.x) {
+        if (katan32_gpu_aux_better(candidates[index], best)) {
+            best = candidates[index];
+        }
+    }
+    reduced[threadIdx.x] = best;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset &&
+            katan32_gpu_aux_better(reduced[threadIdx.x + offset], reduced[threadIdx.x])) {
+            reduced[threadIdx.x] = reduced[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        *out_candidate = reduced[0];
+    }
+}
+
 __device__ __forceinline__ Katan32GpuRawCandidate katan32_gpu_invalid_raw_candidate(void) {
     Katan32GpuRawCandidate candidate;
 
@@ -507,6 +947,46 @@ __device__ __forceinline__ bool katan32_gpu_rms_better(Katan32GpuRmsCandidate le
     }
     return left.sum_squared > right.sum_squared ||
         (left.sum_squared == right.sum_squared && left.mask < right.mask);
+}
+
+__device__ __forceinline__ Katan32GpuStableCandidate katan32_gpu_invalid_stable_candidate(void) {
+    Katan32GpuStableCandidate candidate;
+
+    candidate.score = 0.0f;
+    candidate.mean_abs = 0.0f;
+    candidate.stddev_abs = 0.0f;
+    candidate.mask = 0u;
+    candidate.valid = 0;
+    return candidate;
+}
+
+__device__ __forceinline__ Katan32GpuStableCandidate katan32_gpu_make_stable_candidate(
+    float mean_abs,
+    float m2_abs,
+    size_t key_count,
+    uint32_t mask) {
+    Katan32GpuStableCandidate candidate;
+    const float variance = m2_abs > 0.0f
+        ? m2_abs / static_cast<float>(key_count - 1u)
+        : 0.0f;
+
+    candidate.mean_abs = mean_abs;
+    candidate.stddev_abs = sqrtf(variance);
+    candidate.score = candidate.mean_abs - candidate.stddev_abs;
+    candidate.mask = mask;
+    candidate.valid = 1;
+    return candidate;
+}
+
+__device__ __forceinline__ bool katan32_gpu_stable_better(Katan32GpuStableCandidate left,
+                                                           Katan32GpuStableCandidate right) {
+    if (!left.valid) {
+        return false;
+    }
+    if (!right.valid) {
+        return true;
+    }
+    return left.score > right.score || (left.score == right.score && left.mask < right.mask);
 }
 
 __device__ __forceinline__ bool katan32_gpu_is_excluded(uint32_t mask,
@@ -656,6 +1136,77 @@ __global__ void katan32_gpu_rms_top_finalize_kernel(const Katan32GpuRmsCandidate
     }
 }
 
+__global__ void katan32_gpu_stable_top_stage_kernel(const float* mean_abs,
+                                                     const float* m2_abs,
+                                                     uint64_t length,
+                                                     size_t key_count,
+                                                     const uint32_t* excluded_masks,
+                                                     unsigned int excluded_count,
+                                                     int skip_zero,
+                                                     Katan32GpuStableCandidate* out_candidates) {
+    __shared__ Katan32GpuStableCandidate candidates[kKatan32FwhtThreads];
+    Katan32GpuStableCandidate best = katan32_gpu_invalid_stable_candidate();
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < length) {
+        const uint32_t mask = static_cast<uint32_t>(index);
+
+        if ((!skip_zero || mask != 0u) &&
+            !katan32_gpu_is_excluded(mask, excluded_masks, excluded_count)) {
+            const Katan32GpuStableCandidate candidate = katan32_gpu_make_stable_candidate(
+                mean_abs[static_cast<size_t>(index)],
+                m2_abs[static_cast<size_t>(index)],
+                key_count,
+                mask);
+
+            if (katan32_gpu_stable_better(candidate, best)) {
+                best = candidate;
+            }
+        }
+        index += stride;
+    }
+    candidates[threadIdx.x] = best;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset &&
+            katan32_gpu_stable_better(candidates[threadIdx.x + offset], candidates[threadIdx.x])) {
+            candidates[threadIdx.x] = candidates[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        out_candidates[blockIdx.x] = candidates[0];
+    }
+}
+
+__global__ void katan32_gpu_stable_top_finalize_kernel(const Katan32GpuStableCandidate* candidates,
+                                                        unsigned int candidate_count,
+                                                        Katan32GpuStableCandidate* out_candidate) {
+    __shared__ Katan32GpuStableCandidate reduced[kKatan32FwhtThreads];
+    Katan32GpuStableCandidate best = katan32_gpu_invalid_stable_candidate();
+
+    for (unsigned int index = threadIdx.x; index < candidate_count; index += blockDim.x) {
+        const Katan32GpuStableCandidate candidate = candidates[index];
+
+        if (katan32_gpu_stable_better(candidate, best)) {
+            best = candidate;
+        }
+    }
+    reduced[threadIdx.x] = best;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset &&
+            katan32_gpu_stable_better(reduced[threadIdx.x + offset], reduced[threadIdx.x])) {
+            reduced[threadIdx.x] = reduced[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        *out_candidate = reduced[0];
+    }
+}
+
 static fwht_status_t katan32_gpu_find_raw_topk(katan32_exact_gpu_context_t* ctx,
                                                const int64_t* spectrum,
                                                size_t top_k,
@@ -773,6 +1324,70 @@ static fwht_status_t katan32_gpu_find_rms_topk(katan32_exact_gpu_context_t* ctx,
     return FWHT_SUCCESS;
 }
 
+static fwht_status_t katan32_gpu_find_stable_topk(katan32_exact_gpu_context_t* ctx,
+                                                   const float* mean_abs,
+                                                   const float* m2_abs,
+                                                   size_t key_count,
+                                                   size_t top_k,
+                                                   bool skip_zero,
+                                                   katan32_exact_top_entry_t* out_entries) {
+    for (size_t rank = 0u; rank < top_k; ++rank) {
+        Katan32GpuStableCandidate candidate;
+        cudaError_t error;
+
+        katan32_gpu_stable_top_stage_kernel<<<ctx->top_stage_blocks,
+                                               kKatan32FwhtThreads,
+                                               0u,
+                                               ctx->stream>>>(mean_abs,
+                                                              m2_abs,
+                                                              kKatan32DomainSize,
+                                                              key_count,
+                                                              ctx->d_excluded_masks,
+                                                              static_cast<unsigned int>(rank),
+                                                              skip_zero ? 1 : 0,
+                                                              ctx->d_stable_top_stage);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            return katan32_gpu_error(error, __FILE__, __LINE__);
+        }
+        katan32_gpu_stable_top_finalize_kernel<<<1u, kKatan32FwhtThreads, 0u, ctx->stream>>>(
+            ctx->d_stable_top_stage, ctx->top_stage_blocks, ctx->d_stable_top_result);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            return katan32_gpu_error(error, __FILE__, __LINE__);
+        }
+        error = cudaMemcpyAsync(&candidate,
+                                ctx->d_stable_top_result,
+                                sizeof(candidate),
+                                cudaMemcpyDeviceToHost,
+                                ctx->stream);
+        if (error != cudaSuccess) {
+            return katan32_gpu_error(error, __FILE__, __LINE__);
+        }
+        error = cudaStreamSynchronize(ctx->stream);
+        if (error != cudaSuccess) {
+            return katan32_gpu_error(error, __FILE__, __LINE__);
+        }
+        if (!candidate.valid) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+        error = cudaMemcpyAsync(ctx->d_excluded_masks + rank,
+                                &candidate.mask,
+                                sizeof(candidate.mask),
+                                cudaMemcpyHostToDevice,
+                                ctx->stream);
+        if (error != cudaSuccess) {
+            return katan32_gpu_error(error, __FILE__, __LINE__);
+        }
+        out_entries[rank].mask = candidate.mask;
+        out_entries[rank].value = static_cast<double>(candidate.score) * kKatan32StableScaleInverse;
+        out_entries[rank].score = out_entries[rank].value;
+        out_entries[rank].mean_abs = static_cast<double>(candidate.mean_abs) * kKatan32StableScaleInverse;
+        out_entries[rank].stddev_abs = static_cast<double>(candidate.stddev_abs) * kKatan32StableScaleInverse;
+    }
+    return FWHT_SUCCESS;
+}
+
 static fwht_status_t katan32_gpu_ensure_rms_buffer(katan32_exact_gpu_context_t* ctx) {
     cudaError_t error;
     size_t rms_bytes;
@@ -794,6 +1409,231 @@ static fwht_status_t katan32_gpu_ensure_rms_buffer(katan32_exact_gpu_context_t* 
     return FWHT_SUCCESS;
 }
 
+static fwht_status_t katan32_gpu_ensure_stable_buffers(katan32_exact_gpu_context_t* ctx) {
+    cudaError_t error;
+    size_t stable_bytes;
+
+    if (ctx->d_stable_mean_abs != NULL && ctx->d_stable_m2_abs != NULL) {
+        return FWHT_SUCCESS;
+    }
+    if (ctx->max_chunk_size > SIZE_MAX / kKatan32DomainSize ||
+        ctx->max_chunk_size * static_cast<size_t>(kKatan32DomainSize) >
+            SIZE_MAX / sizeof(*ctx->d_stable_mean_abs)) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
+    stable_bytes = ctx->max_chunk_size * static_cast<size_t>(kKatan32DomainSize) *
+        sizeof(*ctx->d_stable_mean_abs);
+    error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_stable_mean_abs), stable_bytes);
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_stable_m2_abs), stable_bytes);
+    }
+    if (error != cudaSuccess) {
+        return katan32_gpu_error(error, __FILE__, __LINE__);
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t katan32_gpu_ensure_auxiliary_buffers(katan32_exact_gpu_context_t* ctx,
+                                                           size_t v2_top_k) {
+    const size_t zero_words = static_cast<size_t>(kKatan32DomainSize >> 6u);
+    const size_t metadata_bytes = katan32_exact_gpu_auxiliary_metadata_bytes(ctx->max_chunk_size);
+    const size_t reduction_bytes = katan32_exact_gpu_auxiliary_reduction_bytes(v2_top_k);
+    const size_t zero_bytes = ctx->max_chunk_size * zero_words * sizeof(*ctx->d_aux_zero_survivors);
+    const size_t per_mask_bytes = ctx->max_chunk_size * static_cast<size_t>(kKatan32DomainSize);
+    cudaError_t error;
+
+    if (ctx->d_aux_zero_survivors != NULL && ctx->d_aux_min_walsh_v2 != NULL &&
+        ctx->d_aux_count_at_min_v2 != NULL && ctx->d_aux_excluded_masks != NULL &&
+        ctx->d_aux_top_stage != NULL && ctx->d_aux_top_result != NULL) {
+        return v2_top_k <= ctx->aux_v2_top_capacity ? FWHT_SUCCESS : FWHT_ERROR_INVALID_SIZE;
+    }
+    if (v2_top_k == 0u || v2_top_k > UINT_MAX || metadata_bytes == 0u || reduction_bytes == 0u ||
+        zero_bytes > metadata_bytes || per_mask_bytes > metadata_bytes - zero_bytes ||
+        per_mask_bytes > metadata_bytes - zero_bytes - per_mask_bytes) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
+    error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_aux_zero_survivors), zero_bytes);
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_aux_min_walsh_v2), per_mask_bytes);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_aux_count_at_min_v2), per_mask_bytes);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_aux_excluded_masks),
+                           v2_top_k * sizeof(*ctx->d_aux_excluded_masks));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_aux_top_stage),
+                           (size_t)KATAN32_EXACT_GPU_AUX_REDUCTION_BLOCKS *
+                               sizeof(*ctx->d_aux_top_stage));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_aux_top_result),
+                           sizeof(*ctx->d_aux_top_result));
+    }
+    if (error != cudaSuccess) {
+        if (ctx->d_aux_top_result != NULL) cudaFree(ctx->d_aux_top_result);
+        if (ctx->d_aux_top_stage != NULL) cudaFree(ctx->d_aux_top_stage);
+        if (ctx->d_aux_excluded_masks != NULL) cudaFree(ctx->d_aux_excluded_masks);
+        if (ctx->d_aux_count_at_min_v2 != NULL) cudaFree(ctx->d_aux_count_at_min_v2);
+        if (ctx->d_aux_min_walsh_v2 != NULL) cudaFree(ctx->d_aux_min_walsh_v2);
+        if (ctx->d_aux_zero_survivors != NULL) cudaFree(ctx->d_aux_zero_survivors);
+        ctx->d_aux_top_result = NULL;
+        ctx->d_aux_top_stage = NULL;
+        ctx->d_aux_excluded_masks = NULL;
+        ctx->d_aux_count_at_min_v2 = NULL;
+        ctx->d_aux_min_walsh_v2 = NULL;
+        ctx->d_aux_zero_survivors = NULL;
+        return katan32_gpu_error(error, __FILE__, __LINE__);
+    }
+    ctx->aux_v2_top_capacity = v2_top_k;
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t katan32_gpu_prepare_auxiliary(katan32_exact_gpu_context_t* ctx,
+                                                    size_t selector_count,
+                                                    size_t v2_top_k,
+                                                    uint64_t* out_zero_survivors,
+                                                    size_t zero_words_per_selector,
+                                                    katan32_exact_aux_v2_entry_t* out_v2_entries,
+                                                    size_t* out_v2_counts) {
+    const size_t zero_words = static_cast<size_t>(kKatan32DomainSize >> 6u);
+    const size_t zero_bytes = selector_count * zero_words * sizeof(*ctx->d_aux_zero_survivors);
+    const size_t per_mask_bytes = selector_count * static_cast<size_t>(kKatan32DomainSize);
+    fwht_status_t status;
+    cudaError_t error;
+
+    if (out_zero_survivors == NULL || out_v2_entries == NULL || out_v2_counts == NULL ||
+        zero_words_per_selector != zero_words || selector_count == 0u ||
+        selector_count > ctx->max_chunk_size || v2_top_k == 0u || v2_top_k > UINT_MAX) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    status = katan32_gpu_ensure_auxiliary_buffers(ctx, v2_top_k);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    error = cudaMemsetAsync(ctx->d_aux_zero_survivors, 0xff, zero_bytes, ctx->stream);
+    if (error == cudaSuccess) {
+        error = cudaMemsetAsync(ctx->d_aux_min_walsh_v2,
+                                kKatan32DiscoveryV2Unseen,
+                                per_mask_bytes,
+                                ctx->stream);
+    }
+    if (error == cudaSuccess) {
+        error = cudaMemsetAsync(ctx->d_aux_count_at_min_v2, 0, per_mask_bytes, ctx->stream);
+    }
+    return error == cudaSuccess ? FWHT_SUCCESS : katan32_gpu_error(error, __FILE__, __LINE__);
+}
+
+static fwht_status_t katan32_gpu_update_auxiliary(katan32_exact_gpu_context_t* ctx,
+                                                   size_t selector_index,
+                                                   const int64_t* spectrum) {
+    const size_t zero_words = static_cast<size_t>(kKatan32DomainSize >> 6u);
+    const unsigned int grid_size = katan32_gpu_grid_size(ctx, kKatan32DomainSize);
+    cudaError_t error;
+
+    katan32_gpu_update_auxiliary_kernel<<<grid_size, kKatan32FwhtThreads, 0u, ctx->stream>>>(
+        ctx->d_aux_zero_survivors + selector_index * zero_words,
+        ctx->d_aux_min_walsh_v2 + selector_index * static_cast<size_t>(kKatan32DomainSize),
+        ctx->d_aux_count_at_min_v2 + selector_index * static_cast<size_t>(kKatan32DomainSize),
+        spectrum,
+        kKatan32DomainSize);
+    error = cudaGetLastError();
+    return error == cudaSuccess ? FWHT_SUCCESS : katan32_gpu_error(error, __FILE__, __LINE__);
+}
+
+static fwht_status_t katan32_gpu_find_auxiliary_topk(
+    katan32_exact_gpu_context_t* ctx,
+    const uint8_t* min_walsh_v2,
+    const uint8_t* count_at_min_v2,
+    size_t key_count,
+    uint32_t fixed_mask,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_entries,
+    size_t* out_entry_count) {
+    size_t rank;
+
+    *out_entry_count = 0u;
+    for (rank = 0u; rank < v2_top_k; ++rank) {
+        Katan32GpuAuxCandidate candidate;
+        cudaError_t error;
+
+        katan32_gpu_aux_top_stage_kernel<<<ctx->top_stage_blocks,
+                                            kKatan32FwhtThreads,
+                                            0u,
+                                            ctx->stream>>>(min_walsh_v2,
+                                                           count_at_min_v2,
+                                                           key_count,
+                                                           fixed_mask,
+                                                           kKatan32DomainSize,
+                                                           ctx->d_aux_excluded_masks,
+                                                           static_cast<unsigned int>(rank),
+                                                           ctx->d_aux_top_stage);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) return katan32_gpu_error(error, __FILE__, __LINE__);
+        katan32_gpu_aux_top_finalize_kernel<<<1u, kKatan32FwhtThreads, 0u, ctx->stream>>>(
+            ctx->d_aux_top_stage, ctx->top_stage_blocks, ctx->d_aux_top_result);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) return katan32_gpu_error(error, __FILE__, __LINE__);
+        error = cudaMemcpyAsync(&candidate,
+                                ctx->d_aux_top_result,
+                                sizeof(candidate),
+                                cudaMemcpyDeviceToHost,
+                                ctx->stream);
+        if (error != cudaSuccess) return katan32_gpu_error(error, __FILE__, __LINE__);
+        error = cudaStreamSynchronize(ctx->stream);
+        if (error != cudaSuccess) return katan32_gpu_error(error, __FILE__, __LINE__);
+        if (!candidate.valid) break;
+        out_entries[rank] = candidate.entry;
+        *out_entry_count = rank + 1u;
+        error = cudaMemcpyAsync(ctx->d_aux_excluded_masks + rank,
+                                &candidate.entry.free_mask,
+                                sizeof(candidate.entry.free_mask),
+                                cudaMemcpyHostToDevice,
+                                ctx->stream);
+        if (error != cudaSuccess) return katan32_gpu_error(error, __FILE__, __LINE__);
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t katan32_gpu_finish_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const uint32_t* selectors,
+    size_t selector_count,
+    size_t key_count,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts) {
+    const size_t zero_words = static_cast<size_t>(kKatan32DomainSize >> 6u);
+
+    for (size_t selector_index = 0u; selector_index < selector_count; ++selector_index) {
+        fwht_status_t status = katan32_gpu_find_auxiliary_topk(
+            ctx,
+            ctx->d_aux_min_walsh_v2 + selector_index * static_cast<size_t>(kKatan32DomainSize),
+            ctx->d_aux_count_at_min_v2 + selector_index * static_cast<size_t>(kKatan32DomainSize),
+            key_count,
+            selectors[selector_index],
+            v2_top_k,
+            out_v2_entries + selector_index * v2_top_k,
+            out_v2_counts + selector_index);
+        cudaError_t error;
+
+        if (status != FWHT_SUCCESS) return status;
+        error = cudaMemcpyAsync(out_zero_survivors + selector_index * zero_words_per_selector,
+                                ctx->d_aux_zero_survivors + selector_index * zero_words,
+                                zero_words * sizeof(*out_zero_survivors),
+                                cudaMemcpyDeviceToHost,
+                                ctx->stream);
+        if (error != cudaSuccess) return katan32_gpu_error(error, __FILE__, __LINE__);
+        error = cudaStreamSynchronize(ctx->stream);
+        if (error != cudaSuccess) return katan32_gpu_error(error, __FILE__, __LINE__);
+    }
+    return FWHT_SUCCESS;
+}
+
 static fwht_status_t katan32_gpu_sweep_chunk(katan32_exact_gpu_context_t* ctx,
                                               const katan32_exact_key_t* schedules,
                                               size_t key_count,
@@ -802,8 +1642,15 @@ static fwht_status_t katan32_gpu_sweep_chunk(katan32_exact_gpu_context_t* ctx,
                                               size_t selector_count,
                                               size_t top_k,
                                               bool differential_linear,
-                                              katan32_exact_top_entry_t* out_top_entries) {
+                                              katan32_exact_top_entry_t* out_top_entries,
+                                              uint64_t* out_zero_survivors,
+                                              size_t zero_words_per_selector,
+                                              size_t v2_top_k,
+                                              katan32_exact_aux_v2_entry_t* out_v2_entries,
+                                              size_t* out_v2_counts) {
     const bool use_rms = key_count > 1u;
+    const bool use_auxiliary = out_zero_survivors != NULL || out_v2_entries != NULL ||
+        out_v2_counts != NULL;
     const bool inverse_codebook = !differential_linear && fixed_input_side != 0;
     const unsigned int fill_grid = katan32_gpu_grid_size(ctx, kKatan32DomainSize);
     const unsigned int pair_grid = katan32_gpu_grid_size(ctx, kKatan32DomainSize >> 1u);
@@ -813,6 +1660,11 @@ static fwht_status_t katan32_gpu_sweep_chunk(katan32_exact_gpu_context_t* ctx,
         key_count == 0u || selector_count == 0u || selector_count > ctx->max_chunk_size ||
         top_k == 0u || top_k > ctx->max_top_k || top_k > kKatan32TopKMax ||
         (fixed_input_side != 0 && fixed_input_side != 1)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (use_auxiliary && (out_zero_survivors == NULL || out_v2_entries == NULL ||
+                          out_v2_counts == NULL || v2_top_k == 0u ||
+                          selector_count > SIZE_MAX / v2_top_k)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     for (size_t key_index = 0u; key_index < key_count; ++key_index) {
@@ -834,6 +1686,18 @@ static fwht_status_t katan32_gpu_sweep_chunk(katan32_exact_gpu_context_t* ctx,
         error = cudaMemsetAsync(ctx->d_rms_accum, 0, rms_bytes, ctx->stream);
         if (error != cudaSuccess) {
             return katan32_gpu_error(error, __FILE__, __LINE__);
+        }
+    }
+    if (use_auxiliary) {
+        status = katan32_gpu_prepare_auxiliary(ctx,
+                                                selector_count,
+                                                v2_top_k,
+                                                out_zero_survivors,
+                                                zero_words_per_selector,
+                                                out_v2_entries,
+                                                out_v2_counts);
+        if (status != FWHT_SUCCESS) {
+            return status;
         }
     }
 
@@ -878,6 +1742,12 @@ static fwht_status_t katan32_gpu_sweep_chunk(katan32_exact_gpu_context_t* ctx,
             if (status != FWHT_SUCCESS) {
                 return status;
             }
+            if (use_auxiliary) {
+                status = katan32_gpu_update_auxiliary(ctx, selector_index, spectrum);
+                if (status != FWHT_SUCCESS) {
+                    return status;
+                }
+            }
             if (use_rms) {
                 katan32_gpu_accumulate_rms_kernel<<<fill_grid,
                                                      kKatan32FwhtThreads,
@@ -915,6 +1785,206 @@ static fwht_status_t katan32_gpu_sweep_chunk(katan32_exact_gpu_context_t* ctx,
             return status;
         }
     }
+    if (use_auxiliary) {
+        status = katan32_gpu_finish_auxiliary(ctx,
+                                               selectors,
+                                               selector_count,
+                                               key_count,
+                                               out_zero_survivors,
+                                               zero_words_per_selector,
+                                               v2_top_k,
+                                               out_v2_entries,
+                                               out_v2_counts);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t katan32_gpu_fill_and_transform_spectrum(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedule,
+    uint32_t selector,
+    int fixed_input_side,
+    bool differential_linear,
+    int64_t* spectrum) {
+    const bool inverse_codebook = !differential_linear && fixed_input_side != 0;
+    const unsigned int fill_grid = katan32_gpu_grid_size(ctx, kKatan32DomainSize);
+    const unsigned int pair_grid = katan32_gpu_grid_size(ctx, kKatan32DomainSize >> 1u);
+    fwht_status_t status;
+    cudaError_t error;
+
+    status = katan32_gpu_ensure_codebook(ctx, schedule, inverse_codebook);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (differential_linear) {
+        error = cudaMemsetAsync(spectrum,
+                                0,
+                                static_cast<size_t>(kKatan32DomainSize) * sizeof(*spectrum),
+                                ctx->stream);
+        if (error != cudaSuccess) {
+            return katan32_gpu_error(error, __FILE__, __LINE__);
+        }
+        katan32_gpu_fill_dl_histogram_kernel<<<pair_grid,
+                                                kKatan32FwhtThreads,
+                                                0u,
+                                                ctx->stream>>>(ctx->d_codebook,
+                                                               selector,
+                                                               spectrum,
+                                                               kKatan32DomainSize >> 1u);
+    } else {
+        katan32_gpu_fill_linear_kernel<<<fill_grid,
+                                         kKatan32FwhtThreads,
+                                         0u,
+                                         ctx->stream>>>(ctx->d_codebook,
+                                                        selector,
+                                                        spectrum,
+                                                        kKatan32DomainSize);
+    }
+    error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        return katan32_gpu_error(error, __FILE__, __LINE__);
+    }
+    return katan32_gpu_transform_i64(ctx, spectrum);
+}
+
+static fwht_status_t katan32_gpu_discovery_chunk_stable(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* selectors,
+    size_t selector_count,
+    size_t top_k,
+    bool differential_linear,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts) {
+    fwht_status_t status = FWHT_SUCCESS;
+    cudaError_t error;
+    const bool use_auxiliary = out_zero_survivors != NULL || out_v2_entries != NULL ||
+        out_v2_counts != NULL;
+
+    if (ctx == NULL || schedules == NULL || selectors == NULL || out_top_entries == NULL ||
+        key_count < 2u || selector_count == 0u || selector_count > ctx->max_chunk_size ||
+        top_k == 0u || top_k > ctx->max_top_k || top_k > kKatan32TopKMax ||
+        (fixed_input_side != 0 && fixed_input_side != 1) ||
+        selector_count > SIZE_MAX / top_k) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (use_auxiliary && (out_zero_survivors == NULL || out_v2_entries == NULL ||
+                          out_v2_counts == NULL || v2_top_k == 0u ||
+                          selector_count > SIZE_MAX / v2_top_k)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        if (!katan32_exact_round_window_supported(schedules[key_index].start_round,
+                                                  schedules[key_index].rounds)) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+    status = katan32_gpu_ensure_stable_buffers(ctx);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    error = cudaMemsetAsync(ctx->d_stable_mean_abs,
+                            0,
+                            selector_count * static_cast<size_t>(kKatan32DomainSize) *
+                                sizeof(*ctx->d_stable_mean_abs),
+                            ctx->stream);
+    if (error == cudaSuccess) {
+        error = cudaMemsetAsync(ctx->d_stable_m2_abs,
+                                0,
+                                selector_count * static_cast<size_t>(kKatan32DomainSize) *
+                                    sizeof(*ctx->d_stable_m2_abs),
+                                ctx->stream);
+    }
+    if (error != cudaSuccess) {
+        return katan32_gpu_error(error, __FILE__, __LINE__);
+    }
+    if (use_auxiliary) {
+        status = katan32_gpu_prepare_auxiliary(ctx,
+                                                selector_count,
+                                                v2_top_k,
+                                                out_zero_survivors,
+                                                zero_words_per_selector,
+                                                out_v2_entries,
+                                                out_v2_counts);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        for (size_t selector_index = 0u; selector_index < selector_count; ++selector_index) {
+            int64_t* spectrum = ctx->d_spectra + selector_index * static_cast<size_t>(kKatan32DomainSize);
+
+            status = katan32_gpu_fill_and_transform_spectrum(ctx,
+                                                             &schedules[key_index],
+                                                             selectors[selector_index],
+                                                             fixed_input_side,
+                                                             differential_linear,
+                                                             spectrum);
+            if (status != FWHT_SUCCESS) {
+                return status;
+            }
+            if (use_auxiliary) {
+                status = katan32_gpu_update_auxiliary(ctx, selector_index, spectrum);
+                if (status != FWHT_SUCCESS) {
+                    return status;
+                }
+            }
+            katan32_gpu_accumulate_stable_kernel<<<katan32_gpu_grid_size(ctx, kKatan32DomainSize),
+                                                  kKatan32FwhtThreads,
+                                                  0u,
+                                                  ctx->stream>>>(
+                ctx->d_stable_mean_abs + selector_index * static_cast<size_t>(kKatan32DomainSize),
+                ctx->d_stable_m2_abs + selector_index * static_cast<size_t>(kKatan32DomainSize),
+                spectrum,
+                key_index + 1u,
+                kKatan32DomainSize);
+            error = cudaGetLastError();
+            if (error != cudaSuccess) {
+                return katan32_gpu_error(error, __FILE__, __LINE__);
+            }
+        }
+    }
+
+    for (size_t selector_index = 0u; selector_index < selector_count; ++selector_index) {
+        katan32_exact_top_entry_t* entries = out_top_entries + selector_index * top_k;
+
+        status = katan32_gpu_find_stable_topk(
+            ctx,
+            ctx->d_stable_mean_abs + selector_index * static_cast<size_t>(kKatan32DomainSize),
+            ctx->d_stable_m2_abs + selector_index * static_cast<size_t>(kKatan32DomainSize),
+            key_count,
+            top_k,
+            differential_linear,
+            entries);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+    if (use_auxiliary) {
+        status = katan32_gpu_finish_auxiliary(ctx,
+                                               selectors,
+                                               selector_count,
+                                               key_count,
+                                               out_zero_survivors,
+                                               zero_words_per_selector,
+                                               v2_top_k,
+                                               out_v2_entries,
+                                               out_v2_counts);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
     return FWHT_SUCCESS;
 }
 
@@ -936,6 +2006,38 @@ fwht_status_t fwht_katan32_gpu_build_inverse_codebook(const katan32_exact_key_t*
                                                        size_t codebook_length,
                                                        int gpu_device) {
     return katan32_gpu_build_codebook(schedule, codebook, codebook_length, gpu_device, true);
+}
+
+fwht_status_t fwht_katan32_gpu_pinned_linear_coefficients(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    int gpu_device) {
+    return katan32_gpu_pinned_coefficients(schedules,
+                                            key_count,
+                                            input_mask,
+                                            output_mask,
+                                            false,
+                                            out_values,
+                                            gpu_device);
+}
+
+fwht_status_t fwht_katan32_gpu_pinned_dl_coefficients(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    double* out_values,
+    int gpu_device) {
+    return katan32_gpu_pinned_coefficients(schedules,
+                                            key_count,
+                                            input_difference,
+                                            output_mask,
+                                            true,
+                                            out_values,
+                                            gpu_device);
 }
 
 katan32_exact_gpu_context_t* fwht_katan32_gpu_context_create(size_t spectrum_length,
@@ -1014,6 +2116,14 @@ katan32_exact_gpu_context_t* fwht_katan32_gpu_context_create(size_t spectrum_len
         error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_rms_top_result),
                            sizeof(*ctx->d_rms_top_result));
     }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_stable_top_stage),
+                           ctx->top_stage_blocks * sizeof(*ctx->d_stable_top_stage));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_stable_top_result),
+                           sizeof(*ctx->d_stable_top_result));
+    }
     if (error != cudaSuccess) {
         katan32_gpu_error(error, __FILE__, __LINE__);
         fwht_katan32_gpu_context_destroy(ctx);
@@ -1025,6 +2135,30 @@ katan32_exact_gpu_context_t* fwht_katan32_gpu_context_create(size_t spectrum_len
 void fwht_katan32_gpu_context_destroy(katan32_exact_gpu_context_t* ctx) {
     if (ctx == NULL) {
         return;
+    }
+    if (ctx->d_aux_top_result != NULL) {
+        cudaFree(ctx->d_aux_top_result);
+    }
+    if (ctx->d_aux_top_stage != NULL) {
+        cudaFree(ctx->d_aux_top_stage);
+    }
+    if (ctx->d_aux_excluded_masks != NULL) {
+        cudaFree(ctx->d_aux_excluded_masks);
+    }
+    if (ctx->d_aux_count_at_min_v2 != NULL) {
+        cudaFree(ctx->d_aux_count_at_min_v2);
+    }
+    if (ctx->d_aux_min_walsh_v2 != NULL) {
+        cudaFree(ctx->d_aux_min_walsh_v2);
+    }
+    if (ctx->d_aux_zero_survivors != NULL) {
+        cudaFree(ctx->d_aux_zero_survivors);
+    }
+    if (ctx->d_stable_top_result != NULL) {
+        cudaFree(ctx->d_stable_top_result);
+    }
+    if (ctx->d_stable_top_stage != NULL) {
+        cudaFree(ctx->d_stable_top_stage);
     }
     if (ctx->d_rms_top_result != NULL) {
         cudaFree(ctx->d_rms_top_result);
@@ -1043,6 +2177,12 @@ void fwht_katan32_gpu_context_destroy(katan32_exact_gpu_context_t* ctx) {
     }
     if (ctx->d_rms_accum != NULL) {
         cudaFree(ctx->d_rms_accum);
+    }
+    if (ctx->d_stable_m2_abs != NULL) {
+        cudaFree(ctx->d_stable_m2_abs);
+    }
+    if (ctx->d_stable_mean_abs != NULL) {
+        cudaFree(ctx->d_stable_mean_abs);
     }
     if (ctx->d_spectra != NULL) {
         cudaFree(ctx->d_spectra);
@@ -1076,7 +2216,12 @@ fwht_status_t fwht_katan32_gpu_linear_sweep_chunk_topk(
                                    mask_count,
                                    top_k,
                                    false,
-                                   out_top_entries);
+                                   out_top_entries,
+                                   NULL,
+                                   0u,
+                                   0u,
+                                   NULL,
+                                   NULL);
 }
 
 fwht_status_t fwht_katan32_gpu_dl_sweep_chunk_topk(
@@ -1095,7 +2240,99 @@ fwht_status_t fwht_katan32_gpu_dl_sweep_chunk_topk(
                                    difference_count,
                                    top_k,
                                    true,
-                                   out_top_entries);
+                                   out_top_entries,
+                                   NULL,
+                                   0u,
+                                   0u,
+                                   NULL,
+                                   NULL);
+}
+
+fwht_status_t fwht_katan32_gpu_linear_discovery_chunk_stable(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries) {
+    return katan32_gpu_discovery_chunk_stable(ctx,
+                                               schedules,
+                                               key_count,
+                                               fixed_input_side,
+                                               fixed_masks,
+                                               mask_count,
+                                               top_k,
+                                               false,
+                                               out_top_entries,
+                                               NULL,
+                                               0u,
+                                               0u,
+                                               NULL,
+                                               NULL);
+}
+
+fwht_status_t fwht_katan32_gpu_dl_discovery_chunk_stable(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries) {
+    return katan32_gpu_discovery_chunk_stable(ctx,
+                                               schedules,
+                                               key_count,
+                                               0,
+                                               input_differences,
+                                               difference_count,
+                                               top_k,
+                                               true,
+                                               out_top_entries,
+                                               NULL,
+                                               0u,
+                                               0u,
+                                               NULL,
+                                               NULL);
+}
+
+fwht_status_t fwht_katan32_gpu_auxiliary_chunk(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* selectors,
+    size_t selector_count,
+    size_t top_k,
+    int differential_linear,
+    int primary_mode,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts) {
+    if (key_count == 0u || key_count > UINT8_MAX ||
+        (differential_linear != 0 && differential_linear != 1)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    switch (primary_mode) {
+        case 0:
+            return katan32_gpu_sweep_chunk(ctx, schedules, key_count, fixed_input_side,
+                                            selectors, selector_count, top_k,
+                                            differential_linear != 0, out_top_entries,
+                                            out_zero_survivors, zero_words_per_selector, v2_top_k,
+                                            out_v2_entries, out_v2_counts);
+        case 1:
+            return katan32_gpu_discovery_chunk_stable(ctx, schedules, key_count, fixed_input_side,
+                                                       selectors, selector_count, top_k,
+                                                       differential_linear != 0, out_top_entries,
+                                                       out_zero_survivors, zero_words_per_selector, v2_top_k,
+                                                       out_v2_entries, out_v2_counts);
+        default:
+            return FWHT_ERROR_INVALID_ARGUMENT;
+    }
 }
 
 } /* extern "C" */

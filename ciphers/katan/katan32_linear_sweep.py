@@ -27,7 +27,8 @@ def key_arguments(args: argparse.Namespace) -> list[str]:
 
 def output_name(args: argparse.Namespace, fixed_side: str) -> str:
     key_part = f"key_{args.key:020x}" if args.key is not None else f"{args.num_keys}keys_seed_{args.seed:016x}"
-    return f"katan32_sr{args.start_round}_{args.rounds}r_{key_part}_linear_fixed_{fixed_side}_masks_top{args.top_k}.csv"
+    selector_part = "_hw1" if args.selector_weight == "1" else ""
+    return f"katan32_sr{args.start_round}_{args.rounds}r_{key_part}_linear_fixed_{fixed_side}{selector_part}_masks_top{args.top_k}.csv"
 
 
 def main() -> int:
@@ -37,6 +38,7 @@ def main() -> int:
     parser.add_argument("--key", type=lambda value: validate_key(parse_integer(value)))
     parser.add_argument("--num-keys", type=int)
     parser.add_argument("--seed", type=parse_integer)
+    parser.add_argument("--selector-weight", choices=("1", "1-2"), default="1-2")
     parser.add_argument("--top-k", type=int, default=5)
     parser.add_argument("--chunk-size", type=int, default=1)
     parser.add_argument("--threads", type=int, default=0)
@@ -77,6 +79,7 @@ def main() -> int:
             "--start-round", str(args.start_round),
             *key_arguments(args),
             "--fixed-side", fixed_side,
+            "--selector-weight", args.selector_weight,
             "--csv-output", str(output),
             "--top", str(args.top_k),
             "--chunk-size", str(args.chunk_size),

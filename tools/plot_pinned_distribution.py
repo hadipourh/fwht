@@ -83,7 +83,7 @@ _C_ZERO    = "#AAAAAA"   # mid grey    – zero line
 _C_RAND    = "#C0392B"   # deep red    – ±random baseline
 _C_MEAN    = "#B7770D"   # amber       – mean
 _C_RMS     = "#1A7A4A"   # forest green – ±RMS
-_DOMAIN_SIZE = float(2 ** 32)
+_DEFAULT_DOMAIN_SIZE = float(2 ** 32)
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -132,6 +132,20 @@ def _tt(s):
     return r"$\mathtt{" + s + r"}$"
 
 
+def _domain_size_from_metadata(meta):
+    raw_block_bits = meta.get("block_bits")
+
+    if raw_block_bits is None:
+        return _DEFAULT_DOMAIN_SIZE
+    try:
+        block_bits = int(raw_block_bits, 0)
+    except ValueError as error:
+        raise ValueError(f"invalid block_bits metadata: {raw_block_bits!r}") from error
+    if not 1 <= block_bits <= 52:
+        raise ValueError(f"block_bits must be in [1, 52], got {block_bits}")
+    return float(2 ** block_bits)
+
+
 def _pow2_ticks_positive(x_max, n_ticks=5):
     """
     Return tick positions at 0 and 2^k for integer k spanning [0, x_max].
@@ -156,6 +170,7 @@ def _pow2_ticks_positive(x_max, n_ticks=5):
 
 def plot(csv_path, out_base=None, bins=45, kde=True):
     meta = _parse_header(csv_path)
+    domain_size = _domain_size_from_metadata(meta)
 
     # Read data rows
     values_list = []
@@ -198,8 +213,8 @@ def plot(csv_path, out_base=None, bins=45, kde=True):
         # Exact second moment for a random permutation with non-zero input
         # difference and non-zero output mask:
         #   E[DL^2] = (2N - 5) / ((N - 1)(N - 3)),  N = 2^32.
-        random_base = math.sqrt((2.0 * _DOMAIN_SIZE - 5.0)
-                                / ((_DOMAIN_SIZE - 1.0) * (_DOMAIN_SIZE - 3.0)))
+        random_base = math.sqrt((2.0 * domain_size - 5.0)
+                    / ((domain_size - 1.0) * (domain_size - 3.0)))
         random_label = r"Moment-matched random-permutation reference"
     else:
         fixed_label  = "Input mask"
@@ -209,7 +224,7 @@ def plot(csv_path, out_base=None, bins=45, kde=True):
         x_label      = "Linear correlation"
         # Exact second moment for a random permutation with fixed non-zero masks:
         #   E[C^2] = 1 / (N - 1),  N = 2^32.
-        random_base = math.sqrt(1.0 / (_DOMAIN_SIZE - 1.0))
+        random_base = math.sqrt(1.0 / (domain_size - 1.0))
         random_label = r"Moment-matched random-permutation reference"
 
     rms         = math.sqrt(float(np.mean(data ** 2)))

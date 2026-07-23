@@ -374,7 +374,7 @@ static void katan32_analysis_usage(const char* program, katan32_analysis_kind_t 
             "  --seed U64              Reproducible random-key seed.\n"
             "  --%s HEX32       Fixed side for a full spectrum.\n"
             "  --%s HEX32      %s\n"
-            "  --backend NAME          auto, cpu, openmp, or gpu for full-spectrum FWHT.\n"
+            "  --backend NAME          auto, cpu, openmp, or gpu for full-spectrum and pinned queries.\n"
             "  --threads N             OpenMP worker count (0 uses the runtime default).\n"
             "  --top N                 Results to print (default: 16).\n"
             "  --codebook              Precompute the needed 16 GiB codebook.\n"
@@ -493,6 +493,8 @@ static int katan32_analysis_parse(int argc,
 }
 
 static int katan32_analysis_write_csv(const char* path,
+                                      const katan32_analysis_options_t* options,
+                                      katan32_analysis_kind_t kind,
                                       const uint8_t* keys,
                                       const double* values,
                                       size_t count) {
@@ -501,6 +503,33 @@ static int katan32_analysis_write_csv(const char* path,
 
     if (file == NULL) {
         return 0;
+    }
+    if (kind == KATAN32_ANALYSIS_LINEAR) {
+        fprintf(file,
+                "# type=Linear rounds=%u start_round=%u input_mask=0x%08" PRIx32
+                " output_mask=0x%08" PRIx32 " key_mode=%s seed=0x%016" PRIx64
+                " keys=%zu backend=%s\n",
+                options->rounds,
+                options->start_round,
+                options->input_value,
+                options->output_value,
+                options->has_key_count ? "random_keys" : "single_key",
+                options->seed,
+                count,
+                fwht_backend_name(options->backend));
+    } else {
+        fprintf(file,
+                "# type=DL rounds=%u start_round=%u input_difference=0x%08" PRIx32
+                " output_mask=0x%08" PRIx32 " key_mode=%s seed=0x%016" PRIx64
+                " keys=%zu backend=%s\n",
+                options->rounds,
+                options->start_round,
+                options->input_value,
+                options->output_value,
+                options->has_key_count ? "random_keys" : "single_key",
+                options->seed,
+                count,
+                fwht_backend_name(options->backend));
     }
     fputs("key_index,key_hex,value\n", file);
     for (index = 0u; index < count; ++index) {
@@ -516,28 +545,91 @@ static int katan32_analysis_write_csv(const char* path,
 static int katan32_analysis_run_pinned(const katan32_analysis_options_t* options,
                                        katan32_analysis_kind_t kind) {
     const size_t key_count = options->has_key_count ? options->key_count : 1u;
+    const bool use_gpu = options->backend == FWHT_BACKEND_GPU ||
+        (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
     uint8_t* keys = NULL;
+    katan32_exact_key_t* schedules = NULL;
     double* values = NULL;
     uint64_t state = options->seed;
     double sum_squared = 0.0;
     size_t key_index;
 
     printf("KATAN32 exact %s pinned query\n", katan32_analysis_kind_name(kind));
-    printf("  start round: %u\n  rounds: %u\n  memory: O(1)\n", options->start_round, options->rounds);
+    printf("  start round: %u\n  rounds: %u\n  backend: %s\n  memory: O(keys)\n",
+           options->start_round,
+           options->rounds,
+           use_gpu ? "gpu" : fwht_backend_name(options->backend));
     if (options->dry_run) {
         return 0;
     }
-    if (options->csv_out != NULL || key_count > 1u) {
+    if (options->csv_out != NULL || key_count > 1u || use_gpu) {
         values = (double*)malloc(key_count * sizeof(*values));
         if (values == NULL) return 1;
     }
-    if (options->csv_out != NULL) {
+    if (options->csv_out != NULL || (use_gpu && (options->verbose || key_count == 1u))) {
         keys = (uint8_t*)malloc(key_count * KATAN32_EXACT_KEY_BYTES);
         if (keys == NULL) {
             free(values);
             return 1;
         }
     }
+
+    if (use_gpu) {
+        fwht_status_t status;
+
+        schedules = (katan32_exact_key_t*)malloc(key_count * sizeof(*schedules));
+        if (schedules == NULL) {
+            free(keys);
+            free(values);
+            return 1;
+        }
+        for (key_index = 0u; key_index < key_count; ++key_index) {
+            uint8_t key[KATAN32_EXACT_KEY_BYTES];
+
+            if (options->has_key) memcpy(key, options->key, sizeof(key));
+            else katan32_analysis_random_key(&state, key);
+            if (!katan32_exact_init_key(&schedules[key_index], key, options->start_round, options->rounds)) {
+                free(schedules);
+                free(keys);
+                free(values);
+                return 1;
+            }
+            if (keys != NULL) {
+                memcpy(keys + key_index * KATAN32_EXACT_KEY_BYTES,
+                       key,
+                       KATAN32_EXACT_KEY_BYTES);
+            }
+        }
+        status = kind == KATAN32_ANALYSIS_LINEAR
+            ? katan32_exact_gpu_pinned_linear_coefficients(schedules,
+                                                            key_count,
+                                                            options->input_value,
+                                                            options->output_value,
+                                                            values,
+                                                            0)
+            : katan32_exact_gpu_pinned_dl_coefficients(schedules,
+                                                        key_count,
+                                                        options->input_value,
+                                                        options->output_value,
+                                                        values,
+                                                        0);
+        if (status != FWHT_SUCCESS) {
+            fprintf(stderr, "Error: GPU pinned analysis failed: %s\n", fwht_error_string(status));
+            free(schedules);
+            free(keys);
+            free(values);
+            return 1;
+        }
+        for (key_index = 0u; key_index < key_count; ++key_index) {
+            char key_text[2u * KATAN32_EXACT_KEY_BYTES + 3u] = {0};
+
+            sum_squared += values[key_index] * values[key_index];
+            if (options->verbose || key_count == 1u) {
+                katan32_analysis_format_key(keys + key_index * KATAN32_EXACT_KEY_BYTES, key_text);
+                printf("  key[%zu]=%s value=%.17g\n", key_index, key_text, values[key_index]);
+            }
+        }
+    } else {
 
     for (key_index = 0u; key_index < key_count; ++key_index) {
         uint8_t key[KATAN32_EXACT_KEY_BYTES];
@@ -563,15 +655,19 @@ static int katan32_analysis_run_pinned(const katan32_analysis_options_t* options
             printf("  key[%zu]=%s value=%.17g\n", key_index, key_text, value);
         }
     }
+    }
     if (key_count > 1u) {
         printf("  rms=%.17g (over %zu keys)\n", sqrt(sum_squared / (double)key_count), key_count);
     }
-    if (options->csv_out != NULL && !katan32_analysis_write_csv(options->csv_out, keys, values, key_count)) {
+    if (options->csv_out != NULL &&
+        !katan32_analysis_write_csv(options->csv_out, options, kind, keys, values, key_count)) {
         fprintf(stderr, "Error: unable to write %s: %s\n", options->csv_out, strerror(errno));
+        free(schedules);
         free(keys);
         free(values);
         return 1;
     }
+    free(schedules);
     free(keys);
     free(values);
     return 0;

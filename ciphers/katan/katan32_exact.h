@@ -110,7 +110,23 @@ typedef struct {
     uint32_t mask;
     double value;
     double score;
+    double mean_abs;
+    double stddev_abs;
 } katan32_exact_top_entry_t;
+
+typedef struct {
+    uint32_t fixed_mask;
+    uint32_t free_mask;
+    uint8_t min_walsh_v2;
+    uint8_t keys_above_min_v2;
+} katan32_exact_aux_v2_entry_t;
+
+/* The device reduction stores a public entry plus a validity flag. */
+#define KATAN32_EXACT_GPU_AUX_REDUCTION_BLOCKS 65535u
+#define KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES 16u
+
+size_t katan32_exact_gpu_auxiliary_metadata_bytes(size_t selector_count);
+size_t katan32_exact_gpu_auxiliary_reduction_bytes(size_t v2_top_k);
 
 typedef struct katan32_exact_gpu_context katan32_exact_gpu_context_t;
 
@@ -138,6 +154,98 @@ fwht_status_t katan32_exact_gpu_dl_sweep_chunk_topk(
     size_t difference_count,
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t katan32_exact_gpu_linear_discovery_chunk_stable(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t katan32_exact_gpu_dl_discovery_chunk_stable(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t katan32_exact_gpu_linear_sweep_chunk_topk_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t katan32_exact_gpu_dl_sweep_chunk_topk_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t katan32_exact_gpu_linear_discovery_chunk_stable_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t katan32_exact_gpu_dl_discovery_chunk_stable_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t katan32_exact_gpu_pinned_linear_coefficients(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    int gpu_device);
+fwht_status_t katan32_exact_gpu_pinned_dl_coefficients(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    double* out_values,
+    int gpu_device);
 
 void katan32_exact_accumulate_squared_values(double* sum_squared,
                                              const double* values,

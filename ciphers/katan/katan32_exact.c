@@ -283,6 +283,28 @@ size_t katan32_exact_required_spectrum_bytes(void) {
     return domain_size * sizeof(double);
 }
 
+size_t katan32_exact_gpu_auxiliary_metadata_bytes(size_t selector_count) {
+    const size_t domain_size = katan32_exact_domain_size();
+    const size_t zero_words = (domain_size + 63u) / 64u;
+    const size_t bytes_per_selector = 2u * domain_size + zero_words * sizeof(uint64_t);
+
+    if (domain_size == 0u || selector_count > SIZE_MAX / bytes_per_selector) {
+        return 0u;
+    }
+    return selector_count * bytes_per_selector;
+}
+
+size_t katan32_exact_gpu_auxiliary_reduction_bytes(size_t v2_top_k) {
+    const size_t stage_bytes = (size_t)KATAN32_EXACT_GPU_AUX_REDUCTION_BLOCKS *
+        KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES;
+    const size_t result_bytes = KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES;
+
+    if (v2_top_k > (SIZE_MAX - stage_bytes - result_bytes) / sizeof(uint32_t)) {
+        return 0u;
+    }
+    return stage_bytes + result_bytes + v2_top_k * sizeof(uint32_t);
+}
+
 fwht_status_t katan32_exact_build_forward_codebook(const katan32_exact_key_t* schedule,
                                                     uint32_t* codebook,
                                                     size_t codebook_length) {
@@ -649,6 +671,53 @@ extern fwht_status_t fwht_katan32_gpu_dl_sweep_chunk_topk(
     size_t difference_count,
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_katan32_gpu_linear_discovery_chunk_stable(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_katan32_gpu_dl_discovery_chunk_stable(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_katan32_gpu_auxiliary_chunk(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* selectors,
+    size_t selector_count,
+    size_t top_k,
+    int differential_linear,
+    int primary_mode,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+extern fwht_status_t fwht_katan32_gpu_pinned_linear_coefficients(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    int gpu_device);
+extern fwht_status_t fwht_katan32_gpu_pinned_dl_coefficients(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    double* out_values,
+    int gpu_device);
 #endif
 
 fwht_status_t katan32_exact_gpu_build_forward_codebook(const katan32_exact_key_t* schedule,
@@ -762,6 +831,249 @@ fwht_status_t katan32_exact_gpu_dl_sweep_chunk_topk(
     (void)difference_count;
     (void)top_k;
     (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t katan32_exact_gpu_linear_discovery_chunk_stable(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_linear_discovery_chunk_stable(ctx,
+                                                           schedules,
+                                                           key_count,
+                                                           fixed_input_side,
+                                                           fixed_masks,
+                                                           mask_count,
+                                                           top_k,
+                                                           out_top_entries);
+#else
+    (void)ctx;
+    (void)schedules;
+    (void)key_count;
+    (void)fixed_input_side;
+    (void)fixed_masks;
+    (void)mask_count;
+    (void)top_k;
+    (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t katan32_exact_gpu_dl_discovery_chunk_stable(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_dl_discovery_chunk_stable(ctx,
+                                                       schedules,
+                                                       key_count,
+                                                       input_differences,
+                                                       difference_count,
+                                                       top_k,
+                                                       out_top_entries);
+#else
+    (void)ctx;
+    (void)schedules;
+    (void)key_count;
+    (void)input_differences;
+    (void)difference_count;
+    (void)top_k;
+    (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+static fwht_status_t katan32_exact_gpu_auxiliary_chunk(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* selectors,
+    size_t selector_count,
+    size_t top_k,
+    int differential_linear,
+    int primary_mode,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_auxiliary_chunk(ctx,
+                                             schedules,
+                                             key_count,
+                                             fixed_input_side,
+                                             selectors,
+                                             selector_count,
+                                             top_k,
+                                             differential_linear,
+                                             primary_mode,
+                                             out_top_entries,
+                                             out_zero_survivors,
+                                             zero_words_per_selector,
+                                             v2_top_k,
+                                             out_v2_entries,
+                                             out_v2_counts);
+#else
+    (void)ctx;
+    (void)schedules;
+    (void)key_count;
+    (void)fixed_input_side;
+    (void)selectors;
+    (void)selector_count;
+    (void)top_k;
+    (void)differential_linear;
+    (void)primary_mode;
+    (void)out_top_entries;
+    (void)out_zero_survivors;
+    (void)zero_words_per_selector;
+    (void)v2_top_k;
+    (void)out_v2_entries;
+    (void)out_v2_counts;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t katan32_exact_gpu_linear_sweep_chunk_topk_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts) {
+    return katan32_exact_gpu_auxiliary_chunk(ctx, schedules, key_count, fixed_input_side,
+                                              fixed_masks, mask_count, top_k, 0, 0,
+                                              out_top_entries, out_zero_survivors,
+                                              zero_words_per_selector, v2_top_k,
+                                              out_v2_entries, out_v2_counts);
+}
+
+fwht_status_t katan32_exact_gpu_dl_sweep_chunk_topk_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts) {
+    return katan32_exact_gpu_auxiliary_chunk(ctx, schedules, key_count, 0,
+                                              input_differences, difference_count, top_k, 1, 0,
+                                              out_top_entries, out_zero_survivors,
+                                              zero_words_per_selector, v2_top_k,
+                                              out_v2_entries, out_v2_counts);
+}
+
+fwht_status_t katan32_exact_gpu_linear_discovery_chunk_stable_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts) {
+    return katan32_exact_gpu_auxiliary_chunk(ctx, schedules, key_count, fixed_input_side,
+                                              fixed_masks, mask_count, top_k, 0, 1,
+                                              out_top_entries, out_zero_survivors,
+                                              zero_words_per_selector, v2_top_k,
+                                              out_v2_entries, out_v2_counts);
+}
+
+fwht_status_t katan32_exact_gpu_dl_discovery_chunk_stable_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts) {
+    return katan32_exact_gpu_auxiliary_chunk(ctx, schedules, key_count, 0,
+                                              input_differences, difference_count, top_k, 1, 1,
+                                              out_top_entries, out_zero_survivors,
+                                              zero_words_per_selector, v2_top_k,
+                                              out_v2_entries, out_v2_counts);
+}
+
+fwht_status_t katan32_exact_gpu_pinned_linear_coefficients(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_pinned_linear_coefficients(schedules,
+                                                        key_count,
+                                                        input_mask,
+                                                        output_mask,
+                                                        out_values,
+                                                        gpu_device);
+#else
+    (void)schedules;
+    (void)key_count;
+    (void)input_mask;
+    (void)output_mask;
+    (void)out_values;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t katan32_exact_gpu_pinned_dl_coefficients(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    double* out_values,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_pinned_dl_coefficients(schedules,
+                                                    key_count,
+                                                    input_difference,
+                                                    output_mask,
+                                                    out_values,
+                                                    gpu_device);
+#else
+    (void)schedules;
+    (void)key_count;
+    (void)input_difference;
+    (void)output_mask;
+    (void)out_values;
+    (void)gpu_device;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif
 }

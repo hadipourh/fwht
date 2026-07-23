@@ -130,6 +130,24 @@ KATAN32 sweep binaries use a dedicated device-resident path with `--backend gpu`
 - The DL histogram uses 64-bit atomic increments, so every derivative count remains exact. The FWHT and top-$k$ comparison are also integer-exact; only the final normalized values and RMS are represented as `double`.
 - GPU top-$k$ is limited to 64 entries. The GPU path always retains the codebook on device because the 528 fixed HW1/HW2 selectors amortize its construction; `--codebook` is therefore not needed for GPU runs.
 
+### KATAN32 Pinned Key Distributions
+
+The `katan32_linear` and `katan32_dl` commands evaluate one fixed linear or DL pair directly when both selectors are supplied. With `--backend gpu`, the pinned path uploads a batch of key schedules, evaluates one exact coefficient per key on the device, and returns only the per-key values. It does not allocate the 16 GiB codebook or a 32 GiB spectrum.
+
+Use `ciphers/katan/katan32_pinned_distribution.py` to select the largest nontrivial reported magnitude from a KATAN sweep CSV and create the plotting CSV:
+
+```sh
+python3 ciphers/katan/katan32_pinned_distribution.py \
+	--sweep-csv ciphers/katan/results/katan32_sr0_140r_dl_fixed_input_2keys_gpu.csv \
+	--num-keys 10000 \
+	--seed 0x123456789abcdef0 \
+	--backend gpu
+python3 tools/plot_pinned_distribution.py \
+	ciphers/katan/results/katan32_sr0_140r_dl_fixed_input_2keys_gpu_distribution_10000keys_seed_123456789abcdef0.csv
+```
+
+The CSV selector compares `abs_metric_pow2` across all rows and ignores the trivial zero DL output mask. Its source sweep values are rounded for presentation, so inspect close candidates manually when their reported exponents tie. Pinned evaluation is memory-light but still exact full-domain work: each sampled key requires $2^{32}$ KATAN encryptions for linear analysis and $2^{31}$ paired DL inputs, also totaling $2^{32}$ encryptions. Benchmark a small key batch on the target GPU before scheduling 10,000 keys.
+
 Exact formula:
 
 $$
