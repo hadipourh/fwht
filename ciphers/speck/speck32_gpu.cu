@@ -14,6 +14,7 @@
 
 #include <cuda_runtime.h>
 
+#include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -741,7 +742,7 @@ __global__ void speck32_topk_stage_kernel(const double* spectra,
     }
 
     for (unsigned int i = threadIdx.x; i < k; i += blockDim.x) {
-        top_scores[i] = direct_score ? -CUDART_INF : -1.0;
+        top_scores[i] = direct_score ? -DBL_MAX : -1.0;
         top_values[i] = 0.0;
         top_masks[i] = 0u;
     }
@@ -807,7 +808,7 @@ __global__ void speck32_topk_merge_kernel(const SpeckGpuCandidate* stage,
     }
 
     for (unsigned int i = threadIdx.x; i < k; i += blockDim.x) {
-        top_scores[i] = direct_score ? -CUDART_INF : -1.0;
+        top_scores[i] = direct_score ? -DBL_MAX : -1.0;
         top_values[i] = 0.0;
         top_masks[i] = 0u;
     }

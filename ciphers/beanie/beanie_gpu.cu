@@ -79,6 +79,8 @@ struct beanie_exact_gpu_context {
     bool codebook_inverse;
 };
 
+extern "C" void fwht_beanie_gpu_context_destroy(beanie_exact_gpu_context_t* ctx);
+
 namespace {
 
 constexpr unsigned int kBeanieCodebookThreads = 256u;
