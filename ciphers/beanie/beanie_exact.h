@@ -174,7 +174,28 @@ typedef struct {
     uint32_t mask;
     double value;
     double score;
+    double mean_abs;
+    double stddev_abs;
 } beanie_exact_top_entry_t;
+
+typedef struct {
+    uint32_t fixed_mask;
+    uint32_t free_mask;
+    uint8_t min_walsh_v2;
+    uint8_t keys_above_min_v2;
+} beanie_exact_aux_v2_entry_t;
+
+typedef enum {
+    BEANIE_EXACT_DISCOVERY_RMS = 0,
+    BEANIE_EXACT_DISCOVERY_STABLE = 1
+} beanie_exact_discovery_mode_t;
+
+/* The device reduction stores a public entry plus a validity flag. */
+#define BEANIE_EXACT_GPU_AUX_REDUCTION_BLOCKS 65535u
+#define BEANIE_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES 16u
+
+size_t beanie_exact_gpu_auxiliary_metadata_bytes(size_t selector_count);
+size_t beanie_exact_gpu_auxiliary_reduction_bytes(size_t v2_top_k);
 
 typedef struct beanie_exact_gpu_context beanie_exact_gpu_context_t;
 
@@ -204,6 +225,93 @@ fwht_status_t beanie_exact_gpu_dl_sweep_chunk_topk(beanie_exact_gpu_context_t* c
                                                     int use_codebook,
                                                     size_t top_k,
                                                     beanie_exact_top_entry_t* out_top_entries);
+
+fwht_status_t beanie_exact_gpu_linear_discovery_chunk_stable(beanie_exact_gpu_context_t* ctx,
+                                                              unsigned int rounds,
+                                                              const uint8_t* master_keys,
+                                                              size_t key_count,
+                                                              int fixed_input_side,
+                                                              const uint32_t* fixed_masks,
+                                                              size_t mask_count,
+                                                              int use_codebook,
+                                                              size_t top_k,
+                                                              beanie_exact_top_entry_t* out_top_entries);
+
+fwht_status_t beanie_exact_gpu_dl_discovery_chunk_stable(beanie_exact_gpu_context_t* ctx,
+                                                          unsigned int rounds,
+                                                          const uint8_t* master_keys,
+                                                          size_t key_count,
+                                                          const uint32_t* input_differences,
+                                                          size_t difference_count,
+                                                          int use_codebook,
+                                                          size_t top_k,
+                                                          beanie_exact_top_entry_t* out_top_entries);
+
+fwht_status_t beanie_exact_gpu_linear_sweep_chunk_topk_auxiliary(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint8_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    beanie_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t beanie_exact_gpu_dl_sweep_chunk_topk_auxiliary(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint8_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    beanie_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t beanie_exact_gpu_linear_discovery_chunk_stable_auxiliary(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint8_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    beanie_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t beanie_exact_gpu_dl_discovery_chunk_stable_auxiliary(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint8_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    beanie_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
 
 fwht_status_t beanie_exact_gpu_dl_pinned_coefficients(beanie_exact_gpu_context_t* ctx,
                                                        unsigned int rounds,

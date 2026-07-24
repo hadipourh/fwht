@@ -147,7 +147,7 @@ static void beanie_dl_sweep_print_usage(const char* program) {
             "  --chunk-size <n>       Fixed input differences to keep in memory at once. Default: auto.\n"
             "  --backend <name>       WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>          OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
-            "  --discovery-mode <m>   Key aggregation: rms or stable (default: rms). Requires --backend cpu/openmp.\n"
+            "  --discovery-mode <m>   Key aggregation: rms or stable (default: rms).\n"
             "  --codebook             Precompute one forward codebook per key and reuse it across the chunk.\n"
             "  --dry-run              Print the planned analysis and memory estimate, then exit.\n"
             "  --force                Execute after the memory warning.\n"
@@ -163,8 +163,8 @@ static void beanie_dl_sweep_print_usage(const char* program) {
             "  Stable ranks mean(abs(coefficient)) minus sample stddev; the zero output mask is\n"
             "  excluded from stable ranking and from the auxiliary CSVs because its differential-linear\n"
             "  coefficient is always 1.\n"
-            "  --discovery-mode stable and any auxiliary CSV request run on CPU/OpenMP only: the GPU\n"
-            "  sweep pipeline only supports the default rms aggregation.\n"
+            "  --discovery-mode stable and the auxiliary ZC/v2 CSVs are also GPU-accelerated;\n"
+            "  --backend auto picks the GPU pipeline whenever a device is available.\n"
             "  Requesting either auxiliary CSV writes both: an omitted path is derived as\n"
             "  <csv-output>_zc.csv or <csv-output>_v2_top.csv.\n"
             "\n"
@@ -600,6 +600,38 @@ static void beanie_dl_sweep_collect_auxiliary(
     }
 }
 
+static void beanie_dl_sweep_collect_gpu_zc(FILE* output,
+                                           const beanie_dl_sweep_options_t* options,
+                                           uint32_t input_difference,
+                                           const uint64_t* zero_survivors,
+                                           size_t spectrum_length) {
+    size_t output_mask;
+
+    for (output_mask = 1u; output_mask < spectrum_length; ++output_mask) {
+        if ((zero_survivors[output_mask >> 6u] & (UINT64_C(1) << (output_mask & 63u))) != 0u) {
+            beanie_dl_sweep_write_zc_entry(output, options, input_difference, (uint32_t)output_mask);
+        }
+    }
+}
+
+static void beanie_dl_sweep_collect_gpu_v2(const beanie_dl_sweep_options_t* options,
+                                           const beanie_exact_aux_v2_entry_t* gpu_entries,
+                                           size_t gpu_entry_count,
+                                           discovery_v2_entry_t* entries,
+                                           size_t* entry_count) {
+    size_t index;
+
+    for (index = 0u; index < gpu_entry_count; ++index) {
+        const discovery_v2_entry_t candidate = {
+            gpu_entries[index].fixed_mask,
+            gpu_entries[index].free_mask,
+            gpu_entries[index].min_walsh_v2,
+            gpu_entries[index].keys_above_min_v2
+        };
+        discovery_v2_insert_top(entries, entry_count, options->v2_top_k, candidate);
+    }
+}
+
 static int beanie_dl_sweep_parse_options(int argc,
                                           char** argv,
                                           beanie_dl_sweep_options_t* options) {
@@ -832,19 +864,6 @@ static int beanie_dl_sweep_parse_options(int argc,
                 "Error: U-shape mode does not support the GPU backend; pass --backend cpu or --backend openmp.\n");
         return -1;
     }
-    if ((options->discovery_mode == BEANIE_SWEEP_DISCOVERY_STABLE ||
-         options->zc_csv_output_path != NULL || options->v2_csv_output_path != NULL ||
-         options->v2_top_is_set) &&
-        (options->backend == FWHT_BACKEND_GPU ||
-         (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
-        /* The GPU sweep chunk entry point has no stable/ZC/v2 accumulation
-           kernels (unlike KATAN32's device-resident discovery pipeline), so
-           stable discovery and the auxiliary CSVs run on CPU/OpenMP only. */
-        fprintf(stderr,
-                "Error: --discovery-mode stable and auxiliary ZC/v2 output do not support the GPU"
-                " backend; pass --backend cpu or --backend openmp.\n");
-        return -1;
-    }
     if (options->discovery_mode == BEANIE_SWEEP_DISCOVERY_STABLE &&
         (!options->key_count_is_set || options->key_count < 2u)) {
         fprintf(stderr, "Error: --discovery-mode stable requires --num-keys of at least 2.\n");
@@ -870,6 +889,8 @@ int main(int argc, char** argv) {
     float* stable_mean_abs = NULL;
     float* stable_m2_abs = NULL;
     beanie_exact_top_entry_t* gpu_top_entries = NULL;
+    beanie_exact_aux_v2_entry_t* gpu_v2_entries = NULL;
+    size_t* gpu_v2_counts = NULL;
     beanie_sweep_top_entry_t* entries = NULL;
     FILE* output = NULL;
     FILE* zc_output = NULL;
@@ -993,9 +1014,6 @@ int main(int argc, char** argv) {
     total_bytes = (uint64_t)options.chunk_size * (uint64_t)selector_bytes
                 + (uint64_t)codebook_bytes + (use_auxiliary ? options.v2_top_k * sizeof(*v2_entries) : 0u);
     physical_memory_bytes = beanie_sweep_detect_physical_memory_bytes();
-    /* --discovery-mode stable and any auxiliary output are rejected together
-       with the GPU backend at parse time, so use_gpu_pipeline here always
-       implies plain (possibly RMS) discovery. */
     use_gpu_pipeline = (options.backend == FWHT_BACKEND_GPU) ||
         (options.backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
 
@@ -1093,12 +1111,47 @@ int main(int argc, char** argv) {
             return 1;
         }
 
+        if (use_auxiliary) {
+            zero_survivors = (uint64_t*)malloc(options.chunk_size * zero_words_per_selector *
+                                                sizeof(*zero_survivors));
+            v2_entries = (discovery_v2_entry_t*)malloc(options.v2_top_k * sizeof(*v2_entries));
+            gpu_v2_entries = (beanie_exact_aux_v2_entry_t*)malloc(
+                options.chunk_size * options.v2_top_k * sizeof(*gpu_v2_entries));
+            gpu_v2_counts = (size_t*)malloc(options.chunk_size * sizeof(*gpu_v2_counts));
+            temporary_zc_csv_output = beanie_sweep_temporary_output_path(options.zc_csv_output_path);
+            temporary_v2_csv_output = beanie_sweep_temporary_output_path(options.v2_csv_output_path);
+            if (zero_survivors == NULL || v2_entries == NULL || gpu_v2_entries == NULL ||
+                gpu_v2_counts == NULL || temporary_zc_csv_output == NULL ||
+                temporary_v2_csv_output == NULL ||
+                (zc_output = fopen(temporary_zc_csv_output, "w")) == NULL ||
+                (v2_output = fopen(temporary_v2_csv_output, "w")) == NULL) {
+                fprintf(stderr, "Error: unable to create GPU auxiliary output (%s).\n", strerror(errno));
+                if (zc_output != NULL) fclose(zc_output);
+                if (v2_output != NULL) fclose(v2_output);
+                if (temporary_zc_csv_output != NULL) remove(temporary_zc_csv_output);
+                if (temporary_v2_csv_output != NULL) remove(temporary_v2_csv_output);
+                free(temporary_v2_csv_output); free(temporary_zc_csv_output);
+                free(gpu_v2_counts); free(gpu_v2_entries); free(v2_entries); free(zero_survivors);
+                free(gpu_top_entries); free(master_keys); free(tweak_T2s); fclose(output);
+                free(input_differences);
+                return 1;
+            }
+            beanie_dl_sweep_write_aux_header(zc_output, &options, false);
+            beanie_dl_sweep_write_aux_header(v2_output, &options, true);
+        }
+
         gpu_ctx = beanie_exact_gpu_context_create(spectrum_length, options.chunk_size,
                                                    options.top_k, 0);
         if (gpu_ctx == NULL) {
             fprintf(stderr,
                     "Error: unable to create the BEANIE GPU context."
                     " Check CUDA availability and device memory.\n");
+            if (zc_output != NULL) fclose(zc_output);
+            if (v2_output != NULL) fclose(v2_output);
+            if (temporary_zc_csv_output != NULL) remove(temporary_zc_csv_output);
+            if (temporary_v2_csv_output != NULL) remove(temporary_v2_csv_output);
+            free(temporary_v2_csv_output); free(temporary_zc_csv_output);
+            free(gpu_v2_counts); free(gpu_v2_entries); free(v2_entries); free(zero_survivors);
             free(gpu_top_entries);
             fclose(output);
             free(master_keys);
@@ -1115,21 +1168,48 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[input-difference %zu-%zu/%zu]\n",
                     chunk_start + 1u, chunk_start + current_chunk, selector_count);
 
-            status = beanie_exact_gpu_dl_sweep_chunk_topk(
-                gpu_ctx,
-                options.rounds,
-                master_keys,
-                effective_key_count,
-                input_differences + chunk_start,
-                current_chunk,
-                options.use_codebook ? 1 : 0,
-                options.top_k,
-                gpu_top_entries);
+            if (use_auxiliary) {
+                status = use_stable
+                    ? beanie_exact_gpu_dl_discovery_chunk_stable_auxiliary(
+                          gpu_ctx, options.rounds, master_keys, effective_key_count,
+                          input_differences + chunk_start, current_chunk,
+                          options.use_codebook ? 1 : 0, options.top_k, gpu_top_entries,
+                          zero_survivors, zero_words_per_selector, options.v2_top_k,
+                          gpu_v2_entries, gpu_v2_counts)
+                    : beanie_exact_gpu_dl_sweep_chunk_topk_auxiliary(
+                          gpu_ctx, options.rounds, master_keys, effective_key_count,
+                          input_differences + chunk_start, current_chunk,
+                          options.use_codebook ? 1 : 0, options.top_k, gpu_top_entries,
+                          zero_survivors, zero_words_per_selector, options.v2_top_k,
+                          gpu_v2_entries, gpu_v2_counts);
+            } else if (use_stable) {
+                status = beanie_exact_gpu_dl_discovery_chunk_stable(
+                    gpu_ctx, options.rounds, master_keys, effective_key_count,
+                    input_differences + chunk_start, current_chunk,
+                    options.use_codebook ? 1 : 0, options.top_k, gpu_top_entries);
+            } else {
+                status = beanie_exact_gpu_dl_sweep_chunk_topk(
+                    gpu_ctx,
+                    options.rounds,
+                    master_keys,
+                    effective_key_count,
+                    input_differences + chunk_start,
+                    current_chunk,
+                    options.use_codebook ? 1 : 0,
+                    options.top_k,
+                    gpu_top_entries);
+            }
 
             if (status != FWHT_SUCCESS) {
                 fprintf(stderr, "Error: GPU differential-linear sweep failed: %s.\n",
                         fwht_error_string(status));
                 beanie_exact_gpu_context_destroy(gpu_ctx);
+                if (zc_output != NULL) fclose(zc_output);
+                if (v2_output != NULL) fclose(v2_output);
+                if (temporary_zc_csv_output != NULL) remove(temporary_zc_csv_output);
+                if (temporary_v2_csv_output != NULL) remove(temporary_v2_csv_output);
+                free(temporary_v2_csv_output); free(temporary_zc_csv_output);
+                free(gpu_v2_counts); free(gpu_v2_entries); free(v2_entries); free(zero_survivors);
                 free(gpu_top_entries);
                 fclose(output);
                 free(master_keys);
@@ -1141,9 +1221,48 @@ int main(int argc, char** argv) {
             beanie_dl_sweep_write_rows_from_top(output, &options,
                                                 input_differences + chunk_start,
                                                 gpu_top_entries, current_chunk);
+            if (use_auxiliary) {
+                size_t chunk_index;
+
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    beanie_dl_sweep_collect_gpu_zc(
+                        zc_output, &options, input_differences[chunk_start + chunk_index],
+                        zero_survivors + chunk_index * zero_words_per_selector, spectrum_length);
+                    beanie_dl_sweep_collect_gpu_v2(
+                        &options, gpu_v2_entries + chunk_index * options.v2_top_k,
+                        gpu_v2_counts[chunk_index], v2_entries, &v2_entry_count);
+                }
+            }
+        }
+
+        if (use_auxiliary) {
+            size_t rank;
+
+            for (rank = 0u; rank < v2_entry_count; ++rank) {
+                beanie_dl_sweep_write_v2_entry(v2_output, &options, v2_entries + rank, rank + 1u);
+            }
+            fclose(zc_output);
+            fclose(v2_output);
+            if (rename(temporary_zc_csv_output, options.zc_csv_output_path) != 0 ||
+                rename(temporary_v2_csv_output, options.v2_csv_output_path) != 0) {
+                fprintf(stderr, "Error: unable to finalize GPU auxiliary CSV output (%s).\n",
+                        strerror(errno));
+                free(temporary_v2_csv_output); free(temporary_zc_csv_output);
+                beanie_exact_gpu_context_destroy(gpu_ctx);
+                free(gpu_v2_counts); free(gpu_v2_entries); free(v2_entries); free(zero_survivors);
+                free(gpu_top_entries); free(master_keys); free(tweak_T2s); fclose(output);
+                free(input_differences);
+                return 1;
+            }
+            free(temporary_v2_csv_output);
+            free(temporary_zc_csv_output);
         }
 
         beanie_exact_gpu_context_destroy(gpu_ctx);
+        free(gpu_v2_counts);
+        free(gpu_v2_entries);
+        free(v2_entries);
+        free(zero_survivors);
         free(gpu_top_entries);
         fclose(output);
         free(master_keys);
