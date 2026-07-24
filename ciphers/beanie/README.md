@@ -169,6 +169,34 @@ Hamming-weight-1-or-2 mask/difference in one process, reusing key schedules
 and optional forward codebooks across selectors. Use `--help` on each binary
 for the full option list (CSV output, chunk size, GPU backend selection).
 
+## Discovery Modes And Auxiliary Outputs
+
+`build/beanie_linear_sweep` and `build/beanie_dl_sweep` accept `--discovery-mode rms|stable`.
+`rms` is the default and ranks the root mean square over discovery keys.
+`stable` ranks mean absolute correlation (or coefficient) minus its sample
+standard deviation. Stable mode requires at least two random keys. For the DL
+sweep, both stable ranking and the auxiliary outputs exclude the trivial zero
+output mask, whose differential-linear coefficient is always 1.
+
+Pass either `--zc-csv-output PATH` or `--v2-csv-output PATH` to enable the
+auxiliary exact-discovery outputs. The omitted path is derived from the primary
+CSV as `_zc.csv` or `_v2_top.csv`; `--v2-top N` controls the number of divisibility
+candidates retained. Each ZC row is zero for every tested key. Each `$v_2$` row
+reports the minimum 2-adic valuation of its nonzero raw Walsh numerators and
+the number of keys above that minimum; an all-zero pair is ZC-only.
+
+These outputs retain a packed ZC bitmap plus two one-byte valuation arrays per
+active selector, about 8.5 GiB at the full `2^32` domain, so they are opt-in.
+Auxiliary discovery supports at most 255 keys per run because the count-at-floor
+state is one byte.
+
+`--discovery-mode stable` and the auxiliary CSVs run on `--backend cpu` or
+`--backend openmp` only: the GPU sweep chunk entry points
+(`beanie_exact_gpu_linear_sweep_chunk_topk`/`_dl_sweep_chunk_topk`) have no
+device-side stable/ZC/v2 accumulation, unlike KATAN32's device-resident
+discovery pipeline. The default `rms` mode with no auxiliary CSVs still runs
+on the GPU exactly as before.
+
 ## Note
 
 The full exact linear and DL runs use a `2^32` double buffer, about 32 GiB for

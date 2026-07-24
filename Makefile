@@ -176,6 +176,8 @@ SIMON32_LINEAR_SRC = $(TOOLS_DIR)/simon32_linear.c
 SIMON32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/simon32_linear_sweep.c
 SIMON32_DL_SRC = $(TOOLS_DIR)/simon32_dl.c
 SIMON32_DL_SWEEP_SRC = $(TOOLS_DIR)/simon32_dl_sweep.c
+SIMON32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_simon32_sweep_csv
+SIMON32_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_simon32_sweep_csv.c
 BYTE2_CIPHER_DIR = ciphers/byte2
 BYTE2_TEST_BIN = $(BUILD_DIR)/test_byte2_exact
 BYTE2_LINEAR_BIN = $(BUILD_DIR)/byte2_linear
@@ -212,6 +214,8 @@ BEANIE_LINEAR_SRC = $(TOOLS_DIR)/beanie_linear.c
 BEANIE_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/beanie_linear_sweep.c
 BEANIE_DL_SRC = $(TOOLS_DIR)/beanie_dl.c
 BEANIE_DL_SWEEP_SRC = $(TOOLS_DIR)/beanie_dl_sweep.c
+BEANIE_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_beanie_sweep_csv
+BEANIE_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_beanie_sweep_csv.c
 
 # Source files (CPU)
 SRCS = $(wildcard $(SRC_DIR)/*.c)
@@ -312,7 +316,7 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep FORCE
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-simon32-sweep-csv test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -702,6 +706,12 @@ simon32-dl-sweep: directories lib
 	$(CC) $(CFLAGS) $(SIMON32_DL_SWEEP_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(SIMON32_DL_SWEEP_BIN) --help"
 
+test-simon32-sweep-csv: directories lib
+	@echo "Building Simon32 sweep CSV self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(SIMON32_SWEEP_CSV_TEST_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running Simon32 sweep CSV self-test..."
+	@$(SIMON32_SWEEP_CSV_TEST_BIN)
+
 test-byte2: directories lib
 	@echo "Building byte2 exact self-test..."
 	$(CC) $(CFLAGS) $(BYTE2_TEST_SRC) $(BYTE2_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE2_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -785,6 +795,12 @@ beanie-dl-sweep: directories lib
 	@echo "Building BEANIE differential-linear sweep backend..."
 	$(CC) $(CFLAGS) $(BEANIE_DL_SWEEP_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(BEANIE_DL_SWEEP_BIN) --help"
+
+test-beanie-sweep-csv: directories lib
+	@echo "Building BEANIE sweep CSV self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(BEANIE_SWEEP_CSV_TEST_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running BEANIE sweep CSV self-test..."
+	@$(BEANIE_SWEEP_CSV_TEST_BIN)
 
 # Build and run GPU callback tests
 test-gpu-callbacks: directories lib

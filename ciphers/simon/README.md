@@ -211,6 +211,28 @@ This uses the same random key sample for every fixed input difference in the swe
 
 - `simon32_5r_256keys_seed_0000000000001234_dl_fixed_input_differences_top5.csv`
 
+## Discovery Modes And Auxiliary Outputs
+
+`build/simon32_linear_sweep` and `build/simon32_dl_sweep` accept `--discovery-mode rms|stable`.
+`rms` is the default and ranks the root mean square over discovery keys.
+`stable` ranks mean absolute correlation minus its sample standard deviation.
+Stable mode requires at least two random keys.
+
+Pass either `--zc-csv-output PATH` or `--v2-csv-output PATH` to enable the
+auxiliary exact-discovery outputs. The omitted path is derived from the primary
+CSV as `_zc.csv` or `_v2_top.csv`; `--v2-top N` controls the number of divisibility
+candidates retained. Each ZC row is zero for every tested key. Each `$v_2$` row
+reports the minimum 2-adic valuation of its nonzero raw Walsh numerators and
+the number of keys above that minimum; an all-zero pair is ZC-only.
+
+These outputs retain a packed ZC bitmap plus two one-byte valuation arrays per
+active selector, about 8.5 GiB at the full `2^32` domain, so they are opt-in.
+Auxiliary discovery supports at most 255 keys per run because the count-at-floor
+state is one byte. Unlike Speck32/KATAN32, Simon32's `--backend gpu` only
+accelerates codebook construction (there is no on-device sweep/discovery
+pipeline yet), so discovery mode and the auxiliary outputs work the same way
+under every backend.
+
 ## GPU Backend Notes
 
 - `build/simon32_dl`, `build/simon32_linear_sweep`, and

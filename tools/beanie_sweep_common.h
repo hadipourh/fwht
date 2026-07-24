@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "../include/fwht.h"
+#include "discovery_zc_v2.h"
 
 #if defined(__APPLE__)
 #include <sys/sysctl.h>
@@ -27,7 +28,42 @@ typedef struct {
     uint32_t mask;
     double value;
     double score;
+    double mean_abs;
+    double stddev_abs;
 } beanie_sweep_top_entry_t;
+
+typedef enum {
+    BEANIE_SWEEP_DISCOVERY_RMS = 0,
+    BEANIE_SWEEP_DISCOVERY_STABLE = 1
+} beanie_sweep_discovery_mode_t;
+
+#define BEANIE_SWEEP_STABLE_SCALE 65536.0
+
+static int beanie_sweep_parse_discovery_mode(const char* text,
+                                             beanie_sweep_discovery_mode_t* out_mode) {
+    if (text == NULL || out_mode == NULL) {
+        return 0;
+    }
+    if (strcmp(text, "rms") == 0) {
+        *out_mode = BEANIE_SWEEP_DISCOVERY_RMS;
+        return 1;
+    }
+    if (strcmp(text, "stable") == 0) {
+        *out_mode = BEANIE_SWEEP_DISCOVERY_STABLE;
+        return 1;
+    }
+    return 0;
+}
+
+static const char* beanie_sweep_discovery_mode_name(beanie_sweep_discovery_mode_t mode) {
+    switch (mode) {
+        case BEANIE_SWEEP_DISCOVERY_STABLE:
+            return "stable";
+        case BEANIE_SWEEP_DISCOVERY_RMS:
+        default:
+            return "rms";
+    }
+}
 
 static int beanie_sweep_parse_backend(const char* text, fwht_backend_t* out_backend) {
     if (text == NULL || out_backend == NULL) {
@@ -219,6 +255,88 @@ static int beanie_sweep_prepare_random_seed(bool key_count_is_set,
     return 1;
 }
 
+static char* beanie_sweep_default_derived_csv_output(const char* csv_output,
+                                                      const char* suffix) {
+    const size_t output_length = strlen(csv_output);
+    const size_t suffix_length = strlen(suffix);
+    const size_t base_length = output_length >= 4u &&
+        strcmp(csv_output + output_length - 4u, ".csv") == 0
+        ? output_length - 4u
+        : output_length;
+    char* derived_output = (char*)malloc(base_length + suffix_length + 1u);
+
+    if (derived_output == NULL) {
+        return NULL;
+    }
+    memcpy(derived_output, csv_output, base_length);
+    memcpy(derived_output + base_length, suffix, suffix_length + 1u);
+    return derived_output;
+}
+
+static char* beanie_sweep_temporary_output_path(const char* output_path) {
+    const size_t output_length = strlen(output_path);
+    const size_t temporary_length = output_length + 6u + 3u * sizeof(long);
+    char* temporary_path = (char*)malloc(temporary_length);
+
+    if (temporary_path == NULL) {
+        return NULL;
+    }
+    snprintf(temporary_path, temporary_length, "%s.tmp.%ld", output_path, (long)getpid());
+    return temporary_path;
+}
+
+static int64_t beanie_sweep_recover_walsh_numerator(double raw_value) {
+    return raw_value == 0.0 ? 0 : (int64_t)llround(raw_value);
+}
+
+static void beanie_sweep_initialize_auxiliary(uint64_t* zero_survivors,
+                                               uint8_t* min_walsh_v2,
+                                               uint8_t* key_count_at_min_v2,
+                                               size_t spectrum_length) {
+    const size_t zero_word_count = (spectrum_length + 63u) / 64u;
+
+    memset(zero_survivors, 0xff, zero_word_count * sizeof(*zero_survivors));
+    memset(min_walsh_v2, DISCOVERY_V2_UNSEEN, spectrum_length * sizeof(*min_walsh_v2));
+    memset(key_count_at_min_v2, 0, spectrum_length * sizeof(*key_count_at_min_v2));
+}
+
+static void beanie_sweep_update_auxiliary(uint64_t* zero_survivors,
+                                           uint8_t* min_walsh_v2,
+                                           uint8_t* key_count_at_min_v2,
+                                           const double* raw_spectrum,
+                                           size_t spectrum_length) {
+    const size_t zero_word_count = (spectrum_length + 63u) / 64u;
+    long long word_index;
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (zero_word_count >= (size_t)(1u << 14))
+#endif
+    for (word_index = 0; word_index < (long long)zero_word_count; ++word_index) {
+        const size_t first_mask = (size_t)word_index * 64u;
+        const size_t end_mask = first_mask + 64u < spectrum_length
+            ? first_mask + 64u
+            : spectrum_length;
+        uint64_t survivors = zero_survivors[(size_t)word_index];
+        size_t mask_index;
+
+        for (mask_index = first_mask; mask_index < end_mask; ++mask_index) {
+            const int64_t walsh_numerator =
+                beanie_sweep_recover_walsh_numerator(raw_spectrum[mask_index]);
+
+            if (mask_index == 0u) {
+                continue;
+            }
+            discovery_v2_update(min_walsh_v2 + mask_index,
+                                key_count_at_min_v2 + mask_index,
+                                walsh_numerator);
+            if (walsh_numerator != 0) {
+                survivors &= ~(UINT64_C(1) << (mask_index & 63u));
+            }
+        }
+        zero_survivors[(size_t)word_index] = survivors;
+    }
+}
+
 static uint64_t beanie_sweep_detect_physical_memory_bytes(void) {
 #if defined(__APPLE__)
     uint64_t memory_bytes = 0u;
@@ -297,12 +415,10 @@ static void beanie_sweep_normalize_f64_contiguous(double* spectra,
     }
 }
 
-static fwht_status_t beanie_sweep_transform_chunk_f64(fwht_context_t* ctx,
-                                                       double* spectra,
-                                                       size_t spectrum_length,
-                                                       size_t batch_size) {
-    fwht_status_t status;
-
+static fwht_status_t beanie_sweep_transform_chunk_f64_raw(fwht_context_t* ctx,
+                                                           double* spectra,
+                                                           size_t spectrum_length,
+                                                           size_t batch_size) {
     if (spectra == NULL) {
         return FWHT_ERROR_NULL_POINTER;
     }
@@ -310,7 +426,18 @@ static fwht_status_t beanie_sweep_transform_chunk_f64(fwht_context_t* ctx,
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
-    status = fwht_batch_f64_contiguous(ctx, spectra, spectrum_length, (int)batch_size);
+    return fwht_batch_f64_contiguous(ctx, spectra, spectrum_length, (int)batch_size);
+}
+
+static fwht_status_t beanie_sweep_transform_chunk_f64(fwht_context_t* ctx,
+                                                       double* spectra,
+                                                       size_t spectrum_length,
+                                                       size_t batch_size) {
+    fwht_status_t status = beanie_sweep_transform_chunk_f64_raw(ctx,
+                                                                 spectra,
+                                                                 spectrum_length,
+                                                                 batch_size);
+
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -402,6 +529,103 @@ static void beanie_sweep_initialize_top_entries(beanie_sweep_top_entry_t* entrie
         entries[index].mask = 0u;
         entries[index].value = 0.0;
         entries[index].score = -1.0;
+        entries[index].mean_abs = 0.0;
+        entries[index].stddev_abs = 0.0;
+    }
+}
+
+static void beanie_sweep_accumulate_stable_abs(float* mean_abs,
+                                               float* m2_abs,
+                                               const double* raw_values,
+                                               size_t length,
+                                               size_t sample_count) {
+    const double normalization = 1.0 / 4294967296.0;
+    long long index;
+
+    if (mean_abs == NULL || m2_abs == NULL || raw_values == NULL || sample_count == 0u) {
+        return;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (length >= (size_t)(1u << 20))
+#endif
+    for (index = 0; index < (long long)length; ++index) {
+        const size_t value_index = (size_t)index;
+        const float scaled_abs = (float)(fabs(raw_values[value_index]) * normalization *
+                                         BEANIE_SWEEP_STABLE_SCALE);
+        const float previous_mean = mean_abs[value_index];
+        const float delta = scaled_abs - previous_mean;
+        const float next_mean = previous_mean + delta / (float)sample_count;
+
+        mean_abs[value_index] = next_mean;
+        m2_abs[value_index] += delta * (scaled_abs - next_mean);
+    }
+}
+
+static double beanie_sweep_stable_score(float mean_abs,
+                                       float m2_abs,
+                                       size_t key_count,
+                                       double* out_mean_abs,
+                                       double* out_stddev_abs) {
+    const double variance_scaled = (m2_abs > 0.0f && key_count > 1u)
+        ? (double)m2_abs / (double)(key_count - 1u)
+        : 0.0;
+
+    *out_mean_abs = (double)mean_abs / BEANIE_SWEEP_STABLE_SCALE;
+    *out_stddev_abs = sqrt(variance_scaled) / BEANIE_SWEEP_STABLE_SCALE;
+    return *out_mean_abs - *out_stddev_abs;
+}
+
+static void beanie_sweep_collect_stable_top_entries(const float* mean_abs,
+                                                    const float* m2_abs,
+                                                    size_t value_count,
+                                                    size_t first_index,
+                                                    size_t key_count,
+                                                    size_t top_k,
+                                                    beanie_sweep_top_entry_t* entries) {
+    size_t value_index;
+    size_t entry_index;
+
+    for (entry_index = 0u; entry_index < top_k; ++entry_index) {
+        entries[entry_index].mask = 0u;
+        entries[entry_index].value = 0.0;
+        entries[entry_index].score = -INFINITY;
+        entries[entry_index].mean_abs = 0.0;
+        entries[entry_index].stddev_abs = 0.0;
+    }
+    if (mean_abs == NULL || m2_abs == NULL || key_count < 2u) {
+        return;
+    }
+
+    for (value_index = first_index; value_index < value_count; ++value_index) {
+        beanie_sweep_top_entry_t candidate;
+        size_t insertion_index;
+
+        candidate.mask = (uint32_t)value_index;
+        candidate.score = beanie_sweep_stable_score(mean_abs[value_index],
+                                                    m2_abs[value_index],
+                                                    key_count,
+                                                    &candidate.mean_abs,
+                                                    &candidate.stddev_abs);
+        candidate.value = candidate.score;
+        if (candidate.score < entries[top_k - 1u].score ||
+            (candidate.score == entries[top_k - 1u].score &&
+             candidate.mask > entries[top_k - 1u].mask)) {
+            continue;
+        }
+
+        entries[top_k - 1u] = candidate;
+        insertion_index = top_k - 1u;
+        while (insertion_index > 0u &&
+               (entries[insertion_index].score > entries[insertion_index - 1u].score ||
+                (entries[insertion_index].score == entries[insertion_index - 1u].score &&
+                 entries[insertion_index].mask < entries[insertion_index - 1u].mask))) {
+            const beanie_sweep_top_entry_t temporary = entries[insertion_index - 1u];
+
+            entries[insertion_index - 1u] = entries[insertion_index];
+            entries[insertion_index] = temporary;
+            --insertion_index;
+        }
     }
 }
 
@@ -420,6 +644,7 @@ static void beanie_sweep_merge_top_entries(beanie_sweep_top_entry_t* dst,
 
 static void beanie_sweep_collect_top_entries(const double* values,
                                               size_t value_count,
+                                              size_t first_index,
                                               size_t top_k,
                                               beanie_sweep_top_entry_t* entries) {
     beanie_sweep_top_entry_t* local_entries = NULL;
@@ -445,7 +670,7 @@ static void beanie_sweep_collect_top_entries(const double* values,
                 size_t value_index;
 
                 #pragma omp for schedule(static)
-                for (value_index = 0u; value_index < value_count; ++value_index) {
+                for (value_index = first_index; value_index < value_count; ++value_index) {
                     beanie_sweep_insert_top_entry(thread_entries,
                                                    top_k,
                                                    (uint32_t)value_index,
@@ -461,7 +686,7 @@ static void beanie_sweep_collect_top_entries(const double* values,
 #endif
 
     if (local_entries == NULL) {
-        for (index = 0u; index < value_count; ++index) {
+        for (index = first_index; index < value_count; ++index) {
             beanie_sweep_insert_top_entry(entries, top_k, (uint32_t)index, values[index]);
         }
     }
