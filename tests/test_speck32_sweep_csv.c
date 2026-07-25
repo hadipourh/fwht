@@ -53,6 +53,40 @@ int main(void) {
     options.mode = SPECK32_LINEAR_SWEEP_FIXED_INPUT_MASK;
     options.top_k = 1u;
     options.v2_top_k = 2u;
+    options.selector_max_weight = 2u;
+    options.discovery_mode = SPECK32_SWEEP_DISCOVERY_STABLE;
+
+    {
+        char* argv[] = {
+            "speck32_linear_sweep", "--rounds", "6", "--num-keys", "6",
+            "--seed", "0x1234", "--fixed-side", "output", "--selector-weight", "1",
+            "--csv-output", "linear.csv", "--discovery-mode", "stable"
+        };
+        uint32_t selectors[SPECK32_EXACT_BLOCK_BITS];
+
+        if (speck32_linear_sweep_parse_options(
+                (int)(sizeof(argv) / sizeof(argv[0])), argv, &options) != 0 ||
+            options.selector_max_weight != 1u ||
+            speck32_linear_sweep_enumerate_selectors(options.selector_max_weight,
+                                                      selectors,
+                                                      SPECK32_EXACT_BLOCK_BITS) !=
+                SPECK32_EXACT_BLOCK_BITS ||
+            selectors[0] != UINT32_C(1) || selectors[31] != UINT32_C(0x80000000)) {
+            fputs("HW1 selector parsing mismatch\n", stderr);
+            fclose(output);
+            return 1;
+        }
+    }
+
+    memset(&options, 0, sizeof(options));
+    options.rounds = 7u;
+    options.key_count_is_set = true;
+    options.key_count = 2u;
+    options.seed = UINT64_C(0x1234);
+    options.mode = SPECK32_LINEAR_SWEEP_FIXED_INPUT_MASK;
+    options.top_k = 1u;
+    options.v2_top_k = 2u;
+    options.selector_max_weight = 2u;
     options.discovery_mode = SPECK32_SWEEP_DISCOVERY_STABLE;
 
 #ifndef USE_CUDA

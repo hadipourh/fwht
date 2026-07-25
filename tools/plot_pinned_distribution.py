@@ -193,10 +193,11 @@ def plot(csv_path, out_base=None, bins=45, kde=True):
             )
 
         for row in reader:
-            # print(row[value_column], float(row[value_column][3:-1]))
             try:
-                # values_list.append(float(row[value_column][2:]))
-                values_list.append(2 ** float(row[value_column][3:-1]))
+                if value_column == "value":
+                    values_list.append(float(row[value_column]))
+                else:
+                    values_list.append(2 ** float(row[value_column][3:-1]))
             except (ValueError, TypeError):
                 pass
     data = np.array(values_list, dtype=np.float64)

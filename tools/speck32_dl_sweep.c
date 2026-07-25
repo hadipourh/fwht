@@ -14,6 +14,7 @@ typedef struct {
     size_t top_k;
     size_t v2_top_k;
     size_t key_count;
+    unsigned int selector_max_weight;
     size_t requested_chunk_size;
     size_t chunk_size;
     fwht_backend_t backend;
@@ -43,6 +44,7 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "  --key <hex64>         One 64-bit master key in hexadecimal.\n"
             "  --num-keys <n>        Use n uniformly random 64-bit master keys and report RMS over keys.\n"
             "  --seed <u64>          Seed for the random master-key generator in multi-key mode.\n"
+            "  --selector-weight <w> Sweep input differences of weight 1 or 1-2 (default: 1-2).\n"
             "  --csv-output <path>   Output CSV file path.\n"
             "  --zc-csv-output <path>  Write all-key exact-zero coefficients to this CSV.\n"
             "  --v2-top <n>          Top 2-adic Walsh candidates to store (default: 256).\n"
@@ -59,7 +61,7 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "  --help                Show this message.\n"
             "\n"
             "Notes:\n"
-            "  This backend sweeps all Hamming-weight 1 and 2 input differences in one process.\n"
+            "  This backend sweeps all Hamming-weight 1 and 2 input differences by default; --selector-weight 1 selects only the 32 one-bit differences.\n"
             "  It keeps a small chunk of full 2^32 spectra resident so that one key schedule and one\n"
             "  optional forward codebook can be reused across multiple fixed input differences before\n"
             "  moving on.\n"
@@ -486,6 +488,7 @@ static int speck32_dl_sweep_parse_options(int argc,
     memset(options, 0, sizeof(*options));
     options->top_k = 5u;
     options->v2_top_k = 256u;
+    options->selector_max_weight = 2u;
     options->backend = FWHT_BACKEND_AUTO;
     options->discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
 
@@ -501,7 +504,6 @@ static int speck32_dl_sweep_parse_options(int argc,
                 fprintf(stderr, "Error: --rounds expects an integer in [1, 22].\n");
                 return -1;
             }
-            options->v2_top_is_set = true;
             continue;
         }
         if (strcmp(arg, "--key") == 0) {
@@ -528,6 +530,21 @@ static int speck32_dl_sweep_parse_options(int argc,
                 return -1;
             }
             options->seed_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--selector-weight") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --selector-weight expects 1 or 1-2.\n");
+                return -1;
+            }
+            if (strcmp(argv[index], "1") == 0) {
+                options->selector_max_weight = 1u;
+            } else if (strcmp(argv[index], "1-2") == 0) {
+                options->selector_max_weight = 2u;
+            } else {
+                fprintf(stderr, "Error: --selector-weight expects 1 or 1-2.\n");
+                return -1;
+            }
             continue;
         }
         if (strcmp(arg, "--csv-output") == 0) {
@@ -561,6 +578,7 @@ static int speck32_dl_sweep_parse_options(int argc,
                 fprintf(stderr, "Error: --v2-top expects a positive integer.\n");
                 return -1;
             }
+            options->v2_top_is_set = true;
             continue;
         }
         if (strcmp(arg, "--top") == 0) {
@@ -654,6 +672,23 @@ static int speck32_dl_sweep_parse_options(int argc,
         return -1;
     }
     return 0;
+}
+
+static size_t speck32_dl_sweep_enumerate_selectors(unsigned int max_weight,
+                                                    uint32_t* out_differences,
+                                                    size_t capacity) {
+    size_t selector_count = 0u;
+
+    if (max_weight == 1u) {
+        for (unsigned int bit = 0u; bit < SPECK32_EXACT_BLOCK_BITS; ++bit) {
+            if (out_differences != NULL && selector_count < capacity) {
+                out_differences[selector_count] = UINT32_C(1) << bit;
+            }
+            ++selector_count;
+        }
+        return selector_count;
+    }
+    return speck32_exact_enumerate_hamming_weight_one_two(out_differences, capacity);
 }
 
 int main(int argc, char** argv) {
@@ -758,7 +793,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    selector_count = speck32_exact_hamming_weight_one_two_count();
+    selector_count = options.selector_max_weight == 1u
+        ? SPECK32_EXACT_BLOCK_BITS
+        : speck32_exact_hamming_weight_one_two_count();
     spectrum_length = speck32_exact_domain_size();
     spectrum_bytes = speck32_exact_required_spectrum_bytes();
     effective_key_count = options.key_count_is_set ? options.key_count : 1u;
@@ -855,7 +892,9 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Error: unable to allocate the input-difference list (%s).\n", strerror(errno));
         return 1;
     }
-    if (speck32_exact_enumerate_hamming_weight_one_two(input_differences, selector_count) != selector_count) {
+    if (speck32_dl_sweep_enumerate_selectors(options.selector_max_weight,
+                                              input_differences,
+                                              selector_count) != selector_count) {
         fprintf(stderr, "Error: unable to enumerate the input differences.\n");
         free(input_differences);
         return 1;

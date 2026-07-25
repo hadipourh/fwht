@@ -207,6 +207,7 @@ def run_backend_sweep(
     unsafe_memory: bool,
     omp_threads: Optional[int],
     chunk_size: Optional[int],
+    v2_top: Optional[int],
 ) -> None:
     command = [
         str(binary_path),
@@ -226,6 +227,8 @@ def run_backend_sweep(
         command.append("--unsafe-memory")
     if chunk_size is not None:
         command.extend(["--chunk-size", str(chunk_size)])
+    if v2_top is not None:
+        command.extend(["--v2-top", str(v2_top)])
 
     try:
         completed = subprocess.run(
@@ -283,6 +286,12 @@ def build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--codebook", action="store_true", help="use the codebook mode")
     parser.add_argument(
+        "--v2-top",
+        type=int,
+        default=None,
+        help="enable all-key ZC and v2 CSVs; retain this many v2 finalists per sweep",
+    )
+    parser.add_argument(
         "--unsafe-memory",
         action="store_true",
         help="pass --unsafe-memory to the Simon tool",
@@ -310,6 +319,8 @@ def main() -> int:
         parser.error("rounds must be in [1, 32]")
     if args.top_k <= 0:
         parser.error("top-k must be positive")
+    if args.v2_top is not None and args.v2_top <= 0:
+        parser.error("v2-top must be positive")
     if args.chunk_size is not None and args.chunk_size <= 0:
         parser.error("chunk-size must be positive")
 
@@ -326,6 +337,8 @@ def main() -> int:
     use_shared_backend = sweep_binary_path.is_file()
     if not use_shared_backend and not binary_path.is_file():
         parser.error("missing build/simon32_dl or build/simon32_dl_sweep, run: make simon32-dl NO_CUDA=1")
+    if args.v2_top is not None and not use_shared_backend:
+        parser.error("--v2-top requires the shared build/simon32_dl_sweep backend")
 
     output_dir = args.output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -347,6 +360,7 @@ def main() -> int:
             unsafe_memory=args.unsafe_memory,
             omp_threads=args.omp_threads,
             chunk_size=args.chunk_size,
+            v2_top=args.v2_top,
         )
     else:
         fixed_differences = enumerate_hw_one_two()
