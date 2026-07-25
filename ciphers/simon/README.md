@@ -218,6 +218,10 @@ This uses the same random key sample for every fixed input difference in the swe
 `stable` ranks mean absolute correlation minus its sample standard deviation.
 Stable mode requires at least two random keys.
 
+The linear sweep also accepts `--selector-weight 1|1-2`. The default `1-2`
+sweeps all 528 Hamming-weight-one/two fixed masks; `1` restricts it to the 32
+Hamming-weight-one masks.
+
 Pass either `--zc-csv-output PATH` or `--v2-csv-output PATH` to enable the
 auxiliary exact-discovery outputs. The omitted path is derived from the primary
 CSV as `_zc.csv` or `_v2_top.csv`; `--v2-top N` controls the number of divisibility
