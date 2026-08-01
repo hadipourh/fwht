@@ -78,6 +78,52 @@ int main(void) {
         }
     }
 
+    {
+        char* argv[] = {
+            "simon32_linear_sweep", "--rounds", "11", "--key", "0x1918111009080100",
+            "--fixed-side", "input", "--zc-csv-output", "zc.csv"
+        };
+
+        if (simon32_linear_sweep_parse_options(
+                (int)(sizeof(argv) / sizeof(argv[0])), argv, &options) != 0 ||
+            options.csv_output_path != NULL || strcmp(options.zc_csv_output_path, "zc.csv") != 0 ||
+            options.v2_csv_output_path != NULL) {
+            fputs("ZC-only parsing mismatch\n", stderr);
+            fclose(output);
+            return 1;
+        }
+    }
+
+    {
+        char* argv[] = {
+            "simon32_linear_sweep", "--rounds", "11", "--key", "0x1918111009080100",
+            "--fixed-side", "input", "--v2-csv-output", "v2.csv", "--v2-top", "8"
+        };
+
+        if (simon32_linear_sweep_parse_options(
+                (int)(sizeof(argv) / sizeof(argv[0])), argv, &options) != 0 ||
+            options.csv_output_path != NULL || options.zc_csv_output_path != NULL ||
+            strcmp(options.v2_csv_output_path, "v2.csv") != 0 || options.v2_top_k != 8u) {
+            fputs("Walsh-v2-only parsing mismatch\n", stderr);
+            fclose(output);
+            return 1;
+        }
+    }
+
+    {
+        char* argv[] = {
+            "simon32_linear_sweep", "--rounds", "11", "--key", "0x1918111009080100",
+            "--fixed-side", "input", "--v2-top", "8"
+        };
+
+        if (simon32_linear_sweep_parse_options(
+                (int)(sizeof(argv) / sizeof(argv[0])), argv, &options) == 0) {
+            fputs("bare --v2-top was accepted\n", stderr);
+            fclose(output);
+            return 1;
+        }
+    }
+
     memset(&options, 0, sizeof(options));
     options.rounds = 7u;
     options.key_count_is_set = true;
@@ -97,13 +143,19 @@ int main(void) {
     }
     free(derived_output);
 
-    speck32_sweep_initialize_auxiliary(zero_survivors, min_walsh_v2, key_count_at_min_v2, 4u);
-    speck32_sweep_update_auxiliary(zero_survivors, min_walsh_v2, key_count_at_min_v2, raw_values, 4u);
+    speck32_sweep_initialize_discovery(zero_survivors, NULL, NULL, 4u);
+    speck32_sweep_update_discovery(zero_survivors, NULL, NULL, raw_values, 4u);
     if ((zero_survivors[0] & (UINT64_C(1) << 1u)) == 0u ||
-        (zero_survivors[0] & (UINT64_C(1) << 2u)) != 0u ||
-        min_walsh_v2[1] != DISCOVERY_V2_UNSEEN || min_walsh_v2[2] != 6u ||
+        (zero_survivors[0] & (UINT64_C(1) << 2u)) != 0u) {
+        fputs("ZC-only tracking mismatch\n", stderr);
+        fclose(output);
+        return 1;
+    }
+    speck32_sweep_initialize_discovery(NULL, min_walsh_v2, key_count_at_min_v2, 4u);
+    speck32_sweep_update_discovery(NULL, min_walsh_v2, key_count_at_min_v2, raw_values, 4u);
+    if (min_walsh_v2[1] != DISCOVERY_V2_UNSEEN || min_walsh_v2[2] != 6u ||
         min_walsh_v2[3] != 4u || key_count_at_min_v2[2] != 1u) {
-        fputs("raw auxiliary tracking mismatch\n", stderr);
+        fputs("Walsh-v2-only tracking mismatch\n", stderr);
         fclose(output);
         return 1;
     }

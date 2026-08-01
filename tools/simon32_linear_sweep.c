@@ -54,7 +54,7 @@ static const char* simon32_linear_sweep_key_mode_name(const simon32_linear_sweep
 static void simon32_linear_sweep_print_usage(const char* program) {
     fprintf(stderr,
             "Usage: %s --rounds <n> (--key <hex64> | --num-keys <n> [--seed <u64>]) \
---fixed-side <input|output> --csv-output <path> [options]\n"
+--fixed-side <input|output> [--csv-output <path> | --zc-csv-output <path> | --v2-csv-output <path>] [options]\n"
             "\n"
             "Options:\n"
             "  --rounds <n>          Number of Simon32 rounds (1-32).\n"
@@ -63,9 +63,9 @@ static void simon32_linear_sweep_print_usage(const char* program) {
             "  --seed <u64>          Seed for the random master-key generator in multi-key mode.\n"
             "  --fixed-side <side>   Sweep fixed masks on the input or output side.\n"
             "  --selector-weight <w> Sweep masks of weight 1 or 1-2 (default: 1-2).\n"
-            "  --csv-output <path>   Output CSV file path.\n"
+            "  --csv-output <path>   Write RMS/stable ranking results to this CSV.\n"
             "  --zc-csv-output <path>  Write all-key exact-zero correlations to this CSV.\n"
-            "  --v2-top <n>          Top 2-adic Walsh candidates to store (default: 256).\n"
+            "  --v2-top <n>          Enable and retain the top 2-adic Walsh candidates (default: 256).\n"
             "  --v2-csv-output <path>  Write top 2-adic Walsh candidates to this CSV.\n"
             "  --top <n>             Top results to store per fixed mask (default: 5).\n"
             "  --chunk-size <n>      Fixed masks to keep in memory at once. Default: auto.\n"
@@ -83,8 +83,8 @@ static void simon32_linear_sweep_print_usage(const char* program) {
             "  It keeps a small chunk of full 2^32 spectra resident so that one key schedule and one\n"
             "  optional codebook can be reused across multiple fixed masks before moving on.\n"
             "  Stable ranks mean(abs(correlation)) minus sample stddev.\n"
-            "  Requesting either auxiliary CSV writes both: an omitted path is derived as\n"
-            "  <csv-output>_zc.csv or <csv-output>_v2_top.csv.\n"
+            "  --csv-output enables ranking; ZC and 2-adic Walsh analysis are independent\n"
+            "  optional consumers and do not enable one another.\n"
             "\n"
             "Examples:\n"
             "  %s --rounds 5 --key 0x1918111009080100 --fixed-side output \
@@ -103,6 +103,9 @@ static void simon32_linear_sweep_print_plan(const simon32_linear_sweep_options_t
                                             size_t codebook_bytes,
                                             size_t auxiliary_bytes) {
     const uint64_t physical_memory_bytes = speck32_sweep_detect_physical_memory_bytes();
+    const bool use_ranking = options->csv_output_path != NULL;
+    const bool use_zc = options->zc_csv_output_path != NULL;
+    const bool use_walsh_v2 = options->v2_csv_output_path != NULL || options->v2_top_is_set;
     const uint64_t total_bytes = (uint64_t)options->chunk_size *
         ((uint64_t)spectrum_bytes + (uint64_t)accumulator_bytes) +
         (uint64_t)codebook_bytes + (uint64_t)auxiliary_bytes;
@@ -123,10 +126,13 @@ static void simon32_linear_sweep_print_plan(const simon32_linear_sweep_options_t
     } else {
         printf("  master keys: %zu uniformly random keys\n", options->key_count);
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
-        if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE) {
+        if (use_ranking && options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE) {
             printf("  aggregation: stable mean(abs(correlation)) minus sample stddev\n");
-        } else if (options->key_count > 1u) {
+        } else if (use_ranking && options->key_count > 1u) {
             printf("  aggregation: RMS over keys\n");
+            printf("  note: the same random key sample is reused for every fixed mask\n");
+        } else if (!use_ranking && options->key_count > 1u) {
+            printf("  key properties: exact intersection/minimum over the tested key sample\n");
             printf("  note: the same random key sample is reused for every fixed mask\n");
         }
     }
@@ -155,7 +161,11 @@ static void simon32_linear_sweep_print_plan(const simon32_linear_sweep_options_t
     if (auxiliary_bytes != 0u) {
         printf("  auxiliary tracking memory: %.2f GiB\n",
                speck32_sweep_bytes_to_gib(auxiliary_bytes));
+    }
+    if (use_zc) {
         printf("  zero-correlation CSV: %s\n", options->zc_csv_output_path);
+    }
+    if (use_walsh_v2) {
         printf("  2-adic CSV: %s (top %zu)\n", options->v2_csv_output_path, options->v2_top_k);
     }
     printf("  minimum working memory: %.2f GiB\n", speck32_sweep_bytes_to_gib(total_bytes));
@@ -166,8 +176,10 @@ static void simon32_linear_sweep_print_plan(const simon32_linear_sweep_options_t
             printf("  feasibility: exceeds detected physical memory\n");
         }
     }
-    printf("  top results per mask: %zu\n", options->top_k);
-    printf("  csv output: %s\n", options->csv_output_path);
+    if (use_ranking) {
+        printf("  top results per mask: %zu\n", options->top_k);
+        printf("  ranking CSV: %s\n", options->csv_output_path);
+    }
 }
 
 static fwht_status_t simon32_linear_sweep_fill_spectrum(const simon32_exact_key_t* schedule,
@@ -378,7 +390,7 @@ static void simon32_linear_sweep_collect_auxiliary(
     size_t free_mask;
 
     for (free_mask = 1u; free_mask < spectrum_length; ++free_mask) {
-        if (min_walsh_v2[free_mask] != DISCOVERY_V2_UNSEEN) {
+        if (min_walsh_v2 != NULL && min_walsh_v2[free_mask] != DISCOVERY_V2_UNSEEN) {
             const discovery_v2_entry_t candidate = {
                 fixed_mask,
                 (uint32_t)free_mask,
@@ -388,7 +400,8 @@ static void simon32_linear_sweep_collect_auxiliary(
 
             discovery_v2_insert_top(v2_entries, v2_entry_count, options->v2_top_k, candidate);
         }
-        if ((zero_survivors[free_mask >> 6u] & (UINT64_C(1) << (free_mask & 63u))) != 0u) {
+        if (zc_output != NULL && zero_survivors != NULL &&
+            (zero_survivors[free_mask >> 6u] & (UINT64_C(1) << (free_mask & 63u))) != 0u) {
             simon32_linear_sweep_write_zc_entry(zc_output, options, fixed_mask, (uint32_t)free_mask);
         }
     }
@@ -584,8 +597,14 @@ static int simon32_linear_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --fixed-side is required.\n");
         return -1;
     }
-    if (options->csv_output_path == NULL) {
-        fprintf(stderr, "Error: --csv-output is required.\n");
+    if (options->csv_output_path == NULL && options->v2_top_is_set &&
+        options->v2_csv_output_path == NULL) {
+        fprintf(stderr, "Error: --v2-top without --csv-output requires --v2-csv-output.\n");
+        return -1;
+    }
+    if (options->csv_output_path == NULL && options->zc_csv_output_path == NULL &&
+        options->v2_csv_output_path == NULL) {
+        fprintf(stderr, "Error: request ranking with --csv-output, ZC with --zc-csv-output, or Walsh-v2 with --v2-csv-output.\n");
         return -1;
     }
     if (!simon32_exact_rounds_supported(options->rounds)) {
@@ -600,7 +619,7 @@ static int simon32_linear_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --backend gpu requested but the GPU backend is unavailable.\n");
         return -1;
     }
-    if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE &&
+    if (options->csv_output_path != NULL && options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE &&
         (!options->key_count_is_set || options->key_count < 2u)) {
         fprintf(stderr, "Error: --discovery-mode stable requires --num-keys of at least 2.\n");
         return -1;
@@ -643,6 +662,275 @@ static size_t simon32_linear_sweep_enumerate_selectors(unsigned int max_weight,
         return selector_count;
     }
     return simon32_exact_enumerate_hamming_weight_one_two(out_masks, capacity);
+}
+
+static void simon32_linear_sweep_write_gpu_rows(
+    FILE* output,
+    const simon32_linear_sweep_options_t* options,
+    const uint32_t* fixed_masks,
+    const simon32_exact_top_entry_t* top_entries,
+    size_t chunk_size) {
+    const bool use_rms = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_RMS &&
+        options->key_count_is_set && options->key_count > 1u;
+    const bool use_stable = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE;
+    const char* metric_name = use_stable ? "mean_abs_minus_stddev" :
+        use_rms ? "rms" : "correlation";
+    const char* fixed_side = simon32_linear_sweep_fixed_side_name(options->mode);
+    char key_hex[32] = "";
+    char key_count[32] = "";
+    char seed_hex[32] = "";
+
+    if (options->key_is_set) {
+        snprintf(key_hex, sizeof(key_hex), "0x%016" PRIx64, options->key);
+    } else {
+        snprintf(key_count, sizeof(key_count), "%zu", options->key_count);
+        snprintf(seed_hex, sizeof(seed_hex), "0x%016" PRIx64, options->seed);
+    }
+    for (size_t chunk_index = 0u; chunk_index < chunk_size; ++chunk_index) {
+        const simon32_exact_top_entry_t* entries = top_entries + chunk_index * options->top_k;
+
+        for (size_t rank = 0u; rank < options->top_k && entries[rank].score >= 0.0; ++rank) {
+            char metric[64];
+            char absolute[64];
+            char mean_absolute[64] = "";
+            char stddev_absolute[64] = "";
+
+            speck32_sweep_format_abs_power_of_two(entries[rank].value, absolute, sizeof(absolute));
+            if (use_rms) {
+                strncpy(metric, absolute, sizeof(metric));
+                metric[sizeof(metric) - 1u] = '\0';
+            } else {
+                speck32_sweep_format_signed_power_of_two(entries[rank].value, metric, sizeof(metric));
+            }
+            if (use_stable) {
+                speck32_sweep_format_abs_power_of_two(entries[rank].mean_abs,
+                                                       mean_absolute,
+                                                       sizeof(mean_absolute));
+                speck32_sweep_format_abs_power_of_two(entries[rank].stddev_abs,
+                                                       stddev_absolute,
+                                                       sizeof(stddev_absolute));
+                fprintf(output,
+                        "%u,%s,%s,%s,%s,%s,%zu,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%s,%s\n",
+                        options->rounds, simon32_linear_sweep_key_mode_name(options), key_hex,
+                        key_count, seed_hex, speck32_sweep_discovery_mode_name(options->discovery_mode),
+                        options->key_count, fixed_side, fixed_masks[chunk_index],
+                        simon32_exact_hamming_weight(fixed_masks[chunk_index]), rank + 1u,
+                        entries[rank].mask, metric_name, metric, absolute,
+                        mean_absolute, stddev_absolute);
+            } else {
+                fprintf(output,
+                        "%u,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s\n",
+                        options->rounds, simon32_linear_sweep_key_mode_name(options), key_hex,
+                        key_count, seed_hex, fixed_side, fixed_masks[chunk_index],
+                        simon32_exact_hamming_weight(fixed_masks[chunk_index]), rank + 1u,
+                        entries[rank].mask, metric_name, metric, absolute);
+            }
+        }
+    }
+}
+
+static void simon32_linear_sweep_collect_gpu_zc(
+    FILE* output,
+    const simon32_linear_sweep_options_t* options,
+    uint32_t fixed_mask,
+    const uint64_t* zero_survivors,
+    size_t spectrum_length) {
+    for (size_t free_mask = 1u; free_mask < spectrum_length; ++free_mask) {
+        if ((zero_survivors[free_mask >> 6u] &
+             (UINT64_C(1) << (free_mask & 63u))) != 0u) {
+            simon32_linear_sweep_write_zc_entry(output, options, fixed_mask,
+                                                 (uint32_t)free_mask);
+        }
+    }
+}
+
+static void simon32_linear_sweep_collect_gpu_v2(
+    const simon32_linear_sweep_options_t* options,
+    size_t key_count,
+    const simon32_exact_v2_entry_t* gpu_entries,
+    discovery_v2_entry_t* entries,
+    size_t* entry_count) {
+    for (size_t index = 0u; index < options->v2_top_k; ++index) {
+        if (gpu_entries[index].min_walsh_v2 != UINT8_MAX) {
+            const discovery_v2_entry_t candidate = {
+                gpu_entries[index].fixed_mask,
+                gpu_entries[index].free_mask,
+                gpu_entries[index].min_walsh_v2,
+                (uint8_t)(key_count - gpu_entries[index].key_count_at_min_v2)
+            };
+
+            discovery_v2_insert_top(entries, entry_count, options->v2_top_k, candidate);
+        }
+    }
+}
+
+static int simon32_linear_sweep_run_gpu(const simon32_linear_sweep_options_t* options,
+                                        const uint32_t* fixed_masks,
+                                        size_t selector_count,
+                                        size_t spectrum_length,
+                                        size_t key_count,
+                                        bool use_ranking,
+                                        bool use_zc,
+                                        bool use_walsh_v2) {
+    simon32_exact_gpu_context_t* gpu_context = NULL;
+    simon32_exact_top_entry_t* top_entries = NULL;
+    simon32_exact_v2_entry_t* gpu_v2_entries = NULL;
+    discovery_v2_entry_t* v2_entries = NULL;
+    uint64_t* master_keys = NULL;
+    uint64_t* zero_survivors = NULL;
+    FILE* output = NULL;
+    FILE* zc_output = NULL;
+    FILE* v2_output = NULL;
+    char* temporary_zc_output = NULL;
+    char* temporary_v2_output = NULL;
+    uint64_t random_state = options->seed;
+    const size_t zero_words_per_selector = (spectrum_length + 63u) / 64u;
+    size_t v2_entry_count = 0u;
+    int result = 1;
+
+    output = use_ranking ? fopen(options->csv_output_path, "w") : tmpfile();
+    if (output == NULL) {
+        fprintf(stderr, "Error: unable to open ranking output (%s).\n", strerror(errno));
+        return 1;
+    }
+    if (use_ranking) {
+        simon32_linear_sweep_write_csv_header(output, options);
+    }
+    master_keys = (uint64_t*)malloc(key_count * sizeof(*master_keys));
+    top_entries = (simon32_exact_top_entry_t*)malloc(options->chunk_size * options->top_k * sizeof(*top_entries));
+    if (use_zc) {
+        zero_survivors = (uint64_t*)malloc(options->chunk_size * zero_words_per_selector *
+                                            sizeof(*zero_survivors));
+    }
+    if (use_walsh_v2) {
+        gpu_v2_entries = (simon32_exact_v2_entry_t*)malloc(options->v2_top_k *
+                                                            sizeof(*gpu_v2_entries));
+        v2_entries = (discovery_v2_entry_t*)malloc(options->v2_top_k * sizeof(*v2_entries));
+    }
+    if (master_keys == NULL || top_entries == NULL ||
+        (use_zc && zero_survivors == NULL) ||
+        (use_walsh_v2 && (gpu_v2_entries == NULL || v2_entries == NULL))) {
+        fputs("Error: unable to allocate GPU sweep control state.\n", stderr);
+        goto cleanup;
+    }
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        master_keys[key_index] = options->key_is_set ? options->key :
+            speck32_sweep_splitmix64_next(&random_state);
+    }
+    if (use_zc) {
+        temporary_zc_output = speck32_sweep_temporary_output_path(options->zc_csv_output_path);
+        if (temporary_zc_output == NULL || (zc_output = fopen(temporary_zc_output, "w")) == NULL) {
+            fprintf(stderr, "Error: unable to create ZC CSV output (%s).\n", strerror(errno));
+            goto cleanup;
+        }
+        simon32_linear_sweep_write_aux_header(zc_output, options, false);
+    }
+    if (use_walsh_v2) {
+        temporary_v2_output = speck32_sweep_temporary_output_path(options->v2_csv_output_path);
+        if (temporary_v2_output == NULL || (v2_output = fopen(temporary_v2_output, "w")) == NULL) {
+            fprintf(stderr, "Error: unable to create Walsh-v2 CSV output (%s).\n", strerror(errno));
+            goto cleanup;
+        }
+        simon32_linear_sweep_write_aux_header(v2_output, options, true);
+    }
+    gpu_context = simon32_exact_gpu_context_create(spectrum_length,
+                                                    options->chunk_size,
+                                                    options->top_k,
+                                                    0);
+    if (gpu_context == NULL) {
+        fputs("Error: unable to create the SIMON GPU sweep context.\n", stderr);
+        goto cleanup;
+    }
+    for (size_t chunk_start = 0u; chunk_start < selector_count; chunk_start += options->chunk_size) {
+        const size_t current_chunk = selector_count - chunk_start < options->chunk_size
+            ? selector_count - chunk_start : options->chunk_size;
+        fwht_status_t status;
+
+        fprintf(stderr, "[%s %zu-%zu/%zu]\n",
+                simon32_linear_sweep_fixed_side_name(options->mode), chunk_start + 1u,
+                chunk_start + current_chunk, selector_count);
+        if (use_zc || use_walsh_v2) {
+            status = simon32_exact_gpu_linear_sweep_chunk_aux(
+                gpu_context, options->rounds, master_keys, key_count,
+                options->mode == SIMON32_LINEAR_SWEEP_FIXED_INPUT_MASK,
+                fixed_masks + chunk_start, current_chunk, options->use_codebook,
+                (simon32_exact_discovery_mode_t)options->discovery_mode, options->top_k,
+                top_entries, zero_survivors, zero_words_per_selector,
+                options->v2_top_k, gpu_v2_entries);
+            if (status == FWHT_SUCCESS) {
+                if (use_zc) {
+                    for (size_t chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                        simon32_linear_sweep_collect_gpu_zc(
+                            zc_output, options, fixed_masks[chunk_start + chunk_index],
+                            zero_survivors + chunk_index * zero_words_per_selector, spectrum_length);
+                    }
+                }
+                if (use_walsh_v2) {
+                    simon32_linear_sweep_collect_gpu_v2(options, key_count, gpu_v2_entries,
+                                                        v2_entries, &v2_entry_count);
+                }
+            }
+        } else if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE) {
+            status = simon32_exact_gpu_linear_discovery_chunk_stable(
+                gpu_context, options->rounds, master_keys, key_count,
+                options->mode == SIMON32_LINEAR_SWEEP_FIXED_INPUT_MASK,
+                fixed_masks + chunk_start, current_chunk, options->use_codebook,
+                options->top_k, top_entries);
+        } else {
+            status = simon32_exact_gpu_linear_sweep_chunk_topk(
+                gpu_context, options->rounds, master_keys, key_count,
+                options->mode == SIMON32_LINEAR_SWEEP_FIXED_INPUT_MASK,
+                fixed_masks + chunk_start, current_chunk, options->use_codebook,
+                options->top_k, top_entries);
+        }
+
+        if (status != FWHT_SUCCESS) {
+            fprintf(stderr, "Error: GPU linear sweep failed: %s.\n", fwht_error_string(status));
+            goto cleanup;
+        }
+        if (use_ranking) {
+            simon32_linear_sweep_write_gpu_rows(output, options, fixed_masks + chunk_start,
+                                                 top_entries, current_chunk);
+        }
+    }
+    if (use_walsh_v2) {
+        for (size_t rank = 0u; rank < v2_entry_count; ++rank) {
+            simon32_linear_sweep_write_v2_entry(v2_output, options, v2_entries + rank, rank + 1u);
+        }
+    }
+    if (zc_output != NULL) {
+        fclose(zc_output);
+        zc_output = NULL;
+        if (rename(temporary_zc_output, options->zc_csv_output_path) != 0) {
+            fprintf(stderr, "Error: unable to finalize ZC CSV output (%s).\n", strerror(errno));
+            goto cleanup;
+        }
+    }
+    if (v2_output != NULL) {
+        fclose(v2_output);
+        v2_output = NULL;
+        if (rename(temporary_v2_output, options->v2_csv_output_path) != 0) {
+            fprintf(stderr, "Error: unable to finalize Walsh-v2 CSV output (%s).\n", strerror(errno));
+            goto cleanup;
+        }
+    }
+    result = 0;
+
+cleanup:
+    if (gpu_context != NULL) simon32_exact_gpu_context_destroy(gpu_context);
+    if (zc_output != NULL) fclose(zc_output);
+    if (v2_output != NULL) fclose(v2_output);
+    if (temporary_zc_output != NULL && result != 0) remove(temporary_zc_output);
+    if (temporary_v2_output != NULL && result != 0) remove(temporary_v2_output);
+    free(temporary_v2_output);
+    free(temporary_zc_output);
+    free(v2_entries);
+    free(gpu_v2_entries);
+    free(zero_survivors);
+    free(top_entries);
+    free(master_keys);
+    fclose(output);
+    return result;
 }
 
 int main(int argc, char** argv) {
@@ -688,7 +976,12 @@ int main(int argc, char** argv) {
     bool use_rms;
     bool use_stable;
     bool use_multi_key_aggregation;
-    bool use_auxiliary;
+    bool use_multi_key_processing;
+    bool use_ranking;
+    bool use_zc;
+    bool use_walsh_v2;
+    bool use_discovery;
+    bool use_gpu_pipeline;
 
     parse_status = simon32_linear_sweep_parse_options(argc, argv, &options);
     if (parse_status > 0) {
@@ -706,41 +999,33 @@ int main(int argc, char** argv) {
         options.seed_is_set = true;
     }
 
-    use_auxiliary = options.zc_csv_output_path != NULL || options.v2_csv_output_path != NULL ||
-        options.v2_top_is_set;
-    if (use_auxiliary) {
-        if (options.zc_csv_output_path == NULL) {
-            default_zc_csv_output = speck32_sweep_default_derived_csv_output(options.csv_output_path,
-                                                                               "_zc.csv");
-            if (default_zc_csv_output == NULL) {
-                return 1;
-            }
-            options.zc_csv_output_path = default_zc_csv_output;
-        }
+    use_ranking = options.csv_output_path != NULL;
+    use_zc = options.zc_csv_output_path != NULL;
+    use_walsh_v2 = options.v2_csv_output_path != NULL || options.v2_top_is_set;
+    use_discovery = use_zc || use_walsh_v2;
+    use_gpu_pipeline = options.backend == FWHT_BACKEND_GPU ||
+        (options.backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
+    if (use_walsh_v2) {
         if (options.v2_csv_output_path == NULL) {
             default_v2_csv_output = speck32_sweep_default_derived_csv_output(options.csv_output_path,
                                                                                "_v2_top.csv");
             if (default_v2_csv_output == NULL) {
-                free(default_zc_csv_output);
                 return 1;
             }
             options.v2_csv_output_path = default_v2_csv_output;
         }
-        if (strcmp(options.csv_output_path, options.zc_csv_output_path) == 0 ||
-            strcmp(options.csv_output_path, options.v2_csv_output_path) == 0 ||
-            strcmp(options.zc_csv_output_path, options.v2_csv_output_path) == 0) {
-            fputs("Error: --csv-output, --zc-csv-output, and --v2-csv-output must name different files.\n",
-                  stderr);
-            free(default_v2_csv_output);
-            free(default_zc_csv_output);
-            return 1;
-        }
-        if (options.key_count_is_set && options.key_count > UINT8_MAX) {
-            fputs("Error: auxiliary ZC/v2 output supports at most 255 tested keys.\n", stderr);
-            free(default_v2_csv_output);
-            free(default_zc_csv_output);
-            return 1;
-        }
+    }
+    if ((use_ranking && use_zc && strcmp(options.csv_output_path, options.zc_csv_output_path) == 0) ||
+        (use_ranking && use_walsh_v2 && strcmp(options.csv_output_path, options.v2_csv_output_path) == 0) ||
+        (use_zc && use_walsh_v2 && strcmp(options.zc_csv_output_path, options.v2_csv_output_path) == 0)) {
+        fputs("Error: requested CSV outputs must name different files.\n", stderr);
+        free(default_v2_csv_output);
+        return 1;
+    }
+    if (use_walsh_v2 && options.key_count_is_set && options.key_count > UINT8_MAX) {
+        fputs("Error: Walsh-v2 output supports at most 255 tested keys.\n", stderr);
+        free(default_v2_csv_output);
+        return 1;
     }
 
     selector_count = options.selector_max_weight == 1u
@@ -749,22 +1034,27 @@ int main(int argc, char** argv) {
     spectrum_length = simon32_exact_domain_size();
     spectrum_bytes = simon32_exact_required_spectrum_bytes();
     effective_key_count = options.key_count_is_set ? options.key_count : 1u;
-    use_stable = options.discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE;
-    use_rms = options.discovery_mode == SPECK32_SWEEP_DISCOVERY_RMS && effective_key_count > 1u;
+    use_stable = use_ranking && options.discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE;
+    use_rms = use_ranking && options.discovery_mode == SPECK32_SWEEP_DISCOVERY_RMS &&
+        effective_key_count > 1u;
     use_multi_key_aggregation = use_rms || use_stable;
+    use_multi_key_processing = effective_key_count > 1u;
     accumulator_bytes = use_multi_key_aggregation ? spectrum_bytes : 0u;
     zero_words_per_selector = (spectrum_length + 63u) / 64u;
-    if (use_auxiliary) {
-        if (zero_words_per_selector > SIZE_MAX / sizeof(*zero_survivors) ||
-            spectrum_length > SIZE_MAX / (2u * sizeof(*min_walsh_v2)) ||
-            options.v2_top_k > SIZE_MAX / sizeof(*v2_entries)) {
+    if (use_discovery) {
+        if ((use_zc && zero_words_per_selector > SIZE_MAX / sizeof(*zero_survivors)) ||
+            (use_walsh_v2 && (spectrum_length > SIZE_MAX / (2u * sizeof(*min_walsh_v2)) ||
+                              options.v2_top_k > SIZE_MAX / sizeof(*v2_entries)))) {
             fputs("Error: auxiliary discovery memory calculation overflowed.\n", stderr);
             free(default_v2_csv_output);
-            free(default_zc_csv_output);
             return 1;
         }
-        auxiliary_per_selector_bytes = zero_words_per_selector * sizeof(*zero_survivors) +
-            2u * spectrum_length * sizeof(*min_walsh_v2);
+        if (use_zc) {
+            auxiliary_per_selector_bytes += zero_words_per_selector * sizeof(*zero_survivors);
+        }
+        if (use_walsh_v2) {
+            auxiliary_per_selector_bytes += 2u * spectrum_length * sizeof(*min_walsh_v2);
+        }
     }
     selector_bytes = spectrum_bytes + accumulator_bytes + auxiliary_per_selector_bytes;
     codebook_bytes = options.use_codebook ? simon32_exact_required_codebook_bytes() : 0u;
@@ -772,7 +1062,7 @@ int main(int argc, char** argv) {
         ? options.requested_chunk_size
         : speck32_sweep_choose_auto_chunk_size(selector_count,
                                                selector_bytes,
-                                               codebook_bytes + (use_auxiliary
+                                               codebook_bytes + (use_walsh_v2
                                                                      ? options.v2_top_k * sizeof(*v2_entries)
                                                                      : 0u),
                                                SIMON32_LINEAR_SWEEP_AUTO_CHUNK_CAP);
@@ -785,13 +1075,18 @@ int main(int argc, char** argv) {
     if (options.chunk_size > selector_count) {
         options.chunk_size = selector_count;
     }
+    if (use_gpu_pipeline && options.use_codebook && options.chunk_size == 1u) {
+        fputs("Note: disabling --codebook for a GPU chunk of one selector; it cannot be reused.\n", stderr);
+        options.use_codebook = false;
+        codebook_bytes = 0u;
+    }
 
-    auxiliary_bytes = use_auxiliary
+    auxiliary_bytes = use_discovery
         ? options.chunk_size * auxiliary_per_selector_bytes +
-            options.v2_top_k * sizeof(*v2_entries)
+            (use_walsh_v2 ? options.v2_top_k * sizeof(*v2_entries) : 0u)
         : 0u;
     total_bytes = (uint64_t)options.chunk_size * (uint64_t)selector_bytes +
-        (uint64_t)codebook_bytes + (use_auxiliary ? options.v2_top_k * sizeof(*v2_entries) : 0u);
+        (uint64_t)codebook_bytes + (use_walsh_v2 ? options.v2_top_k * sizeof(*v2_entries) : 0u);
     physical_memory_bytes = speck32_sweep_detect_physical_memory_bytes();
 
     simon32_linear_sweep_print_plan(&options,
@@ -810,7 +1105,7 @@ int main(int argc, char** argv) {
                 "Refusing to run without --force because the exact Simon32 linear sweep needs huge buffers.\n");
         return 2;
     }
-    if (physical_memory_bytes != 0u &&
+    if (!use_gpu_pipeline && physical_memory_bytes != 0u &&
         total_bytes > physical_memory_bytes &&
         !options.unsafe_memory) {
         fprintf(stderr,
@@ -832,6 +1127,20 @@ int main(int argc, char** argv) {
         fprintf(stderr, "Error: unable to enumerate the fixed masks.\n");
         free(fixed_masks);
         return 1;
+    }
+
+    if (use_gpu_pipeline) {
+        const int gpu_result = simon32_linear_sweep_run_gpu(&options,
+                                                            fixed_masks,
+                                                            selector_count,
+                                                            spectrum_length,
+                                                            effective_key_count,
+                                                            use_ranking,
+                                                            use_zc,
+                                                            use_walsh_v2);
+        free(fixed_masks);
+        free(default_v2_csv_output);
+        return gpu_result;
     }
 
     spectra = (double*)malloc(options.chunk_size * spectrum_bytes);
@@ -883,8 +1192,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    entries = (speck32_sweep_top_entry_t*)malloc(options.top_k * sizeof(*entries));
-    if (entries == NULL) {
+    if (use_ranking) {
+        entries = (speck32_sweep_top_entry_t*)malloc(options.top_k * sizeof(*entries));
+    }
+    if (use_ranking && entries == NULL) {
         fprintf(stderr, "Error: unable to allocate the top-k buffer (%s).\n", strerror(errno));
         free(codebook);
         free(stable_m2_abs);
@@ -895,39 +1206,37 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (use_auxiliary) {
+    if (use_zc) {
         zero_survivors = (uint64_t*)malloc(options.chunk_size * zero_words_per_selector *
                                             sizeof(*zero_survivors));
+    }
+    if (use_walsh_v2) {
         min_walsh_v2 = (uint8_t*)malloc(options.chunk_size * spectrum_length * sizeof(*min_walsh_v2));
         key_count_at_min_v2 = (uint8_t*)malloc(options.chunk_size * spectrum_length *
                                                 sizeof(*key_count_at_min_v2));
         v2_entries = (discovery_v2_entry_t*)malloc(options.v2_top_k * sizeof(*v2_entries));
-        if (zero_survivors == NULL || min_walsh_v2 == NULL || key_count_at_min_v2 == NULL ||
-            v2_entries == NULL) {
-            fprintf(stderr, "Error: unable to allocate auxiliary discovery buffers (%s).\n", strerror(errno));
-            free(v2_entries);
-            free(key_count_at_min_v2);
-            free(min_walsh_v2);
-            free(zero_survivors);
-            free(entries);
-            free(codebook);
-            free(stable_m2_abs);
-            free(stable_mean_abs);
-            free(sum_squared);
-            free(spectra);
-            free(fixed_masks);
-            free(default_v2_csv_output);
-            free(default_zc_csv_output);
-            return 1;
-        }
+    }
+    if ((use_zc && zero_survivors == NULL) ||
+        (use_walsh_v2 && (min_walsh_v2 == NULL || key_count_at_min_v2 == NULL || v2_entries == NULL))) {
+        fprintf(stderr, "Error: unable to allocate requested discovery buffers (%s).\n", strerror(errno));
+        free(v2_entries);
+        free(key_count_at_min_v2);
+        free(min_walsh_v2);
+        free(zero_survivors);
+        free(entries);
+        free(codebook);
+        free(stable_m2_abs);
+        free(stable_mean_abs);
+        free(sum_squared);
+        free(spectra);
+        free(fixed_masks);
+        free(default_v2_csv_output);
+        return 1;
     }
 
-    output = fopen(options.csv_output_path, "w");
+    output = use_ranking ? fopen(options.csv_output_path, "w") : tmpfile();
     if (output == NULL) {
-        fprintf(stderr,
-                "Error: unable to open %s for writing (%s).\n",
-                options.csv_output_path,
-                strerror(errno));
+        fprintf(stderr, "Error: unable to open ranking output (%s).\n", strerror(errno));
         free(entries);
         free(codebook);
         free(stable_m2_abs);
@@ -940,10 +1249,11 @@ int main(int argc, char** argv) {
         free(min_walsh_v2);
         free(zero_survivors);
         free(default_v2_csv_output);
-        free(default_zc_csv_output);
         return 1;
     }
-    simon32_linear_sweep_write_csv_header(output, &options);
+    if (use_ranking) {
+        simon32_linear_sweep_write_csv_header(output, &options);
+    }
 
     if (options.key_count_is_set) {
         size_t key_index;
@@ -992,10 +1302,14 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (use_auxiliary) {
+    if (use_zc) {
         temporary_zc_csv_output = speck32_sweep_temporary_output_path(options.zc_csv_output_path);
+    }
+    if (use_walsh_v2) {
         temporary_v2_csv_output = speck32_sweep_temporary_output_path(options.v2_csv_output_path);
-        if (temporary_zc_csv_output == NULL || temporary_v2_csv_output == NULL) {
+    }
+    if ((use_zc && temporary_zc_csv_output == NULL) ||
+        (use_walsh_v2 && temporary_v2_csv_output == NULL)) {
             fprintf(stderr, "Error: unable to allocate temporary auxiliary output paths (%s).\n", strerror(errno));
             free(temporary_v2_csv_output);
             free(temporary_zc_csv_output);
@@ -1016,10 +1330,14 @@ int main(int argc, char** argv) {
             free(default_v2_csv_output);
             free(default_zc_csv_output);
             return 1;
-        }
+    }
+    if (use_zc) {
         zc_output = fopen(temporary_zc_csv_output, "w");
+    }
+    if (use_walsh_v2) {
         v2_output = fopen(temporary_v2_csv_output, "w");
-        if (zc_output == NULL || v2_output == NULL) {
+    }
+    if ((use_zc && zc_output == NULL) || (use_walsh_v2 && v2_output == NULL)) {
             fprintf(stderr, "Error: unable to open auxiliary CSV output (%s).\n", strerror(errno));
             if (v2_output != NULL) fclose(v2_output);
             if (zc_output != NULL) fclose(zc_output);
@@ -1044,12 +1362,15 @@ int main(int argc, char** argv) {
             free(default_v2_csv_output);
             free(default_zc_csv_output);
             return 1;
-        }
+    }
+    if (use_zc) {
         simon32_linear_sweep_write_aux_header(zc_output, &options, false);
+    }
+    if (use_walsh_v2) {
         simon32_linear_sweep_write_aux_header(v2_output, &options, true);
     }
 
-    if (!use_multi_key_aggregation) {
+    if (!use_multi_key_processing) {
         const uint64_t master_key = options.key_is_set ? options.key : master_keys[0u];
 
         if (!simon32_exact_init_key_le64(&schedule, master_key, options.rounds)) {
@@ -1099,12 +1420,12 @@ int main(int argc, char** argv) {
                     chunk_start + current_chunk,
                     selector_count);
 
-            if (use_auxiliary) {
+            if (use_discovery) {
                 for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
-                    speck32_sweep_initialize_auxiliary(
-                        zero_survivors + chunk_index * zero_words_per_selector,
-                        min_walsh_v2 + chunk_index * spectrum_length,
-                        key_count_at_min_v2 + chunk_index * spectrum_length,
+                    speck32_sweep_initialize_discovery(
+                        use_zc ? zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_walsh_v2 ? min_walsh_v2 + chunk_index * spectrum_length : NULL,
+                        use_walsh_v2 ? key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
                         spectrum_length);
                 }
             }
@@ -1130,7 +1451,7 @@ int main(int argc, char** argv) {
                 }
             }
 
-            status = use_auxiliary
+            status = use_discovery
                 ? speck32_sweep_transform_chunk_f64_raw(ctx, spectra, spectrum_length, current_chunk)
                 : speck32_sweep_transform_chunk_f64(ctx, spectra, spectrum_length, current_chunk);
             if (status != FWHT_SUCCESS) {
@@ -1146,37 +1467,41 @@ int main(int argc, char** argv) {
                 return 1;
             }
 
-            if (use_auxiliary) {
+            if (use_discovery) {
                 for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
-                    speck32_sweep_update_auxiliary(
-                        zero_survivors + chunk_index * zero_words_per_selector,
-                        min_walsh_v2 + chunk_index * spectrum_length,
-                        key_count_at_min_v2 + chunk_index * spectrum_length,
+                    speck32_sweep_update_discovery(
+                        use_zc ? zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_walsh_v2 ? min_walsh_v2 + chunk_index * spectrum_length : NULL,
+                        use_walsh_v2 ? key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
                         spectra + chunk_index * spectrum_length,
                         spectrum_length);
                 }
-                speck32_sweep_normalize_f64_contiguous(spectra, spectrum_length, current_chunk);
+                if (use_ranking) {
+                    speck32_sweep_normalize_f64_contiguous(spectra, spectrum_length, current_chunk);
+                }
             }
 
-            simon32_linear_sweep_write_rows(output,
-                                            &options,
-                                            fixed_masks + chunk_start,
-                                            spectra,
-                                            current_chunk,
-                                            spectrum_length,
-                                            NULL,
-                                            NULL,
-                                            entries);
-            if (use_auxiliary) {
+            if (use_ranking) {
+                simon32_linear_sweep_write_rows(output,
+                                                &options,
+                                                fixed_masks + chunk_start,
+                                                spectra,
+                                                current_chunk,
+                                                spectrum_length,
+                                                NULL,
+                                                NULL,
+                                                entries);
+            }
+            if (use_discovery) {
                 for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
                     simon32_linear_sweep_collect_auxiliary(
                         zc_output,
                         &options,
                         fixed_masks[chunk_start + chunk_index],
                         effective_key_count,
-                        zero_survivors + chunk_index * zero_words_per_selector,
-                        min_walsh_v2 + chunk_index * spectrum_length,
-                        key_count_at_min_v2 + chunk_index * spectrum_length,
+                        use_zc ? zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_walsh_v2 ? min_walsh_v2 + chunk_index * spectrum_length : NULL,
+                        use_walsh_v2 ? key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
                         spectrum_length,
                         v2_entries,
                         &v2_entry_count);
@@ -1195,12 +1520,12 @@ int main(int argc, char** argv) {
                 memset(stable_mean_abs, 0, current_chunk * spectrum_length * sizeof(*stable_mean_abs));
                 memset(stable_m2_abs, 0, current_chunk * spectrum_length * sizeof(*stable_m2_abs));
             }
-            if (use_auxiliary) {
+            if (use_discovery) {
                 for (key_index = 0u; key_index < current_chunk; ++key_index) {
-                    speck32_sweep_initialize_auxiliary(
-                        zero_survivors + key_index * zero_words_per_selector,
-                        min_walsh_v2 + key_index * spectrum_length,
-                        key_count_at_min_v2 + key_index * spectrum_length,
+                    speck32_sweep_initialize_discovery(
+                        use_zc ? zero_survivors + key_index * zero_words_per_selector : NULL,
+                        use_walsh_v2 ? min_walsh_v2 + key_index * spectrum_length : NULL,
+                        use_walsh_v2 ? key_count_at_min_v2 + key_index * spectrum_length : NULL,
                         spectrum_length);
                 }
             }
@@ -1269,7 +1594,7 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                status = (use_auxiliary || use_stable)
+                status = (use_discovery || use_stable)
                     ? speck32_sweep_transform_chunk_f64_raw(ctx, spectra, spectrum_length, current_chunk)
                     : speck32_sweep_transform_chunk_f64(ctx, spectra, spectrum_length, current_chunk);
                 if (status != FWHT_SUCCESS) {
@@ -1287,16 +1612,16 @@ int main(int argc, char** argv) {
 
                 for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
                     double* spectrum = spectra + chunk_index * spectrum_length;
-                    if (use_auxiliary) {
-                        speck32_sweep_update_auxiliary(
-                            zero_survivors + chunk_index * zero_words_per_selector,
-                            min_walsh_v2 + chunk_index * spectrum_length,
-                            key_count_at_min_v2 + chunk_index * spectrum_length,
+                    if (use_discovery) {
+                        speck32_sweep_update_discovery(
+                            use_zc ? zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                            use_walsh_v2 ? min_walsh_v2 + chunk_index * spectrum_length : NULL,
+                            use_walsh_v2 ? key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
                             spectrum,
                             spectrum_length);
                     }
                     if (use_rms) {
-                        if (use_auxiliary) {
+                        if (use_discovery) {
                             speck32_sweep_normalize_f64_contiguous(spectrum, spectrum_length, 1u);
                         }
                         simon32_exact_accumulate_squared_values(sum_squared + chunk_index * spectrum_length,
@@ -1322,16 +1647,18 @@ int main(int argc, char** argv) {
                 }
             }
 
-            simon32_linear_sweep_write_rows(output,
-                                            &options,
-                                            fixed_masks + chunk_start,
-                                            spectra,
-                                            current_chunk,
-                                            spectrum_length,
-                                            stable_mean_abs,
-                                            stable_m2_abs,
-                                            entries);
-            if (use_auxiliary) {
+            if (use_ranking) {
+                simon32_linear_sweep_write_rows(output,
+                                                &options,
+                                                fixed_masks + chunk_start,
+                                                spectra,
+                                                current_chunk,
+                                                spectrum_length,
+                                                stable_mean_abs,
+                                                stable_m2_abs,
+                                                entries);
+            }
+            if (use_discovery) {
                 size_t chunk_index;
 
                 for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
@@ -1340,9 +1667,9 @@ int main(int argc, char** argv) {
                         &options,
                         fixed_masks[chunk_start + chunk_index],
                         effective_key_count,
-                        zero_survivors + chunk_index * zero_words_per_selector,
-                        min_walsh_v2 + chunk_index * spectrum_length,
-                        key_count_at_min_v2 + chunk_index * spectrum_length,
+                        use_zc ? zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_walsh_v2 ? min_walsh_v2 + chunk_index * spectrum_length : NULL,
+                        use_walsh_v2 ? key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
                         spectrum_length,
                         v2_entries,
                         &v2_entry_count);
@@ -1351,19 +1678,25 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (use_auxiliary) {
+    if (use_discovery) {
         size_t entry_index;
+        int auxiliary_output_error = 0;
 
-        for (entry_index = 0u; entry_index < v2_entry_count; ++entry_index) {
-            simon32_linear_sweep_write_v2_entry(v2_output, &options, v2_entries + entry_index,
-                                                entry_index + 1u);
+        if (use_walsh_v2) {
+            for (entry_index = 0u; entry_index < v2_entry_count; ++entry_index) {
+                simon32_linear_sweep_write_v2_entry(v2_output, &options, v2_entries + entry_index,
+                                                    entry_index + 1u);
+            }
         }
-        if (fclose(zc_output) != 0 || fclose(v2_output) != 0 ||
-            rename(temporary_zc_csv_output, options.zc_csv_output_path) != 0 ||
-            rename(temporary_v2_csv_output, options.v2_csv_output_path) != 0) {
+        if ((use_zc && fclose(zc_output) != 0) || (use_walsh_v2 && fclose(v2_output) != 0) ||
+            (use_zc && rename(temporary_zc_csv_output, options.zc_csv_output_path) != 0) ||
+            (use_walsh_v2 && rename(temporary_v2_csv_output, options.v2_csv_output_path) != 0)) {
+            auxiliary_output_error = 1;
+        }
+        if (auxiliary_output_error) {
             fprintf(stderr, "Error: unable to finalize auxiliary CSV output (%s).\n", strerror(errno));
-            remove(temporary_zc_csv_output);
-            remove(temporary_v2_csv_output);
+            if (temporary_zc_csv_output != NULL) remove(temporary_zc_csv_output);
+            if (temporary_v2_csv_output != NULL) remove(temporary_v2_csv_output);
             free(temporary_v2_csv_output);
             free(temporary_zc_csv_output);
             fwht_destroy_context(ctx);
@@ -1402,12 +1735,15 @@ int main(int argc, char** argv) {
     free(key_count_at_min_v2);
     free(min_walsh_v2);
     free(zero_survivors);
-    printf("wrote %s\n", options.csv_output_path);
-    if (use_auxiliary) {
+    if (use_ranking) {
+        printf("wrote %s\n", options.csv_output_path);
+    }
+    if (use_zc) {
         printf("wrote %s\n", options.zc_csv_output_path);
+    }
+    if (use_walsh_v2) {
         printf("wrote %s\n", options.v2_csv_output_path);
     }
     free(default_v2_csv_output);
-    free(default_zc_csv_output);
     return 0;
 }

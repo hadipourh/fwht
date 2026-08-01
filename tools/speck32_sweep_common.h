@@ -25,6 +25,12 @@
 #include <omp.h>
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define SPECK32_SWEEP_MAYBE_UNUSED __attribute__((unused))
+#else
+#define SPECK32_SWEEP_MAYBE_UNUSED
+#endif
+
 typedef struct {
     uint32_t mask;
     double value;
@@ -247,24 +253,35 @@ static int64_t speck32_sweep_recover_walsh_numerator(double raw_value) {
     return raw_value == 0.0 ? 0 : (int64_t)llround(raw_value);
 }
 
-static void speck32_sweep_initialize_auxiliary(uint64_t* zero_survivors,
+static void speck32_sweep_initialize_discovery(uint64_t* zero_survivors,
                                                 uint8_t* min_walsh_v2,
                                                 uint8_t* key_count_at_min_v2,
                                                 size_t spectrum_length) {
     const size_t zero_word_count = (spectrum_length + 63u) / 64u;
 
-    memset(zero_survivors, 0xff, zero_word_count * sizeof(*zero_survivors));
-    memset(min_walsh_v2, DISCOVERY_V2_UNSEEN, spectrum_length * sizeof(*min_walsh_v2));
-    memset(key_count_at_min_v2, 0, spectrum_length * sizeof(*key_count_at_min_v2));
+    if ((min_walsh_v2 == NULL) != (key_count_at_min_v2 == NULL)) {
+        return;
+    }
+    if (zero_survivors != NULL) {
+        memset(zero_survivors, 0xff, zero_word_count * sizeof(*zero_survivors));
+    }
+    if (min_walsh_v2 != NULL) {
+        memset(min_walsh_v2, DISCOVERY_V2_UNSEEN, spectrum_length * sizeof(*min_walsh_v2));
+        memset(key_count_at_min_v2, 0, spectrum_length * sizeof(*key_count_at_min_v2));
+    }
 }
 
-static void speck32_sweep_update_auxiliary(uint64_t* zero_survivors,
+static void speck32_sweep_update_discovery(uint64_t* zero_survivors,
                                             uint8_t* min_walsh_v2,
                                             uint8_t* key_count_at_min_v2,
                                             const double* raw_spectrum,
                                             size_t spectrum_length) {
     const size_t zero_word_count = (spectrum_length + 63u) / 64u;
     long long word_index;
+
+    if ((min_walsh_v2 == NULL) != (key_count_at_min_v2 == NULL) || raw_spectrum == NULL) {
+        return;
+    }
 
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (zero_word_count >= (size_t)(1u << 14))
@@ -274,7 +291,7 @@ static void speck32_sweep_update_auxiliary(uint64_t* zero_survivors,
         const size_t end_mask = first_mask + 64u < spectrum_length
             ? first_mask + 64u
             : spectrum_length;
-        uint64_t survivors = zero_survivors[(size_t)word_index];
+        uint64_t survivors = zero_survivors != NULL ? zero_survivors[(size_t)word_index] : 0u;
         size_t mask_index;
 
         for (mask_index = first_mask; mask_index < end_mask; ++mask_index) {
@@ -284,16 +301,46 @@ static void speck32_sweep_update_auxiliary(uint64_t* zero_survivors,
             if (mask_index == 0u) {
                 continue;
             }
-            discovery_v2_update(min_walsh_v2 + mask_index,
-                                key_count_at_min_v2 + mask_index,
-                                walsh_numerator);
-            if (walsh_numerator != 0) {
+            if (min_walsh_v2 != NULL) {
+                discovery_v2_update(min_walsh_v2 + mask_index,
+                                    key_count_at_min_v2 + mask_index,
+                                    walsh_numerator);
+            }
+            if (zero_survivors != NULL && walsh_numerator != 0) {
                 survivors &= ~(UINT64_C(1) << (mask_index & 63u));
             }
         }
-        zero_survivors[(size_t)word_index] = survivors;
+        if (zero_survivors != NULL) {
+            zero_survivors[(size_t)word_index] = survivors;
+        }
     }
 }
+
+static void SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_initialize_auxiliary(
+    uint64_t* zero_survivors,
+    uint8_t* min_walsh_v2,
+    uint8_t* key_count_at_min_v2,
+    size_t spectrum_length) {
+    speck32_sweep_initialize_discovery(zero_survivors,
+                                       min_walsh_v2,
+                                       key_count_at_min_v2,
+                                       spectrum_length);
+}
+
+static void SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_update_auxiliary(
+    uint64_t* zero_survivors,
+    uint8_t* min_walsh_v2,
+    uint8_t* key_count_at_min_v2,
+    const double* raw_spectrum,
+    size_t spectrum_length) {
+    speck32_sweep_update_discovery(zero_survivors,
+                                   min_walsh_v2,
+                                   key_count_at_min_v2,
+                                   raw_spectrum,
+                                   spectrum_length);
+}
+
+#undef SPECK32_SWEEP_MAYBE_UNUSED
 
 static double speck32_sweep_bytes_to_gib(uint64_t bytes) {
     return (double)bytes / (1024.0 * 1024.0 * 1024.0);

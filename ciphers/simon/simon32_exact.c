@@ -211,6 +211,138 @@ uint32_t simon32_exact_decrypt_block(const simon32_exact_key_t* schedule, uint32
     return (uint32_t)y | ((uint32_t)x << 16);
 }
 
+fwht_status_t simon32_exact_cube_output_xor(const simon32_exact_key_t* schedule,
+                                            uint32_t cube_base,
+                                            uint32_t cube_mask,
+                                            uint32_t* out_output_xor) {
+    fwht_status_t status;
+    uint32_t free_bits[SIMON32_EXACT_BLOCK_BITS];
+    uint32_t remaining_mask = cube_mask;
+    uint32_t output_xor = 0u;
+    unsigned int cube_dimension = 0u;
+    uint64_t cube_size;
+
+    if (out_output_xor == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = simon32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if ((cube_base & cube_mask) != 0u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    while (remaining_mask != 0u) {
+        free_bits[cube_dimension++] = remaining_mask & (~remaining_mask + 1u);
+        remaining_mask &= remaining_mask - 1u;
+    }
+    cube_size = UINT64_C(1) << cube_dimension;
+
+#ifdef _OPENMP
+    if (cube_size >= UINT64_C(1) << 16u) {
+        #pragma omp parallel
+        {
+            const unsigned int thread_index = (unsigned int)omp_get_thread_num();
+            const unsigned int thread_count = (unsigned int)omp_get_num_threads();
+            const uint64_t start = cube_size * thread_index / thread_count;
+            const uint64_t end = cube_size * (thread_index + 1u) / thread_count;
+            uint64_t gray_code = start ^ (start >> 1u);
+            uint32_t plaintext = cube_base;
+            uint32_t partial_output_xor = 0u;
+
+            while (gray_code != 0u) {
+                const unsigned int bit_index =
+                    simon32_exact_lowest_set_bit_index((uint32_t)gray_code);
+                plaintext ^= free_bits[bit_index];
+                gray_code &= gray_code - 1u;
+            }
+            for (uint64_t cube_index = start; cube_index < end; ++cube_index) {
+                partial_output_xor ^= simon32_exact_encrypt_block(schedule, plaintext);
+                if (cube_index + 1u < end) {
+                    const uint64_t next_gray_code = (cube_index + 1u) ^ ((cube_index + 1u) >> 1u);
+                    const unsigned int bit_index = simon32_exact_lowest_set_bit_index(
+                        (uint32_t)((cube_index ^ (cube_index >> 1u)) ^ next_gray_code));
+                    plaintext ^= free_bits[bit_index];
+                }
+            }
+
+            #pragma omp critical
+            output_xor ^= partial_output_xor;
+        }
+    } else
+#endif
+    {
+        uint64_t gray_code = 0u;
+        uint32_t plaintext = cube_base;
+        uint64_t cube_index;
+
+        for (cube_index = 0u; cube_index < cube_size; ++cube_index) {
+            output_xor ^= simon32_exact_encrypt_block(schedule, plaintext);
+            if (cube_index + 1u < cube_size) {
+                const uint64_t next_gray_code = (cube_index + 1u) ^ ((cube_index + 1u) >> 1u);
+                const unsigned int bit_index = simon32_exact_lowest_set_bit_index(
+                    (uint32_t)(gray_code ^ next_gray_code));
+                plaintext ^= free_bits[bit_index];
+                gray_code = next_gray_code;
+            }
+        }
+    }
+
+    *out_output_xor = output_xor;
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t simon32_exact_cube_output_histogram(const simon32_exact_key_t* schedule,
+                                                   uint32_t cube_base,
+                                                   uint32_t cube_mask,
+                                                   double* out_histogram,
+                                                   size_t histogram_length) {
+    fwht_status_t status;
+    const uint64_t cube_size = UINT64_C(1) << simon32_exact_hamming_weight(cube_mask);
+    long long cube_index;
+
+    if (out_histogram == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = simon32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    status = simon32_exact_validate_full_length(histogram_length);
+    if (status != FWHT_SUCCESS || (cube_base & cube_mask) != 0u) {
+        return status == FWHT_SUCCESS ? FWHT_ERROR_INVALID_ARGUMENT : status;
+    }
+
+    memset(out_histogram, 0, histogram_length * sizeof(*out_histogram));
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (cube_size >= UINT64_C(1) << 16u)
+#endif
+    for (cube_index = 0; cube_index < (long long)cube_size; ++cube_index) {
+        uint64_t compressed_index = (uint64_t)cube_index;
+        uint32_t remaining_mask = cube_mask;
+        uint32_t plaintext = cube_base;
+        uint32_t ciphertext;
+
+        while (remaining_mask != 0u) {
+            const uint32_t free_bit = remaining_mask & (~remaining_mask + 1u);
+
+            if ((compressed_index & UINT64_C(1)) != 0u) {
+                plaintext |= free_bit;
+            }
+            compressed_index >>= 1u;
+            remaining_mask &= remaining_mask - 1u;
+        }
+        ciphertext = simon32_exact_encrypt_block(schedule, plaintext);
+#ifdef _OPENMP
+        #pragma omp atomic update
+#endif
+        out_histogram[ciphertext] += 1.0;
+    }
+    return FWHT_SUCCESS;
+}
+
 unsigned int simon32_exact_hamming_weight(uint32_t value) {
 #if defined(__GNUC__) || defined(__clang__)
     return (unsigned int)__builtin_popcount(value);
@@ -633,6 +765,24 @@ extern fwht_status_t fwht_simon32_gpu_build_inverse_codebook(const simon32_exact
                                                               uint32_t* codebook,
                                                               size_t codebook_length,
                                                               int gpu_device);
+extern fwht_status_t fwht_simon32_gpu_cube_output_xor(const simon32_exact_key_t* schedule,
+                                                       uint32_t cube_base,
+                                                       uint32_t cube_mask,
+                                                       uint32_t* out_output_xor,
+                                                       int gpu_device);
+extern fwht_status_t fwht_simon32_gpu_cube_divisibility(
+    const simon32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device);
 #endif
 
 fwht_status_t simon32_exact_gpu_build_forward_codebook(const simon32_exact_key_t* schedule,
@@ -665,6 +815,70 @@ fwht_status_t simon32_exact_gpu_build_inverse_codebook(const simon32_exact_key_t
 #endif
 }
 
+fwht_status_t simon32_exact_gpu_cube_output_xor(const simon32_exact_key_t* schedule,
+                                                uint32_t cube_base,
+                                                uint32_t cube_mask,
+                                                uint32_t* out_output_xor,
+                                                int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_simon32_gpu_cube_output_xor(schedule,
+                                             cube_base,
+                                             cube_mask,
+                                             out_output_xor,
+                                             gpu_device);
+#else
+    (void)schedule;
+    (void)cube_base;
+    (void)cube_mask;
+    (void)out_output_xor;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_cube_divisibility(
+    const simon32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_simon32_gpu_cube_divisibility(schedules,
+                                              key_count,
+                                              cube_base,
+                                              cube_mask,
+                                              track_count_v2,
+                                              track_zero_counts,
+                                              out_min_count_v2,
+                                              out_key_count_at_min_v2,
+                                              out_zero_count_survivors,
+                                              zero_count_survivor_words,
+                                              out_output_xors,
+                                              gpu_device);
+#else
+    (void)schedules;
+    (void)key_count;
+    (void)cube_base;
+    (void)cube_mask;
+    (void)track_count_v2;
+    (void)track_zero_counts;
+    (void)out_min_count_v2;
+    (void)out_key_count_at_min_v2;
+    (void)out_zero_count_survivors;
+    (void)zero_count_survivor_words;
+    (void)out_output_xors;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
 extern simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_length,
                                                                      size_t max_chunk_size,
@@ -690,6 +904,60 @@ extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_cont
                                                            int use_codebook,
                                                            size_t top_k,
                                                            simon32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries);
+extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries);
+extern size_t fwht_simon32_gpu_auxiliary_temporary_bytes(size_t selector_count,
+                                                          size_t v2_top_k);
+extern fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_stable(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_stable(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries);
 extern fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_t* ctx,
                                                               unsigned int rounds,
                                                               const uint64_t* master_keys,
@@ -792,6 +1060,121 @@ fwht_status_t simon32_exact_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_context_t*
     (void)use_codebook;
     (void)top_k;
     (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_linear_sweep_chunk_aux(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_linear_sweep_chunk_aux(
+        ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
+        use_codebook, discovery_mode, top_k, out_top_entries, out_zero_survivors,
+        zero_words_per_selector, v2_top_k, out_v2_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count; (void)fixed_input_side;
+    (void)fixed_masks; (void)mask_count; (void)use_codebook; (void)discovery_mode;
+    (void)top_k; (void)out_top_entries; (void)out_zero_survivors;
+    (void)zero_words_per_selector; (void)v2_top_k; (void)out_v2_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_dl_sweep_chunk_aux(
+        ctx, rounds, master_keys, key_count, input_differences, difference_count,
+        use_codebook, discovery_mode, top_k, out_top_entries, out_zero_survivors,
+        zero_words_per_selector, v2_top_k, out_v2_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count;
+    (void)input_differences; (void)difference_count; (void)use_codebook;
+    (void)discovery_mode; (void)top_k; (void)out_top_entries;
+    (void)out_zero_survivors; (void)zero_words_per_selector; (void)v2_top_k;
+    (void)out_v2_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+size_t simon32_exact_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_auxiliary_temporary_bytes(selector_count, v2_top_k);
+#else
+    (void)selector_count;
+    (void)v2_top_k;
+    return 0u;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_linear_discovery_chunk_stable(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_linear_discovery_chunk_stable(
+        ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
+        use_codebook, top_k, out_top_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count; (void)fixed_input_side;
+    (void)fixed_masks; (void)mask_count; (void)use_codebook; (void)top_k;
+    (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_dl_discovery_chunk_stable(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_dl_discovery_chunk_stable(
+        ctx, rounds, master_keys, key_count, input_differences, difference_count,
+        use_codebook, top_k, out_top_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count;
+    (void)input_differences; (void)difference_count; (void)use_codebook;
+    (void)top_k; (void)out_top_entries;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif
 }

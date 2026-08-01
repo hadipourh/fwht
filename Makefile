@@ -170,12 +170,16 @@ SIMON32_LINEAR_BIN = $(BUILD_DIR)/simon32_linear
 SIMON32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/simon32_linear_sweep
 SIMON32_DL_BIN = $(BUILD_DIR)/simon32_dl
 SIMON32_DL_SWEEP_BIN = $(BUILD_DIR)/simon32_dl_sweep
+SIMON32_INTEGRAL_BIN = $(BUILD_DIR)/simon32_integral
+SIMON32_INTEGRAL_TEST_BIN = $(BUILD_DIR)/test_simon32_integral
 SIMON32_MODULE_SRC = $(SIMON32_CIPHER_DIR)/simon32_exact.c
 SIMON32_TEST_SRC = $(SIMON32_CIPHER_DIR)/test_simon32_exact.c
 SIMON32_LINEAR_SRC = $(TOOLS_DIR)/simon32_linear.c
 SIMON32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/simon32_linear_sweep.c
 SIMON32_DL_SRC = $(TOOLS_DIR)/simon32_dl.c
 SIMON32_DL_SWEEP_SRC = $(TOOLS_DIR)/simon32_dl_sweep.c
+SIMON32_INTEGRAL_SRC = $(TOOLS_DIR)/simon32_integral.c
+SIMON32_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_simon32_integral.c
 SIMON32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_simon32_sweep_csv
 SIMON32_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_simon32_sweep_csv.c
 BYTE2_CIPHER_DIR = ciphers/byte2
@@ -291,7 +295,7 @@ ifeq ($(HAS_CUDA),1)
 	ifndef NO_CUDA
 		ifeq ($(NVCC_TEST_OK),1)
 				USE_CUDA = 1
-				CFLAGS += -DUSE_CUDA
+				CFLAGS += -DUSE_CUDA -DFWHT_SIMON32_GPU_IMPLEMENTATION
 				CXXFLAGS += -DUSE_CUDA
 		NVCCFLAGS += -DUSE_CUDA
 		CUDA_LDFLAGS = -L/usr/local/cuda/lib64 -lcudart
@@ -316,7 +320,7 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep test-simon32-sweep-csv test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -705,6 +709,17 @@ simon32-dl-sweep: directories lib
 	@echo "Building Simon32 differential-linear sweep backend..."
 	$(CC) $(CFLAGS) $(SIMON32_DL_SWEEP_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(SIMON32_DL_SWEEP_BIN) --help"
+
+simon32-integral: directories lib
+	@echo "Building Simon32 cube/integral parity tool..."
+	$(CC) $(CFLAGS) $(SIMON32_INTEGRAL_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SIMON32_INTEGRAL_BIN) --help"
+
+test-simon32-integral: directories lib
+	@echo "Building Simon32 integral constant-sum self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(SIMON32_INTEGRAL_TEST_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_INTEGRAL_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running Simon32 integral constant-sum self-test..."
+	@$(SIMON32_INTEGRAL_TEST_BIN)
 
 test-simon32-sweep-csv: directories lib
 	@echo "Building Simon32 sweep CSV self-test..."

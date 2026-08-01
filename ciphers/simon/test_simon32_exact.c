@@ -20,6 +20,22 @@ static int check_true(const char* label, int condition) {
     return 1;
 }
 
+static uint32_t cube_output_xor_reference(const simon32_exact_key_t* schedule,
+                                          uint32_t cube_base,
+                                          uint32_t cube_mask) {
+    uint32_t output_xor = 0u;
+    uint32_t subset = cube_mask;
+
+    for (;;) {
+        output_xor ^= simon32_exact_encrypt_block(schedule, cube_base | subset);
+        if (subset == 0u) {
+            break;
+        }
+        subset = (subset - 1u) & cube_mask;
+    }
+    return output_xor;
+}
+
 int main(void) {
     /*
      * Test vector from the original SIMON/SPECK paper (Beaulieu et al., 2013):
@@ -67,6 +83,29 @@ int main(void) {
                          simon32_exact_decrypt_block(&key_from_bytes, reference_ciphertext),
                          reference_plaintext)) {
         return 1;
+    }
+
+    {
+        const uint32_t cube_base = UINT32_C(0x00804000);
+        const uint32_t cube_mask = UINT32_C(0x40010005);
+        uint32_t output_xor;
+
+        if (simon32_exact_cube_output_xor(&key_from_bytes,
+                                          cube_base,
+                                          cube_mask,
+                                          &output_xor) != FWHT_SUCCESS ||
+            !check_equal_u32("cube output XOR",
+                             output_xor,
+                             cube_output_xor_reference(&key_from_bytes, cube_base, cube_mask))) {
+            return 1;
+        }
+        if (simon32_exact_cube_output_xor(&key_from_bytes,
+                                          cube_base,
+                                          cube_base,
+                                          &output_xor) != FWHT_ERROR_INVALID_ARGUMENT) {
+            fputs("overlapping cube base was accepted\n", stderr);
+            return 1;
+        }
     }
 
     /* Verify encrypt/decrypt are inverses for every supported round count. */
