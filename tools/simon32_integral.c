@@ -1,4 +1,28 @@
+#ifndef SIMON32_INTEGRAL_CIPHER_HEADER
 #include "../ciphers/simon/simon32_exact.h"
+#else
+#include SIMON32_INTEGRAL_CIPHER_HEADER
+#endif
+
+#ifndef SIMON32_INTEGRAL_CIPHER_NAME
+#define SIMON32_INTEGRAL_CIPHER_NAME "Simon32"
+#endif
+
+#ifndef SIMON32_INTEGRAL_ROUNDS_RANGE
+#define SIMON32_INTEGRAL_ROUNDS_RANGE "[1, 32]"
+#endif
+
+#ifndef SIMON32_INTEGRAL_CSV_EXTRA_HEADER
+#define SIMON32_INTEGRAL_CSV_EXTRA_HEADER ""
+#endif
+
+#ifndef SIMON32_INTEGRAL_CSV_EXTRA_FIELDS
+#define SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options) ((void)(output), (void)(options))
+#endif
+
+#ifndef SIMON32_INTEGRAL_PRINT_PLAN_EXTRA
+#define SIMON32_INTEGRAL_PRINT_PLAN_EXTRA() ((void)0)
+#endif
 
 #include <errno.h>
 #include <inttypes.h>
@@ -61,7 +85,8 @@ static void simon32_integral_print_usage(const char* program) {
                 "            --cube-mask <hex32> [options]\n"
             "\n"
             "Options:\n"
-            "  --rounds <n>          Number of Simon32 rounds (1-32).\n"
+            "  --rounds <n>          Number of " SIMON32_INTEGRAL_CIPHER_NAME
+            " rounds " SIMON32_INTEGRAL_ROUNDS_RANGE ".\n"
             "  --key <hex64>         One 64-bit master key in hexadecimal.\n"
             "  --num-keys <n>        Evaluate n deterministic sampled master keys.\n"
             "  --seed <u64>          SplitMix64 seed required with --num-keys.\n"
@@ -186,7 +211,8 @@ static int simon32_integral_parse_options(int argc,
             size_t rounds;
             if (++index >= argc || !simon32_integral_parse_size(argv[index], &rounds) ||
                 rounds > UINT_MAX) {
-                fputs("Error: --rounds expects an integer in [1, 32].\n", stderr);
+                    fputs("Error: --rounds expects an integer in "
+                        SIMON32_INTEGRAL_ROUNDS_RANGE ".\n", stderr);
                 return -1;
             }
             options->rounds = (unsigned int)rounds;
@@ -291,7 +317,7 @@ static int simon32_integral_parse_options(int argc,
     }
 
     if (!simon32_exact_rounds_supported(options->rounds)) {
-        fputs("Error: --rounds must be in [1, 32].\n", stderr);
+        fputs("Error: --rounds must be in " SIMON32_INTEGRAL_ROUNDS_RANGE ".\n", stderr);
         return -1;
     }
     if (options->key_is_set == options->key_count_is_set) {
@@ -651,15 +677,15 @@ static int simon32_integral_write_v2_csv(const char* output_path,
         free(temporary_path);
         return 0;
     }
-    fputs("rounds,key_mode,key_hex,num_keys,seed_hex,cube_base_hex,cube_mask_hex,cube_dimension,rank,output_mask_hex,min_component_count_v2,keys_above_min_v2,property\n",
+        fputs("rounds," SIMON32_INTEGRAL_CSV_EXTRA_HEADER
+            "key_mode,key_hex,num_keys,seed_hex,cube_base_hex,cube_mask_hex,cube_dimension,rank,output_mask_hex,min_component_count_v2,keys_above_min_v2,property\n",
           output);
     for (entry_index = 0u; entry_index < entry_count; ++entry_index) {
         const simon32_integral_v2_entry_t* entry = entries + entry_index;
 
-        fprintf(output,
-                "%u,%s,",
-                options->rounds,
-                options->key_is_set ? "single_key" : "random_keys");
+        fprintf(output, "%u,", options->rounds);
+        SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options);
+        fprintf(output, "%s,", options->key_is_set ? "single_key" : "random_keys");
         if (options->key_is_set) {
             fprintf(output, "0x%016" PRIx64 ",", options->key);
         } else {
@@ -707,17 +733,17 @@ static int simon32_integral_write_zero_csv(const char* output_path,
         free(temporary_path);
         return 0;
     }
-    fputs("rounds,key_mode,key_hex,num_keys,seed_hex,cube_base_hex,cube_mask_hex,cube_dimension,rank,output_mask_hex,property\n",
+        fputs("rounds," SIMON32_INTEGRAL_CSV_EXTRA_HEADER
+            "key_mode,key_hex,num_keys,seed_hex,cube_base_hex,cube_mask_hex,cube_dimension,rank,output_mask_hex,property\n",
           output);
     for (output_mask = 1u; output_mask < spectrum_length; ++output_mask) {
         if ((zero_count_survivors[output_mask >> 6u] &
              (UINT64_C(1) << (output_mask & 63u))) == 0u) {
             continue;
         }
-        fprintf(output,
-                "%u,%s,",
-                options->rounds,
-                options->key_is_set ? "single_key" : "random_keys");
+        fprintf(output, "%u,", options->rounds);
+        SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options);
+        fprintf(output, "%s,", options->key_is_set ? "single_key" : "random_keys");
         if (options->key_is_set) {
             fprintf(output, "0x%016" PRIx64 ",", options->key);
         } else {
@@ -747,11 +773,17 @@ static int simon32_integral_write_zero_csv(const char* output_path,
 
 static int simon32_integral_use_gpu(const simon32_integral_options_t* options,
                                     unsigned int cube_dimension) {
+#ifdef SIMON32_INTEGRAL_FORCE_CPU_CUBE
+    (void)options;
+    (void)cube_dimension;
+    return 0;
+#else
     if (options->backend == FWHT_BACKEND_GPU) {
         return 1;
     }
     return options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu() &&
         (simon32_integral_use_divisibility(options) || cube_dimension >= 20u);
+#endif
 }
 
 static void simon32_integral_print_plan(const simon32_integral_options_t* options,
@@ -770,7 +802,7 @@ static void simon32_integral_print_plan(const simon32_integral_options_t* option
     if (options->zero_csv_output_path != NULL) {
         metadata_bytes += zero_bytes;
     }
-    printf("Simon32 exact cube/integral %s\n",
+    printf(SIMON32_INTEGRAL_CIPHER_NAME " exact cube/integral %s\n",
            use_divisibility ? "component-count divisibility" : "parity");
     printf("  rounds: %u\n", options->rounds);
     printf("  cube base: 0x%08" PRIx32 "\n", options->cube_base);
@@ -916,7 +948,8 @@ int main(int argc, char** argv) {
                 simon32_integral_splitmix64_next(&random_state);
 
             if (!simon32_exact_init_key_le64(schedules + key_index, master_key, options.rounds)) {
-                fputs("Error: unable to initialize the Simon32 key schedule.\n", stderr);
+                fprintf(stderr, "Error: unable to initialize the %s key schedule.\n",
+                    SIMON32_INTEGRAL_CIPHER_NAME);
                 goto cleanup;
             }
         }
@@ -960,7 +993,8 @@ int main(int argc, char** argv) {
             fwht_status_t status;
 
             if (!simon32_exact_init_key_le64(&schedule, master_key, options.rounds)) {
-                fputs("Error: unable to initialize the Simon32 key schedule.\n", stderr);
+                fprintf(stderr, "Error: unable to initialize the %s key schedule.\n",
+                    SIMON32_INTEGRAL_CIPHER_NAME);
                 goto cleanup;
             }
             if (use_divisibility) {

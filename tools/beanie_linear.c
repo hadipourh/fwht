@@ -125,7 +125,7 @@ static void print_usage(const char* program) {
             "(--input-mask <hex32> | --output-mask <hex32> | --input-mask <hex32> --output-mask <hex32>) [options]\n"
             "\n"
             "Options:\n"
-            "  --rounds <n>           Number of BEANIE rounds (3-9). Default R1/R2 in U-shape mode.\n"
+            "  --rounds <n>           Number of BEANIE rounds (2-9). Default R1/R2 in U-shape mode.\n"
             "  --key-K <hex128>       128-bit cipher key K in hexadecimal (32 hex chars).\n"
             "  --key-T <hex128>       128-bit tweak T1 in hexadecimal (32 hex chars).\n"
             "  --key-T2 <hex128>      U-shape mode: second tweak T2 (defaults to --key-T).\n"
@@ -694,7 +694,7 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
         }
         if (strcmp(arg, "--rounds") == 0) {
             if (++index >= argc || !parse_rounds(argv[index], &options->rounds)) {
-                fprintf(stderr, "Error: --rounds expects an integer in [1, 5].\n");
+                fprintf(stderr, "Error: --rounds expects an integer in [2, 9].\n");
                 return -1;
             }
             continue;
@@ -725,7 +725,7 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
         }
         if (strcmp(arg, "--rounds-r1") == 0) {
             if (++index >= argc || !parse_rounds(argv[index], &options->rounds_r1)) {
-                fprintf(stderr, "Error: --rounds-r1 expects an integer in [3, 9].\n");
+                fprintf(stderr, "Error: --rounds-r1 expects an integer in [2, 9].\n");
                 return -1;
             }
             options->rounds_r1_is_set = true;
@@ -733,7 +733,7 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
         }
         if (strcmp(arg, "--rounds-r2") == 0) {
             if (++index >= argc || !parse_rounds(argv[index], &options->rounds_r2)) {
-                fprintf(stderr, "Error: --rounds-r2 expects an integer in [3, 9].\n");
+                fprintf(stderr, "Error: --rounds-r2 expects an integer in [2, 9].\n");
                 return -1;
             }
             options->rounds_r2_is_set = true;
@@ -837,16 +837,16 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
         if (!options->rounds_r1_is_set) options->rounds_r1 = options->rounds;
         if (!options->rounds_r2_is_set) options->rounds_r2 = options->rounds;
         if (!beanie_exact_rounds_supported(options->rounds_r1)) {
-            fprintf(stderr, "Error: --rounds-r1 (or --rounds as its fallback) must be in [3, 9].\n");
+            fprintf(stderr, "Error: --rounds-r1 (or --rounds as its fallback) must be in [2, 9].\n");
             return -1;
         }
         if (!beanie_exact_rounds_supported(options->rounds_r2)) {
-            fprintf(stderr, "Error: --rounds-r2 (or --rounds as its fallback) must be in [3, 9].\n");
+            fprintf(stderr, "Error: --rounds-r2 (or --rounds as its fallback) must be in [2, 9].\n");
             return -1;
         }
     } else {
         if (!beanie_exact_rounds_supported(options->rounds)) {
-            fprintf(stderr, "Error: --rounds must be in [3, 9].\n");
+            fprintf(stderr, "Error: --rounds must be in [2, 9].\n");
             return -1;
         }
         options->rounds_r1 = options->rounds;

@@ -115,6 +115,7 @@ SPECK32_LINEAR_BIN = $(BUILD_DIR)/speck32_linear
 SPECK32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/speck32_linear_sweep
 SPECK32_DL_BIN = $(BUILD_DIR)/speck32_dl
 SPECK32_DL_SWEEP_BIN = $(BUILD_DIR)/speck32_dl_sweep
+SPECK32_INTEGRAL_BIN = $(BUILD_DIR)/speck32_integral
 CLI_SRC = $(TOOLS_DIR)/fwht_cli.c
 CLI_BIN = $(BUILD_DIR)/fwht_cli
 TUNER_SRC = $(TOOLS_DIR)/backend_tuner.c
@@ -136,6 +137,7 @@ SPECK32_LINEAR_SRC = $(TOOLS_DIR)/speck32_linear.c
 SPECK32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/speck32_linear_sweep.c
 SPECK32_DL_SRC = $(TOOLS_DIR)/speck32_dl.c
 SPECK32_DL_SWEEP_SRC = $(TOOLS_DIR)/speck32_dl_sweep.c
+SPECK32_INTEGRAL_SRC = $(TOOLS_DIR)/speck32_integral.c
 SPECK32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_speck32_sweep_csv
 SPECK32_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_speck32_sweep_csv.c
 KATAN32_CIPHER_DIR = ciphers/katan
@@ -212,12 +214,14 @@ BEANIE_LINEAR_BIN = $(BUILD_DIR)/beanie_linear
 BEANIE_LINEAR_SWEEP_BIN = $(BUILD_DIR)/beanie_linear_sweep
 BEANIE_DL_BIN = $(BUILD_DIR)/beanie_dl
 BEANIE_DL_SWEEP_BIN = $(BUILD_DIR)/beanie_dl_sweep
+BEANIE_INTEGRAL_BIN = $(BUILD_DIR)/beanie_integral
 BEANIE_MODULE_SRC = $(BEANIE_CIPHER_DIR)/beanie_exact.c
 BEANIE_TEST_SRC = $(BEANIE_CIPHER_DIR)/test_beanie_exact.c
 BEANIE_LINEAR_SRC = $(TOOLS_DIR)/beanie_linear.c
 BEANIE_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/beanie_linear_sweep.c
 BEANIE_DL_SRC = $(TOOLS_DIR)/beanie_dl.c
 BEANIE_DL_SWEEP_SRC = $(TOOLS_DIR)/beanie_dl_sweep.c
+BEANIE_INTEGRAL_SRC = $(TOOLS_DIR)/beanie_integral.c
 BEANIE_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_beanie_sweep_csv
 BEANIE_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_beanie_sweep_csv.c
 
@@ -682,6 +686,11 @@ speck32-dl-sweep: directories lib
 	$(CC) $(CFLAGS) $(SPECK32_DL_SWEEP_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(SPECK32_DL_SWEEP_BIN) --help"
 
+speck32-integral: directories lib
+	@echo "Building Speck32 cube/integral parity tool..."
+	$(CC) $(CFLAGS) $(SPECK32_INTEGRAL_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SPECK32_INTEGRAL_BIN) --help"
+
 test-simon32: directories lib
 	@echo "Building Simon32 exact self-test..."
 	$(CC) $(CFLAGS) $(SIMON32_TEST_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -810,6 +819,11 @@ beanie-dl-sweep: directories lib
 	@echo "Building BEANIE differential-linear sweep backend..."
 	$(CC) $(CFLAGS) $(BEANIE_DL_SWEEP_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(BEANIE_DL_SWEEP_BIN) --help"
+
+beanie-integral: directories lib
+	@echo "Building BEANIE U-shape cube/integral parity tool..."
+	$(CC) $(CFLAGS) $(BEANIE_INTEGRAL_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(BEANIE_INTEGRAL_BIN) --help"
 
 test-beanie-sweep-csv: directories lib
 	@echo "Building BEANIE sweep CSV self-test..."

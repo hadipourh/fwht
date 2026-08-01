@@ -454,6 +454,7 @@ int main(void) {
     {
         static const size_t kUshapeSampleCount = 5000;
         static const struct { unsigned int r1; unsigned int r2; } round_combos[] = {
+            {2u, 2u}, {3u, 2u}, {2u, 3u},
             {5u, 5u}, {3u, 9u}, {9u, 3u}, {7u, 4u},
         };
         unsigned int combo;

@@ -16,10 +16,10 @@ extern "C" {
 #define BEANIE_EXACT_BLOCK_BYTES 4u
 #define BEANIE_EXACT_KEY_BYTES 32u
 #define BEANIE_EXACT_TWEAKEY_HALF_BYTES 16u
-/* The datapath key schedule writes round_keys[0..3] unconditionally, so at
-   least 3 rounds (4 round keys) are required; the schedule XOR combinations
-   are only defined up to round_keys[9], capping rounds at 9. */
-#define BEANIE_EXACT_MIN_ROUNDS 3u
+/* Two rounds require round_keys[0..2], which the expansion generates directly.
+    The schedule XOR combinations are only defined up to round_keys[9], capping
+    the supported reduced-round range at 9. */
+#define BEANIE_EXACT_MIN_ROUNDS 2u
 #define BEANIE_EXACT_MAX_ROUNDS 9u
 #define BEANIE_EXACT_MAX_ROUND_KEYS (BEANIE_EXACT_MAX_ROUNDS + 1u)
 

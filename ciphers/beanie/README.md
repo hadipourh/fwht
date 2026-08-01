@@ -27,8 +27,8 @@ reference implementation lives in `beanie_cipher-main/reference_implementations/
   PRINCE-style column mix, a PRINCE-style shift, a Feistel word swap, and a
   final shuffle; the 128-bit result is split into 4 round-key words, with
   6 more produced as fixed XOR combinations (10 round keys maximum)
-- Rounds: the datapath key schedule requires at least 3 rounds (4 round-key
-  words) and produces at most 10 round-key words, so `3 <= rounds <= 9`
+- Rounds: a two-round evaluation uses three round-key words; the key schedule
+  produces at most 10 round-key words, so `2 <= rounds <= 9`
   (`BEANIE_EXACT_MIN_ROUNDS` / `BEANIE_EXACT_MAX_ROUNDS`)
 
 `beanie_exact_init_key` takes the 32-byte concatenation `K || T` (both
