@@ -166,6 +166,9 @@ static fwht_status_t beanie_integral_gpu_cube_output_xor(
 #define SIMON32_INTEGRAL_CSV_EXTRA_HEADER "rounds_r1,rounds_r2,"
 #define SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options) \
     fprintf((output), "%u,%u,", beanie_integral_rounds_r1, beanie_integral_rounds_r2)
+#define SIMON32_INTEGRAL_REPORT_EXTRA(output) \
+    fprintf((output), "rounds-r1: %u\nrounds-r2: %u\n", \
+            beanie_integral_rounds_r1, beanie_integral_rounds_r2)
 #define SIMON32_EXACT_BLOCK_BITS BEANIE_EXACT_BLOCK_BITS
 #define simon32_exact_key_t beanie_exact_ushape_key_t
 #define simon32_exact_rounds_supported beanie_exact_rounds_supported
@@ -213,6 +216,7 @@ static void beanie_integral_print_usage(const char* program) {
             "  --v2-csv-output <p>   Finite component-count divisibility CSV.\n"
             "  --v2-top <n>          Candidates in the divisibility CSV (default: 256).\n"
             "  --zero-csv-output <p> All-key zero-component CSV.\n"
+            "  --report-output <p>   Constant-parity kernel-basis report.\n"
             "  --backend <name>      cpu or openmp (default: openmp).\n"
             "  --threads <n>         OpenMP thread count.\n"
             "  --dry-run             Print the cube plan without evaluating it.\n"

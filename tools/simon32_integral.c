@@ -20,8 +20,8 @@
 #define SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options) ((void)(output), (void)(options))
 #endif
 
-#ifndef SIMON32_INTEGRAL_PRINT_PLAN_EXTRA
-#define SIMON32_INTEGRAL_PRINT_PLAN_EXTRA() ((void)0)
+#ifndef SIMON32_INTEGRAL_REPORT_EXTRA
+#define SIMON32_INTEGRAL_REPORT_EXTRA(output) ((void)(output))
 #endif
 
 #include <errno.h>
@@ -49,6 +49,7 @@ typedef struct {
     uint32_t cube_mask;
     const char* v2_csv_output_path;
     const char* zero_csv_output_path;
+    const char* report_output_path;
     size_t key_count;
     size_t v2_top_k;
     fwht_backend_t backend;
@@ -95,6 +96,7 @@ static void simon32_integral_print_usage(const char* program) {
             "  --v2-csv-output <path>  Write top component-count divisibility candidates.\n"
             "  --v2-top <n>          Candidates to retain in the divisibility CSV (default: 256).\n"
             "  --zero-csv-output <path>  Write components with zero ones for every tested key.\n"
+            "  --report-output <path>  Write the constant-parity kernel-basis report.\n"
             "  --backend <name>      auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>         OpenMP thread count for CPU/OpenMP (default: runtime).\n"
             "  --gpu-device <n>      CUDA device index (default: 0).\n"
@@ -283,6 +285,14 @@ static int simon32_integral_parse_options(int argc,
             options->zero_csv_output_path = argv[index];
             continue;
         }
+        if (strcmp(argument, "--report-output") == 0) {
+            if (++index >= argc) {
+                fputs("Error: --report-output expects a path.\n", stderr);
+                return -1;
+            }
+            options->report_output_path = argv[index];
+            continue;
+        }
         if (strcmp(argument, "--backend") == 0) {
             if (++index >= argc || !simon32_integral_parse_backend(argv[index], &options->backend)) {
                 fputs("Error: --backend expects auto, cpu, openmp, or gpu.\n", stderr);
@@ -355,6 +365,14 @@ static int simon32_integral_parse_options(int argc,
     if (options->v2_csv_output_path != NULL && options->zero_csv_output_path != NULL &&
         strcmp(options->v2_csv_output_path, options->zero_csv_output_path) == 0) {
         fputs("Error: --v2-csv-output and --zero-csv-output must name distinct files.\n", stderr);
+        return -1;
+    }
+    if (options->report_output_path != NULL &&
+        ((options->v2_csv_output_path != NULL &&
+          strcmp(options->report_output_path, options->v2_csv_output_path) == 0) ||
+         (options->zero_csv_output_path != NULL &&
+          strcmp(options->report_output_path, options->zero_csv_output_path) == 0))) {
+        fputs("Error: --report-output must name a file distinct from CSV outputs.\n", stderr);
         return -1;
     }
     if ((options->v2_csv_output_path != NULL || options->zero_csv_output_path != NULL) &&
@@ -771,6 +789,94 @@ static int simon32_integral_write_zero_csv(const char* output_path,
     return 1;
 }
 
+static void simon32_integral_write_main_results(
+    FILE* output,
+    const uint32_t* output_xors,
+    size_t key_count,
+    const simon32_integral_constant_sum_t* constant_sum,
+    const uint32_t constant_parity_basis[SIMON32_EXACT_BLOCK_BITS],
+    size_t constant_parity_basis_count) {
+    size_t key_index;
+
+    for (key_index = 0u; key_index < key_count; ++key_index) {
+        fprintf(output, "  key %zu output XOR: 0x%08" PRIx32 "\n",
+                key_index + 1u, output_xors[key_index]);
+    }
+    if (constant_sum->is_constant) {
+        fprintf(output, "  output-XOR sum is constant over all tested keys: 0x%08" PRIx32 "\n",
+                constant_sum->expected_output_xor);
+    } else {
+        fprintf(output, "  output-XOR sum is not constant: expected 0x%08" PRIx32
+                ", key %zu has 0x%08" PRIx32 "\n",
+                constant_sum->expected_output_xor,
+                constant_sum->first_different_key_index + 1u,
+                constant_sum->first_different_output_xor);
+    }
+    fprintf(output, "  key-difference matrix rank: %zu\n", constant_sum->difference_rank);
+    fprintf(output, "  constant-parity output-mask kernel dimension: %zu\n",
+            constant_parity_basis_count);
+    for (key_index = 0u; key_index < constant_parity_basis_count; ++key_index) {
+        fprintf(output, "  kernel basis %zu: 0x%08" PRIx32 ", constant component parity: %u\n",
+                key_index + 1u,
+                constant_parity_basis[key_index],
+                simon32_integral_parity(constant_parity_basis[key_index] &
+                                        constant_sum->expected_output_xor));
+    }
+    if (key_count == 1u) {
+        fputs("  note: one key leaves cross-key constancy unconstrained.\n", output);
+    } else {
+        fputs("  note: the kernel is exact for this key sample; independent keys can only shrink it.\n",
+              output);
+    }
+}
+
+static int simon32_integral_write_report(
+    const char* output_path,
+    const simon32_integral_options_t* options,
+    unsigned int cube_dimension,
+    const uint32_t* output_xors,
+    size_t key_count,
+    const simon32_integral_constant_sum_t* constant_sum,
+    const uint32_t constant_parity_basis[SIMON32_EXACT_BLOCK_BITS],
+    size_t constant_parity_basis_count) {
+    char* temporary_path = simon32_integral_temporary_output_path(output_path);
+    FILE* output;
+
+    if (temporary_path == NULL) {
+        return 0;
+    }
+    output = fopen(temporary_path, "w");
+    if (output == NULL) {
+        free(temporary_path);
+        return 0;
+    }
+    fprintf(output, "%s exact cube/integral main results\n", SIMON32_INTEGRAL_CIPHER_NAME);
+    fprintf(output, "rounds: %u\n", options->rounds);
+    SIMON32_INTEGRAL_REPORT_EXTRA(output);
+    fprintf(output, "cube base: 0x%08" PRIx32 "\n", options->cube_base);
+    fprintf(output, "cube free mask: 0x%08" PRIx32 "\n", options->cube_mask);
+    fprintf(output, "cube dimension: %u\n", cube_dimension);
+    if (options->key_is_set) {
+        fprintf(output, "key: 0x%016" PRIx64 "\n", options->key);
+    } else {
+        fprintf(output, "tested keys: %zu\n", key_count);
+        fprintf(output, "seed: 0x%016" PRIx64 "\n", options->seed);
+    }
+    simon32_integral_write_main_results(output,
+                                        output_xors,
+                                        key_count,
+                                        constant_sum,
+                                        constant_parity_basis,
+                                        constant_parity_basis_count);
+    if (fclose(output) != 0 || rename(temporary_path, output_path) != 0) {
+        remove(temporary_path);
+        free(temporary_path);
+        return 0;
+    }
+    free(temporary_path);
+    return 1;
+}
+
 static int simon32_integral_use_gpu(const simon32_integral_options_t* options,
                                     unsigned int cube_dimension) {
 #ifdef SIMON32_INTEGRAL_FORCE_CPU_CUBE
@@ -825,6 +931,9 @@ static void simon32_integral_print_plan(const simon32_integral_options_t* option
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
         printf("  key-difference rows: %zu\n", options->key_count - 1u);
         printf("  property: affine constant-parity kernel over the tested key sample\n");
+    }
+    if (options->report_output_path != NULL) {
+        printf("  main-result report: %s\n", options->report_output_path);
     }
     if (!use_divisibility) {
         printf("  working memory: O(1) host plus O(number of GPU blocks) when using CUDA\n");
@@ -909,8 +1018,12 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    output_xors = (uint32_t*)malloc(key_count * sizeof(*output_xors));
+    if (output_xors == NULL) {
+        fputs("Error: unable to allocate output-XOR state.\n", stderr);
+        goto cleanup;
+    }
     if (use_divisibility) {
-        output_xors = (uint32_t*)malloc(key_count * sizeof(*output_xors));
         if (options.v2_csv_output_path != NULL) {
             min_count_v2 = (uint8_t*)malloc(spectrum_length * sizeof(*min_count_v2));
             key_count_at_min_v2 = (uint8_t*)malloc(spectrum_length * sizeof(*key_count_at_min_v2));
@@ -921,8 +1034,7 @@ int main(int argc, char** argv) {
             zero_count_survivors = (uint64_t*)malloc(
                 zero_count_survivor_words * sizeof(*zero_count_survivors));
         }
-        if (output_xors == NULL ||
-            (options.v2_csv_output_path != NULL &&
+        if ((options.v2_csv_output_path != NULL &&
              (min_count_v2 == NULL || key_count_at_min_v2 == NULL || v2_entries == NULL)) ||
             (options.zero_csv_output_path != NULL && zero_count_survivors == NULL)) {
             fputs("Error: unable to allocate divisibility state.\n", stderr);
@@ -970,12 +1082,9 @@ int main(int argc, char** argv) {
             goto cleanup;
         }
         for (key_index = 0u; key_index < key_count; ++key_index) {
-            printf("  key %zu output XOR: 0x%08" PRIx32 "\n",
-                   key_index + 1u,
-                   output_xors[key_index]);
-             simon32_integral_update_constant_sum(&constant_sum,
-                                output_xors[key_index],
-                                key_index);
+            simon32_integral_update_constant_sum(&constant_sum,
+                                                  output_xors[key_index],
+                                                  key_index);
         }
     } else {
         if (use_divisibility) {
@@ -1031,7 +1140,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Error: cube analysis failed: %s.\n", fwht_error_string(status));
                 goto cleanup;
             }
-            printf("  key %zu output XOR: 0x%08" PRIx32 "\n", key_index + 1u, output_xor);
+            output_xors[key_index] = output_xor;
             simon32_integral_update_constant_sum(&constant_sum, output_xor, key_index);
         }
     }
@@ -1062,33 +1171,25 @@ int main(int argc, char** argv) {
         goto cleanup;
     }
 
-    if (constant_sum.is_constant) {
-        printf("  output-XOR sum is constant over all tested keys: 0x%08" PRIx32 "\n",
-               constant_sum.expected_output_xor);
-    } else {
-        printf("  output-XOR sum is not constant: expected 0x%08" PRIx32
-               ", key %zu has 0x%08" PRIx32 "\n",
-               constant_sum.expected_output_xor,
-               constant_sum.first_different_key_index + 1u,
-               constant_sum.first_different_output_xor);
-    }
     constant_parity_basis_count = simon32_integral_kernel_basis(
         constant_sum.difference_pivots, constant_parity_basis);
-    printf("  key-difference matrix rank: %zu\n", constant_sum.difference_rank);
-    printf("  constant-parity output-mask kernel dimension: %zu\n",
-           constant_parity_basis_count);
-    for (key_index = 0u; key_index < constant_parity_basis_count; ++key_index) {
-        printf("  kernel basis %zu: 0x%08" PRIx32 ", constant component parity: %u\n",
-               key_index + 1u,
-               constant_parity_basis[key_index],
-               simon32_integral_parity(constant_parity_basis[key_index] &
-                                       constant_sum.expected_output_xor));
-    }
-    if (key_count == 1u) {
-        fputs("  note: one key leaves cross-key constancy unconstrained.\n", stdout);
-    } else {
-        fputs("  note: the kernel is exact for this key sample; independent keys can only shrink it.\n",
-              stdout);
+    simon32_integral_write_main_results(stdout,
+                                        output_xors,
+                                        key_count,
+                                        &constant_sum,
+                                        constant_parity_basis,
+                                        constant_parity_basis_count);
+    if (options.report_output_path != NULL &&
+        !simon32_integral_write_report(options.report_output_path,
+                                       &options,
+                                       cube_dimension,
+                                       output_xors,
+                                       key_count,
+                                       &constant_sum,
+                                       constant_parity_basis,
+                                       constant_parity_basis_count)) {
+        fprintf(stderr, "Error: unable to write %s.\n", options.report_output_path);
+        goto cleanup;
     }
     exit_code = 0;
 
