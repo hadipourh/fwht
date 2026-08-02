@@ -7,7 +7,9 @@ Supported tasks:
 - Linear analysis
 - Differential-linear analysis
 
-Target ciphers are small-block designs such as SIMON32, SPECK32, and KATAN32.
+Target ciphers are small-block designs such as SIMON32, SPECK32, KATAN32, and
+KeeLoq. KeeLoq's native CUDA analysis backend is documented in
+[`keeloq/README.md`](keeloq/README.md).
 
 ## General Rules
 

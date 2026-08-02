@@ -65,3 +65,14 @@ draft/paper/*
 # Generic Python caches
 **/__pycache__/
 otherlibs/
+
+# Generated sweep output
+ciphers/*/results/
+logs/
+results/
+nohup.out
+
+# CUDA profiler output
+*.ncu-rep
+*.nsys-rep
+*.qdrep

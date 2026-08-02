@@ -184,6 +184,18 @@ SIMON32_INTEGRAL_SRC = $(TOOLS_DIR)/simon32_integral.c
 SIMON32_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_simon32_integral.c
 SIMON32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_simon32_sweep_csv
 SIMON32_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_simon32_sweep_csv.c
+KEELOQ_CIPHER_DIR = ciphers/keeloq
+KEELOQ_TEST_BIN = $(BUILD_DIR)/test_keeloq_exact
+KEELOQ_LINEAR_BIN = $(BUILD_DIR)/keeloq_linear
+KEELOQ_LINEAR_SWEEP_BIN = $(BUILD_DIR)/keeloq_linear_sweep
+KEELOQ_DL_BIN = $(BUILD_DIR)/keeloq_dl
+KEELOQ_DL_SWEEP_BIN = $(BUILD_DIR)/keeloq_dl_sweep
+KEELOQ_MODULE_SRC = $(KEELOQ_CIPHER_DIR)/keeloq_exact.c
+KEELOQ_TEST_SRC = $(KEELOQ_CIPHER_DIR)/test_keeloq_exact.c
+KEELOQ_LINEAR_SRC = $(TOOLS_DIR)/keeloq_linear.c
+KEELOQ_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/keeloq_linear_sweep.c
+KEELOQ_DL_SRC = $(TOOLS_DIR)/keeloq_dl.c
+KEELOQ_DL_SWEEP_SRC = $(TOOLS_DIR)/keeloq_dl_sweep.c
 BYTE2_CIPHER_DIR = ciphers/byte2
 BYTE2_TEST_BIN = $(BUILD_DIR)/test_byte2_exact
 BYTE2_LINEAR_BIN = $(BUILD_DIR)/byte2_linear
@@ -236,6 +248,8 @@ CORE_CUDA_OBJS = $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CORE_CUDA_SRCS))
 CIPHER_CUDA_OBJS = $(patsubst ciphers/%.cu,$(BUILD_DIR)/ciphers/%.o,$(CIPHER_CUDA_SRCS))
 CUDA_SRCS = $(CORE_CUDA_SRCS) $(CIPHER_CUDA_SRCS)
 CUDA_OBJS = $(CORE_CUDA_OBJS) $(CIPHER_CUDA_OBJS)
+CIPHER_CPU_SUPPORT_SRCS = $(BEANIE_MODULE_SRC) $(KATAN32_MODULE_SRC) $(SIMON32_MODULE_SRC) $(SPECK32_MODULE_SRC) $(KEELOQ_MODULE_SRC)
+CIPHER_CPU_SUPPORT_OBJS = $(patsubst ciphers/%.c,$(BUILD_DIR)/ciphers/%.o,$(CIPHER_CPU_SUPPORT_SRCS))
 
 # Test files
 TEST_SRCS = $(TEST_DIR)/test_correctness.c
@@ -299,7 +313,7 @@ ifeq ($(HAS_CUDA),1)
 	ifndef NO_CUDA
 		ifeq ($(NVCC_TEST_OK),1)
 				USE_CUDA = 1
-				CFLAGS += -DUSE_CUDA -DFWHT_SIMON32_GPU_IMPLEMENTATION
+				CFLAGS += -DUSE_CUDA -DFWHT_SIMON32_GPU_IMPLEMENTATION -DFWHT_KEELOQ_GPU_IMPLEMENTATION
 				CXXFLAGS += -DUSE_CUDA
 		NVCCFLAGS += -DUSE_CUDA
 		CUDA_LDFLAGS = -L/usr/local/cuda/lib64 -lcudart
@@ -324,7 +338,7 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -394,7 +408,7 @@ endif
 shared: directories $(SHARED_LIB)
 
 ifeq ($(USE_CUDA),1)
-$(SHARED_LIB): $(OBJS) $(CUDA_OBJS)
+$(SHARED_LIB): $(OBJS) $(CUDA_OBJS) $(CIPHER_CPU_SUPPORT_OBJS)
 	@echo "Creating shared library (with CUDA): $@"
 	$(CC) $(SHARED_FLAGS) -o $@ $^ $(LDFLAGS) $(CUDA_LDFLAGS)
 else
@@ -425,6 +439,11 @@ $(BUILD_DIR)/ciphers/%.o: ciphers/%.cu $(BUILD_PLATFORM_STAMP)
 	@mkdir -p $(@D)
 	@echo "Compiling CUDA: $<"
 	$(NVCC) $(NVCCFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/ciphers/%.o: ciphers/%.c $(BUILD_PLATFORM_STAMP)
+	@mkdir -p $(@D)
+	@echo "Compiling: $<"
+	$(CC) $(CFLAGS) -fPIC -c $< -o $@
 
 $(KATAN32_MODULE_OBJ): $(KATAN32_MODULE_SRC) $(BUILD_PLATFORM_STAMP)
 	@echo "Compiling: $<"
@@ -462,7 +481,7 @@ ifeq ($(USE_CUDA),1)
 endif
 
 # Build benchmark executable
-bench: directories $(STATIC_LIB)
+bench: directories lib
 ifeq ($(USE_CUDA),1)
 	@echo "Building benchmark (CUDA enabled)..."
 	$(CXX) $(CXXFLAGS) $(BENCH_DIR)/fwht_bench.c -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BUILD_DIR)/fwht_bench -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -547,7 +566,7 @@ else
 endif
 
 # Run only CPU tests
-test-cpu: directories $(STATIC_LIB) $(TEST_OBJS)
+test-cpu: directories lib $(TEST_OBJS)
 	@echo "Building CPU test suite..."
 ifeq ($(USE_CUDA),1)
 	$(CXX) $(CXXFLAGS) $(TEST_OBJS) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) -o $(TEST_BIN) $(LDFLAGS) -lm -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -735,6 +754,27 @@ test-simon32-sweep-csv: directories lib
 	$(CC) $(CFLAGS) -Wno-unused-function $(SIMON32_SWEEP_CSV_TEST_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Running Simon32 sweep CSV self-test..."
 	@$(SIMON32_SWEEP_CSV_TEST_BIN)
+
+test-keeloq: directories lib
+	@echo "Building KeeLoq exact self-test..."
+	$(CC) $(CFLAGS) $(KEELOQ_TEST_SRC) $(KEELOQ_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KEELOQ_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@$(KEELOQ_TEST_BIN)
+
+keeloq-linear: directories lib
+	@echo "Building KeeLoq exact linear-analysis tool..."
+	$(CC) $(CFLAGS) $(KEELOQ_LINEAR_SRC) $(KEELOQ_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KEELOQ_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@$(MAKE) keeloq-linear-sweep NO_CUDA=$(NO_CUDA)
+
+keeloq-linear-sweep: directories lib
+	$(CC) $(CFLAGS) $(KEELOQ_LINEAR_SWEEP_SRC) $(KEELOQ_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KEELOQ_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+
+keeloq-dl: directories lib
+	@echo "Building KeeLoq exact differential-linear tool..."
+	$(CC) $(CFLAGS) $(KEELOQ_DL_SRC) $(KEELOQ_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KEELOQ_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@$(MAKE) keeloq-dl-sweep NO_CUDA=$(NO_CUDA)
+
+keeloq-dl-sweep: directories lib
+	$(CC) $(CFLAGS) $(KEELOQ_DL_SWEEP_SRC) $(KEELOQ_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KEELOQ_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 
 test-byte2: directories lib
 	@echo "Building byte2 exact self-test..."

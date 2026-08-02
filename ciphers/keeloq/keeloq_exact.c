@@ -1,0 +1,1164 @@
+/*
+ * KeeLoq round function adapted for libfwht on 2026-08-01 from
+ * https://github.com/hadipourh/KeeLoq (GPL-3.0), revision 58485b2.
+ * Exact-analysis scaffolding follows this repository's Simon32 backend.
+ */
+#include "keeloq_exact.h"
+
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+static const double kKeeLoqExactNormalization = 1.0 / 4294967296.0;
+
+static uint64_t keeloq_exact_load_le64(const uint8_t* src) {
+    uint64_t value = 0u;
+    unsigned int index;
+    for (index = 0u; index < KEELOQ_EXACT_KEY_BYTES; ++index) {
+        value |= (uint64_t)src[index] << (8u * index);
+    }
+    return value;
+}
+
+static unsigned int keeloq_exact_lowest_set_bit_index(uint32_t value) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned int)__builtin_ctz(value);
+#else
+    unsigned int index = 0u;
+
+    while ((value & 1u) == 0u) {
+        value >>= 1u;
+        ++index;
+    }
+    return index;
+#endif
+}
+
+static uint64_t keeloq_exact_expand_zero_bit(uint64_t compressed_value,
+                                              unsigned int zero_bit_index) {
+    const uint64_t lower_mask = (zero_bit_index == 0u)
+        ? 0u
+        : ((UINT64_C(1) << zero_bit_index) - 1u);
+    const uint64_t lower = compressed_value & lower_mask;
+    const uint64_t upper = compressed_value & ~lower_mask;
+
+    return lower | (upper << 1u);
+}
+
+static unsigned int keeloq_exact_nlf(uint32_t state, int inverse) {
+    const uint32_t input = inverse
+        ? (((state >> 30u) & 1u) << 4u) | (((state >> 25u) & 1u) << 3u) |
+          (((state >> 19u) & 1u) << 2u) | (((state >> 8u) & 1u) << 1u) | (state & 1u)
+        : (((state >> 31u) & 1u) << 4u) | (((state >> 26u) & 1u) << 3u) |
+          (((state >> 20u) & 1u) << 2u) | (((state >> 9u) & 1u) << 1u) |
+          ((state >> 1u) & 1u);
+    return (unsigned int)((KEELOQ_EXACT_NLF >> input) & 1u);
+}
+
+static fwht_status_t keeloq_exact_validate_schedule(const keeloq_exact_key_t* schedule) {
+    if (schedule == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    if (!keeloq_exact_rounds_supported(schedule->rounds)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t keeloq_exact_validate_full_length(size_t length) {
+    const size_t domain_size = keeloq_exact_domain_size();
+
+    if (domain_size == 0u || length != domain_size) {
+        return FWHT_ERROR_INVALID_SIZE;
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t keeloq_exact_transform_and_normalize(fwht_context_t* ctx,
+                                                           double* spectrum,
+                                                           size_t spectrum_length) {
+    fwht_status_t status;
+    long long index;
+
+    status = (ctx != NULL)
+        ? fwht_transform_f64(ctx, spectrum, spectrum_length)
+        : fwht_f64(spectrum, spectrum_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (spectrum_length >= (size_t)(1u << 20))
+#endif
+    for (index = 0; index < (long long)spectrum_length; ++index) {
+        spectrum[(size_t)index] *= kKeeLoqExactNormalization;
+    }
+    return FWHT_SUCCESS;
+}
+
+int keeloq_exact_rounds_supported(unsigned int rounds) {
+    return rounds >= 1u && rounds <= KEELOQ_EXACT_MAX_ROUNDS;
+}
+
+int keeloq_exact_init_key(keeloq_exact_key_t* schedule,
+                           const uint8_t master_key[KEELOQ_EXACT_KEY_BYTES],
+                           unsigned int rounds) {
+    if (schedule == NULL || master_key == NULL || !keeloq_exact_rounds_supported(rounds)) {
+        return 0;
+    }
+
+    memset(schedule, 0, sizeof(*schedule));
+    schedule->master_key = keeloq_exact_load_le64(master_key);
+    schedule->rounds = rounds;
+
+    return 1;
+}
+
+int keeloq_exact_init_key_le64(keeloq_exact_key_t* schedule,
+                                uint64_t master_key,
+                                unsigned int rounds) {
+    if (schedule == NULL || !keeloq_exact_rounds_supported(rounds)) return 0;
+    memset(schedule, 0, sizeof(*schedule));
+    schedule->master_key = master_key;
+    schedule->rounds = rounds;
+    return 1;
+}
+
+uint32_t keeloq_exact_encrypt_block(const keeloq_exact_key_t* schedule, uint32_t plaintext) {
+    uint32_t state = plaintext;
+    unsigned int round_index;
+
+    if (schedule == NULL) {
+        return 0u;
+    }
+
+    for (round_index = 0; round_index < schedule->rounds; ++round_index) {
+        const unsigned int feedback = (unsigned int)((schedule->master_key >> (round_index & 63u)) & 1u) ^
+            ((state >> 16u) & 1u) ^ (state & 1u) ^ keeloq_exact_nlf(state, 0);
+        state = (state >> 1u) | ((uint32_t)feedback << 31u);
+    }
+    return state;
+}
+
+uint32_t keeloq_exact_decrypt_block(const keeloq_exact_key_t* schedule, uint32_t ciphertext) {
+    uint32_t state = ciphertext;
+    unsigned int round_index;
+
+    if (schedule == NULL) {
+        return 0u;
+    }
+
+    for (round_index = 0u; round_index < schedule->rounds; ++round_index) {
+        const unsigned int key_index = (schedule->rounds - 1u - round_index) & 63u;
+        const unsigned int feedback = (unsigned int)((schedule->master_key >> key_index) & 1u) ^
+            ((state >> 31u) & 1u) ^ ((state >> 15u) & 1u) ^ keeloq_exact_nlf(state, 1);
+        state = (state << 1u) | feedback;
+    }
+    return state;
+}
+
+fwht_status_t keeloq_exact_cube_output_xor(const keeloq_exact_key_t* schedule,
+                                            uint32_t cube_base,
+                                            uint32_t cube_mask,
+                                            uint32_t* out_output_xor) {
+    fwht_status_t status;
+    uint32_t free_bits[KEELOQ_EXACT_BLOCK_BITS];
+    uint32_t remaining_mask = cube_mask;
+    uint32_t output_xor = 0u;
+    unsigned int cube_dimension = 0u;
+    uint64_t cube_size;
+
+    if (out_output_xor == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = keeloq_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if ((cube_base & cube_mask) != 0u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    while (remaining_mask != 0u) {
+        free_bits[cube_dimension++] = remaining_mask & (~remaining_mask + 1u);
+        remaining_mask &= remaining_mask - 1u;
+    }
+    cube_size = UINT64_C(1) << cube_dimension;
+
+#ifdef _OPENMP
+    if (cube_size >= UINT64_C(1) << 16u) {
+        #pragma omp parallel
+        {
+            const unsigned int thread_index = (unsigned int)omp_get_thread_num();
+            const unsigned int thread_count = (unsigned int)omp_get_num_threads();
+            const uint64_t start = cube_size * thread_index / thread_count;
+            const uint64_t end = cube_size * (thread_index + 1u) / thread_count;
+            uint64_t gray_code = start ^ (start >> 1u);
+            uint32_t plaintext = cube_base;
+            uint32_t partial_output_xor = 0u;
+
+            while (gray_code != 0u) {
+                const unsigned int bit_index =
+                    keeloq_exact_lowest_set_bit_index((uint32_t)gray_code);
+                plaintext ^= free_bits[bit_index];
+                gray_code &= gray_code - 1u;
+            }
+            for (uint64_t cube_index = start; cube_index < end; ++cube_index) {
+                partial_output_xor ^= keeloq_exact_encrypt_block(schedule, plaintext);
+                if (cube_index + 1u < end) {
+                    const uint64_t next_gray_code = (cube_index + 1u) ^ ((cube_index + 1u) >> 1u);
+                    const unsigned int bit_index = keeloq_exact_lowest_set_bit_index(
+                        (uint32_t)((cube_index ^ (cube_index >> 1u)) ^ next_gray_code));
+                    plaintext ^= free_bits[bit_index];
+                }
+            }
+
+            #pragma omp critical
+            output_xor ^= partial_output_xor;
+        }
+    } else
+#endif
+    {
+        uint64_t gray_code = 0u;
+        uint32_t plaintext = cube_base;
+        uint64_t cube_index;
+
+        for (cube_index = 0u; cube_index < cube_size; ++cube_index) {
+            output_xor ^= keeloq_exact_encrypt_block(schedule, plaintext);
+            if (cube_index + 1u < cube_size) {
+                const uint64_t next_gray_code = (cube_index + 1u) ^ ((cube_index + 1u) >> 1u);
+                const unsigned int bit_index = keeloq_exact_lowest_set_bit_index(
+                    (uint32_t)(gray_code ^ next_gray_code));
+                plaintext ^= free_bits[bit_index];
+                gray_code = next_gray_code;
+            }
+        }
+    }
+
+    *out_output_xor = output_xor;
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t keeloq_exact_cube_output_histogram(const keeloq_exact_key_t* schedule,
+                                                   uint32_t cube_base,
+                                                   uint32_t cube_mask,
+                                                   double* out_histogram,
+                                                   size_t histogram_length) {
+    fwht_status_t status;
+    const uint64_t cube_size = UINT64_C(1) << keeloq_exact_hamming_weight(cube_mask);
+    long long cube_index;
+
+    if (out_histogram == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = keeloq_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    status = keeloq_exact_validate_full_length(histogram_length);
+    if (status != FWHT_SUCCESS || (cube_base & cube_mask) != 0u) {
+        return status == FWHT_SUCCESS ? FWHT_ERROR_INVALID_ARGUMENT : status;
+    }
+
+    memset(out_histogram, 0, histogram_length * sizeof(*out_histogram));
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (cube_size >= UINT64_C(1) << 16u)
+#endif
+    for (cube_index = 0; cube_index < (long long)cube_size; ++cube_index) {
+        uint64_t compressed_index = (uint64_t)cube_index;
+        uint32_t remaining_mask = cube_mask;
+        uint32_t plaintext = cube_base;
+        uint32_t ciphertext;
+
+        while (remaining_mask != 0u) {
+            const uint32_t free_bit = remaining_mask & (~remaining_mask + 1u);
+
+            if ((compressed_index & UINT64_C(1)) != 0u) {
+                plaintext |= free_bit;
+            }
+            compressed_index >>= 1u;
+            remaining_mask &= remaining_mask - 1u;
+        }
+        ciphertext = keeloq_exact_encrypt_block(schedule, plaintext);
+#ifdef _OPENMP
+        #pragma omp atomic update
+#endif
+        out_histogram[ciphertext] += 1.0;
+    }
+    return FWHT_SUCCESS;
+}
+
+unsigned int keeloq_exact_hamming_weight(uint32_t value) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned int)__builtin_popcount(value);
+#else
+    unsigned int weight = 0u;
+    while (value != 0u) {
+        value &= value - 1u;
+        ++weight;
+    }
+    return weight;
+#endif
+}
+
+int keeloq_exact_has_hamming_weight_one_or_two(uint32_t value) {
+    const unsigned int weight = keeloq_exact_hamming_weight(value);
+    return weight == 1u || weight == 2u;
+}
+
+size_t keeloq_exact_hamming_weight_one_two_count(void) {
+    return 32u + (32u * 31u) / 2u;
+}
+
+size_t keeloq_exact_enumerate_hamming_weight_one_two(uint32_t* out_values, size_t capacity) {
+    size_t index = 0u;
+    unsigned int first_bit;
+    unsigned int second_bit;
+
+    for (first_bit = 0u; first_bit < KEELOQ_EXACT_BLOCK_BITS; ++first_bit) {
+        if (out_values != NULL && index < capacity) {
+            out_values[index] = UINT32_C(1) << first_bit;
+        }
+        ++index;
+    }
+
+    for (first_bit = 0u; first_bit < KEELOQ_EXACT_BLOCK_BITS; ++first_bit) {
+        for (second_bit = first_bit + 1u; second_bit < KEELOQ_EXACT_BLOCK_BITS; ++second_bit) {
+            if (out_values != NULL && index < capacity) {
+                out_values[index] = (UINT32_C(1) << first_bit) | (UINT32_C(1) << second_bit);
+            }
+            ++index;
+        }
+    }
+
+    return index;
+}
+
+size_t keeloq_exact_domain_size(void) {
+    if (sizeof(size_t) < sizeof(uint64_t)) {
+        return 0u;
+    }
+    return ((size_t)1u) << KEELOQ_EXACT_BLOCK_BITS;
+}
+
+size_t keeloq_exact_required_codebook_bytes(void) {
+    const size_t domain_size = keeloq_exact_domain_size();
+
+    if (domain_size == 0u || domain_size > SIZE_MAX / sizeof(uint32_t)) {
+        return 0u;
+    }
+    return domain_size * sizeof(uint32_t);
+}
+
+size_t keeloq_exact_required_spectrum_bytes(void) {
+    const size_t domain_size = keeloq_exact_domain_size();
+
+    if (domain_size == 0u || domain_size > SIZE_MAX / sizeof(double)) {
+        return 0u;
+    }
+    return domain_size * sizeof(double);
+}
+
+fwht_status_t keeloq_exact_build_forward_codebook(const keeloq_exact_key_t* schedule,
+                                                   uint32_t* codebook,
+                                                   size_t codebook_length) {
+    fwht_status_t status;
+    long long value;
+
+    status = keeloq_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (codebook == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = keeloq_exact_validate_full_length(codebook_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (codebook_length >= (size_t)(1u << 20))
+#endif
+    for (value = 0; value < (long long)codebook_length; ++value) {
+        codebook[(size_t)value] = keeloq_exact_encrypt_block(schedule, (uint32_t)(uint64_t)value);
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t keeloq_exact_build_inverse_codebook(const keeloq_exact_key_t* schedule,
+                                                   uint32_t* codebook,
+                                                   size_t codebook_length) {
+    fwht_status_t status;
+    long long value;
+
+    status = keeloq_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (codebook == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = keeloq_exact_validate_full_length(codebook_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (codebook_length >= (size_t)(1u << 20))
+#endif
+    for (value = 0; value < (long long)codebook_length; ++value) {
+        codebook[(size_t)value] = keeloq_exact_decrypt_block(schedule, (uint32_t)(uint64_t)value);
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t keeloq_exact_fill_linear_input_truth_table(const keeloq_exact_key_t* schedule,
+                                                          uint32_t output_mask,
+                                                          const uint32_t* forward_codebook,
+                                                          double* truth_table,
+                                                          size_t truth_table_length) {
+    fwht_status_t status;
+    long long value;
+
+    status = keeloq_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (truth_table == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = keeloq_exact_validate_full_length(truth_table_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (truth_table_length >= (size_t)(1u << 20))
+#endif
+    for (value = 0; value < (long long)truth_table_length; ++value) {
+        const uint32_t output = (forward_codebook != NULL)
+            ? forward_codebook[(size_t)value]
+            : keeloq_exact_encrypt_block(schedule, (uint32_t)(uint64_t)value);
+
+        truth_table[(size_t)value] = (keeloq_exact_hamming_weight(output & output_mask) & 1u) ? -1.0 : 1.0;
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t keeloq_exact_fill_linear_output_truth_table(const keeloq_exact_key_t* schedule,
+                                                           uint32_t input_mask,
+                                                           const uint32_t* inverse_codebook,
+                                                           double* truth_table,
+                                                           size_t truth_table_length) {
+    fwht_status_t status;
+    long long value;
+
+    status = keeloq_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (truth_table == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = keeloq_exact_validate_full_length(truth_table_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (truth_table_length >= (size_t)(1u << 20))
+#endif
+    for (value = 0; value < (long long)truth_table_length; ++value) {
+        const uint32_t input = (inverse_codebook != NULL)
+            ? inverse_codebook[(size_t)value]
+            : keeloq_exact_decrypt_block(schedule, (uint32_t)(uint64_t)value);
+
+        truth_table[(size_t)value] = (keeloq_exact_hamming_weight(input & input_mask) & 1u) ? -1.0 : 1.0;
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t keeloq_exact_linear_input_spectrum_from_output_mask(const keeloq_exact_key_t* schedule,
+                                                                   uint32_t output_mask,
+                                                                   const uint32_t* forward_codebook,
+                                                                   fwht_context_t* ctx,
+                                                                   double* spectrum,
+                                                                   size_t spectrum_length) {
+    fwht_status_t status = keeloq_exact_fill_linear_input_truth_table(schedule,
+                                                                       output_mask,
+                                                                       forward_codebook,
+                                                                       spectrum,
+                                                                       spectrum_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return keeloq_exact_transform_and_normalize(ctx, spectrum, spectrum_length);
+}
+
+fwht_status_t keeloq_exact_linear_output_spectrum_from_input_mask(const keeloq_exact_key_t* schedule,
+                                                                   uint32_t input_mask,
+                                                                   const uint32_t* inverse_codebook,
+                                                                   fwht_context_t* ctx,
+                                                                   double* spectrum,
+                                                                   size_t spectrum_length) {
+    fwht_status_t status = keeloq_exact_fill_linear_output_truth_table(schedule,
+                                                                        input_mask,
+                                                                        inverse_codebook,
+                                                                        spectrum,
+                                                                        spectrum_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return keeloq_exact_transform_and_normalize(ctx, spectrum, spectrum_length);
+}
+
+fwht_status_t keeloq_exact_fill_dl_output_histogram_from_input_difference(const keeloq_exact_key_t* schedule,
+                                                                           uint32_t input_difference,
+                                                                           const uint32_t* forward_codebook,
+                                                                           double* histogram,
+                                                                           size_t histogram_length) {
+    fwht_status_t status;
+    const uint64_t domain_length = (uint64_t)histogram_length;
+
+    status = keeloq_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (histogram == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = keeloq_exact_validate_full_length(histogram_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    memset(histogram, 0, histogram_length * sizeof(*histogram));
+    if (input_difference == 0u) {
+        histogram[0] = (double)domain_length;
+        return FWHT_SUCCESS;
+    }
+
+    {
+        const unsigned int split_bit = keeloq_exact_lowest_set_bit_index(input_difference);
+        const long long pair_count = (long long)(domain_length >> 1u);
+        long long pair_index;
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (pair_count >= (long long)(1u << 20))
+#endif
+        for (pair_index = 0; pair_index < pair_count; ++pair_index) {
+            const uint64_t value = keeloq_exact_expand_zero_bit((uint64_t)pair_index, split_bit);
+            const uint64_t paired = value ^ (uint64_t)input_difference;
+            uint32_t left;
+            uint32_t right;
+            uint32_t derivative;
+
+            left = (forward_codebook != NULL)
+                ? forward_codebook[(size_t)value]
+                : keeloq_exact_encrypt_block(schedule, (uint32_t)value);
+            right = (forward_codebook != NULL)
+                ? forward_codebook[(size_t)paired]
+                : keeloq_exact_encrypt_block(schedule, (uint32_t)paired);
+            derivative = left ^ right;
+
+#ifdef _OPENMP
+            #pragma omp atomic update
+#endif
+            histogram[(size_t)derivative] += 2.0;
+        }
+    }
+
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t keeloq_exact_fill_dl_input_histogram_from_output_difference(const keeloq_exact_key_t* schedule,
+                                                                           uint32_t output_difference,
+                                                                           const uint32_t* inverse_codebook,
+                                                                           double* histogram,
+                                                                           size_t histogram_length) {
+    fwht_status_t status;
+    const uint64_t domain_length = (uint64_t)histogram_length;
+
+    status = keeloq_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (histogram == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = keeloq_exact_validate_full_length(histogram_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    memset(histogram, 0, histogram_length * sizeof(*histogram));
+    if (output_difference == 0u) {
+        histogram[0] = (double)domain_length;
+        return FWHT_SUCCESS;
+    }
+
+    {
+        const unsigned int split_bit = keeloq_exact_lowest_set_bit_index(output_difference);
+        const long long pair_count = (long long)(domain_length >> 1u);
+        long long pair_index;
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (pair_count >= (long long)(1u << 20))
+#endif
+        for (pair_index = 0; pair_index < pair_count; ++pair_index) {
+            const uint64_t value = keeloq_exact_expand_zero_bit((uint64_t)pair_index, split_bit);
+            const uint64_t paired = value ^ (uint64_t)output_difference;
+            uint32_t left;
+            uint32_t right;
+            uint32_t derivative;
+
+            left = (inverse_codebook != NULL)
+                ? inverse_codebook[(size_t)value]
+                : keeloq_exact_decrypt_block(schedule, (uint32_t)value);
+            right = (inverse_codebook != NULL)
+                ? inverse_codebook[(size_t)paired]
+                : keeloq_exact_decrypt_block(schedule, (uint32_t)paired);
+            derivative = left ^ right;
+
+#ifdef _OPENMP
+            #pragma omp atomic update
+#endif
+            histogram[(size_t)derivative] += 2.0;
+        }
+    }
+
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t keeloq_exact_dl_output_spectrum_from_input_difference(const keeloq_exact_key_t* schedule,
+                                                                     uint32_t input_difference,
+                                                                     const uint32_t* forward_codebook,
+                                                                     fwht_context_t* ctx,
+                                                                     double* spectrum,
+                                                                     size_t spectrum_length) {
+    fwht_status_t status = keeloq_exact_fill_dl_output_histogram_from_input_difference(schedule,
+                                                                                        input_difference,
+                                                                                        forward_codebook,
+                                                                                        spectrum,
+                                                                                        spectrum_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return keeloq_exact_transform_and_normalize(ctx, spectrum, spectrum_length);
+}
+
+fwht_status_t keeloq_exact_dl_input_spectrum_from_output_difference(const keeloq_exact_key_t* schedule,
+                                                                     uint32_t output_difference,
+                                                                     const uint32_t* inverse_codebook,
+                                                                     fwht_context_t* ctx,
+                                                                     double* spectrum,
+                                                                     size_t spectrum_length) {
+    fwht_status_t status = keeloq_exact_fill_dl_input_histogram_from_output_difference(schedule,
+                                                                                        output_difference,
+                                                                                        inverse_codebook,
+                                                                                        spectrum,
+                                                                                        spectrum_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    return keeloq_exact_transform_and_normalize(ctx, spectrum, spectrum_length);
+}
+
+void keeloq_exact_accumulate_squared_values(double* sum_squared,
+                                             const double* values,
+                                             size_t length) {
+    long long index;
+
+    if (sum_squared == NULL || values == NULL) {
+        return;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (length >= (size_t)(1u << 20))
+#endif
+    for (index = 0; index < (long long)length; ++index) {
+        const double value = values[(size_t)index];
+        sum_squared[(size_t)index] += value * value;
+    }
+}
+
+void keeloq_exact_finish_rms(double* out_rms,
+                              const double* sum_squared,
+                              size_t length,
+                              size_t key_count) {
+    long long index;
+
+    if (out_rms == NULL || sum_squared == NULL || key_count == 0u) {
+        return;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (length >= (size_t)(1u << 20))
+#endif
+    for (index = 0; index < (long long)length; ++index) {
+        out_rms[(size_t)index] = sqrt(sum_squared[(size_t)index] / (double)key_count);
+    }
+}
+
+ #ifdef USE_CUDA
+extern fwht_status_t fwht_keeloq_gpu_build_forward_codebook(const keeloq_exact_key_t* schedule,
+                                                              uint32_t* codebook,
+                                                              size_t codebook_length,
+                                                              int gpu_device);
+extern fwht_status_t fwht_keeloq_gpu_build_inverse_codebook(const keeloq_exact_key_t* schedule,
+                                                              uint32_t* codebook,
+                                                              size_t codebook_length,
+                                                              int gpu_device);
+extern fwht_status_t fwht_keeloq_gpu_cube_output_xor(const keeloq_exact_key_t* schedule,
+                                                       uint32_t cube_base,
+                                                       uint32_t cube_mask,
+                                                       uint32_t* out_output_xor,
+                                                       int gpu_device);
+extern fwht_status_t fwht_keeloq_gpu_cube_divisibility(
+    const keeloq_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device);
+#endif
+
+fwht_status_t keeloq_exact_gpu_build_forward_codebook(const keeloq_exact_key_t* schedule,
+                                                        uint32_t* codebook,
+                                                        size_t codebook_length,
+                                                        int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_keeloq_gpu_build_forward_codebook(schedule, codebook, codebook_length, gpu_device);
+#else
+    (void)schedule;
+    (void)codebook;
+    (void)codebook_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_build_inverse_codebook(const keeloq_exact_key_t* schedule,
+                                                        uint32_t* codebook,
+                                                        size_t codebook_length,
+                                                        int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_keeloq_gpu_build_inverse_codebook(schedule, codebook, codebook_length, gpu_device);
+#else
+    (void)schedule;
+    (void)codebook;
+    (void)codebook_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_cube_output_xor(const keeloq_exact_key_t* schedule,
+                                                uint32_t cube_base,
+                                                uint32_t cube_mask,
+                                                uint32_t* out_output_xor,
+                                                int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_keeloq_gpu_cube_output_xor(schedule,
+                                             cube_base,
+                                             cube_mask,
+                                             out_output_xor,
+                                             gpu_device);
+#else
+    (void)schedule;
+    (void)cube_base;
+    (void)cube_mask;
+    (void)out_output_xor;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_cube_divisibility(
+    const keeloq_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_keeloq_gpu_cube_divisibility(schedules,
+                                              key_count,
+                                              cube_base,
+                                              cube_mask,
+                                              track_count_v2,
+                                              track_zero_counts,
+                                              out_min_count_v2,
+                                              out_key_count_at_min_v2,
+                                              out_zero_count_survivors,
+                                              zero_count_survivor_words,
+                                              out_output_xors,
+                                              gpu_device);
+#else
+    (void)schedules;
+    (void)key_count;
+    (void)cube_base;
+    (void)cube_mask;
+    (void)track_count_v2;
+    (void)track_zero_counts;
+    (void)out_min_count_v2;
+    (void)out_key_count_at_min_v2;
+    (void)out_zero_count_survivors;
+    (void)zero_count_survivor_words;
+    (void)out_output_xors;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+extern keeloq_exact_gpu_context_t* fwht_keeloq_gpu_context_create(size_t spectrum_length,
+                                                                     size_t max_chunk_size,
+                                                                     size_t max_top_k,
+                                                                     int gpu_device);
+extern void fwht_keeloq_gpu_context_destroy(keeloq_exact_gpu_context_t* ctx);
+extern fwht_status_t fwht_keeloq_gpu_linear_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
+                                                               unsigned int rounds,
+                                                               const uint64_t* master_keys,
+                                                               size_t key_count,
+                                                               int fixed_input_side,
+                                                               const uint32_t* fixed_masks,
+                                                               size_t mask_count,
+                                                               int use_codebook,
+                                                               size_t top_k,
+                                                               keeloq_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_keeloq_gpu_dl_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
+                                                           unsigned int rounds,
+                                                           const uint64_t* master_keys,
+                                                           size_t key_count,
+                                                           const uint32_t* input_differences,
+                                                           size_t difference_count,
+                                                           int use_codebook,
+                                                           size_t top_k,
+                                                           keeloq_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_keeloq_gpu_linear_sweep_chunk_aux(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    keeloq_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    keeloq_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    keeloq_exact_v2_entry_t* out_v2_entries);
+extern fwht_status_t fwht_keeloq_gpu_dl_sweep_chunk_aux(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    keeloq_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    keeloq_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    keeloq_exact_v2_entry_t* out_v2_entries);
+extern size_t fwht_keeloq_gpu_auxiliary_temporary_bytes(size_t selector_count,
+                                                          size_t v2_top_k);
+extern fwht_status_t fwht_keeloq_gpu_linear_discovery_chunk_stable(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t top_k,
+    keeloq_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_keeloq_gpu_dl_discovery_chunk_stable(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t top_k,
+    keeloq_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t* ctx,
+                                                              unsigned int rounds,
+                                                              const uint64_t* master_keys,
+                                                              size_t key_count,
+                                                              uint32_t input_difference,
+                                                              uint32_t output_mask,
+                                                              double* out_values,
+                                                              double* out_rms,
+                                                              int gpu_device);
+#endif
+
+keeloq_exact_gpu_context_t* keeloq_exact_gpu_context_create(size_t spectrum_length,
+                                                              size_t max_chunk_size,
+                                                              size_t max_top_k,
+                                                              int gpu_device) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    return fwht_keeloq_gpu_context_create(spectrum_length,
+                                           max_chunk_size,
+                                           max_top_k,
+                                           gpu_device);
+#else
+    (void)spectrum_length;
+    (void)max_chunk_size;
+    (void)max_top_k;
+    (void)gpu_device;
+    return NULL;
+#endif
+}
+
+void keeloq_exact_gpu_context_destroy(keeloq_exact_gpu_context_t* ctx) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    fwht_keeloq_gpu_context_destroy(ctx);
+#else
+    (void)ctx;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_linear_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
+                                                         unsigned int rounds,
+                                                         const uint64_t* master_keys,
+                                                         size_t key_count,
+                                                         int fixed_input_side,
+                                                         const uint32_t* fixed_masks,
+                                                         size_t mask_count,
+                                                         int use_codebook,
+                                                         size_t top_k,
+                                                         keeloq_exact_top_entry_t* out_top_entries) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    return fwht_keeloq_gpu_linear_sweep_chunk_topk(ctx,
+                                                     rounds,
+                                                     master_keys,
+                                                     key_count,
+                                                     fixed_input_side,
+                                                     fixed_masks,
+                                                     mask_count,
+                                                     use_codebook,
+                                                     top_k,
+                                                     out_top_entries);
+#else
+    (void)ctx;
+    (void)rounds;
+    (void)master_keys;
+    (void)key_count;
+    (void)fixed_input_side;
+    (void)fixed_masks;
+    (void)mask_count;
+    (void)use_codebook;
+    (void)top_k;
+    (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_dl_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
+                                                     unsigned int rounds,
+                                                     const uint64_t* master_keys,
+                                                     size_t key_count,
+                                                     const uint32_t* input_differences,
+                                                     size_t difference_count,
+                                                     int use_codebook,
+                                                     size_t top_k,
+                                                     keeloq_exact_top_entry_t* out_top_entries) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    return fwht_keeloq_gpu_dl_sweep_chunk_topk(ctx,
+                                                 rounds,
+                                                 master_keys,
+                                                 key_count,
+                                                 input_differences,
+                                                 difference_count,
+                                                 use_codebook,
+                                                 top_k,
+                                                 out_top_entries);
+#else
+    (void)ctx;
+    (void)rounds;
+    (void)master_keys;
+    (void)key_count;
+    (void)input_differences;
+    (void)difference_count;
+    (void)use_codebook;
+    (void)top_k;
+    (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_linear_sweep_chunk_aux(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    keeloq_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    keeloq_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    keeloq_exact_v2_entry_t* out_v2_entries) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    return fwht_keeloq_gpu_linear_sweep_chunk_aux(
+        ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
+        use_codebook, discovery_mode, top_k, out_top_entries, out_zero_survivors,
+        zero_words_per_selector, v2_top_k, out_v2_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count; (void)fixed_input_side;
+    (void)fixed_masks; (void)mask_count; (void)use_codebook; (void)discovery_mode;
+    (void)top_k; (void)out_top_entries; (void)out_zero_survivors;
+    (void)zero_words_per_selector; (void)v2_top_k; (void)out_v2_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_dl_sweep_chunk_aux(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    keeloq_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    keeloq_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    keeloq_exact_v2_entry_t* out_v2_entries) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    return fwht_keeloq_gpu_dl_sweep_chunk_aux(
+        ctx, rounds, master_keys, key_count, input_differences, difference_count,
+        use_codebook, discovery_mode, top_k, out_top_entries, out_zero_survivors,
+        zero_words_per_selector, v2_top_k, out_v2_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count;
+    (void)input_differences; (void)difference_count; (void)use_codebook;
+    (void)discovery_mode; (void)top_k; (void)out_top_entries;
+    (void)out_zero_survivors; (void)zero_words_per_selector; (void)v2_top_k;
+    (void)out_v2_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+size_t keeloq_exact_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    return fwht_keeloq_gpu_auxiliary_temporary_bytes(selector_count, v2_top_k);
+#else
+    (void)selector_count;
+    (void)v2_top_k;
+    return 0u;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_linear_discovery_chunk_stable(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t top_k,
+    keeloq_exact_top_entry_t* out_top_entries) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    return fwht_keeloq_gpu_linear_discovery_chunk_stable(
+        ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
+        use_codebook, top_k, out_top_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count; (void)fixed_input_side;
+    (void)fixed_masks; (void)mask_count; (void)use_codebook; (void)top_k;
+    (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_dl_discovery_chunk_stable(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t top_k,
+    keeloq_exact_top_entry_t* out_top_entries) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    return fwht_keeloq_gpu_dl_discovery_chunk_stable(
+        ctx, rounds, master_keys, key_count, input_differences, difference_count,
+        use_codebook, top_k, out_top_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count;
+    (void)input_differences; (void)difference_count; (void)use_codebook;
+    (void)top_k; (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t* ctx,
+                                                        unsigned int rounds,
+                                                        const uint64_t* master_keys,
+                                                        size_t key_count,
+                                                        uint32_t input_difference,
+                                                        uint32_t output_mask,
+                                                        double* out_values,
+                                                        double* out_rms,
+                                                        int gpu_device) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    return fwht_keeloq_gpu_dl_pinned_coefficients(ctx,
+                                                    rounds,
+                                                    master_keys,
+                                                    key_count,
+                                                    input_difference,
+                                                    output_mask,
+                                                    out_values,
+                                                    out_rms,
+                                                    gpu_device);
+#else
+    (void)ctx;
+    (void)rounds;
+    (void)master_keys;
+    (void)key_count;
+    (void)input_difference;
+    (void)output_mask;
+    (void)out_values;
+    (void)out_rms;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}

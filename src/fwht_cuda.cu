@@ -223,13 +223,6 @@ static fwht_status_t fwht_cuda_ensure_device_state(void) {
     return FWHT_SUCCESS;
 }
 
-static unsigned int fwht_cuda_warp_size(void) {
-    if (g_cuda_device_state.initialized && g_cuda_device_state.props.warpSize > 0) {
-        return static_cast<unsigned int>(g_cuda_device_state.props.warpSize);
-    }
-    return 32u;
-}
-
 static unsigned int fwht_cuda_max_threads_per_block(void) {
     if (g_cuda_device_state.initialized && g_cuda_device_state.props.maxThreadsPerBlock > 0) {
         return static_cast<unsigned int>(g_cuda_device_state.props.maxThreadsPerBlock);
@@ -829,6 +822,85 @@ __global__ void fwht_stage_kernel(T* __restrict__ data,
         }
     }
 }
+/* Fuse all stages local to a contiguous tile into one shared-memory pass. */
+template <typename T>
+__global__ void fwht_low_stages_shared_kernel(T* __restrict__ data,
+                                               size_t n,
+                                               size_t tile_size,
+                                               size_t batch_size) {
+    extern __shared__ unsigned char shared_bytes[];
+    T* tile = reinterpret_cast<T*>(shared_bytes);
+    const size_t transform_idx = blockIdx.y;
+    if (transform_idx >= batch_size) return;
+
+    const size_t tile_base = transform_idx * n +
+                             static_cast<size_t>(blockIdx.x) * tile_size;
+    for (size_t i = threadIdx.x; i < tile_size; i += blockDim.x) {
+        tile[i] = data[tile_base + i];
+    }
+    __syncthreads();
+
+    for (size_t h = 1; h < tile_size; h <<= 1) {
+        const size_t pair_count = tile_size >> 1;
+        for (size_t pair = threadIdx.x; pair < pair_count; pair += blockDim.x) {
+            const size_t offset = pair & (h - 1u);
+            const size_t base = ((pair - offset) << 1u) + offset;
+            const T a = tile[base];
+            const T b = tile[base + h];
+            tile[base] = a + b;
+            tile[base + h] = a - b;
+        }
+        __syncthreads();
+    }
+
+    for (size_t i = threadIdx.x; i < tile_size; i += blockDim.x) {
+        data[tile_base + i] = tile[i];
+    }
+}
+
+/* Fuse LOG_STAGES consecutive high stages. Each thread owns one offset in a
+ * 2^LOG_STAGES by h slab and keeps the slab in registers for its tiny FWHT. */
+template <typename T, unsigned int LOG_STAGES>
+__global__ void fwht_stage_group_kernel(T* __restrict__ data,
+                                        size_t n,
+                                        size_t h,
+                                        size_t work_items_per_transform,
+                                        size_t batch_size) {
+    constexpr unsigned int VALUES = 1u << LOG_STAGES;
+    const size_t transform_idx = blockIdx.y;
+    if (transform_idx >= batch_size) return;
+
+    size_t work = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const size_t grid_stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    const size_t transform_base = transform_idx * n;
+    for (; work < work_items_per_transform; work += grid_stride) {
+        const size_t offset = work & (h - 1u);
+        const size_t slab_base = work - offset;
+        const size_t base = transform_base + (slab_base << LOG_STAGES) + offset;
+        T values[VALUES];
+
+        #pragma unroll
+        for (unsigned int i = 0; i < VALUES; ++i)
+            values[i] = data[base + static_cast<size_t>(i) * h];
+        #pragma unroll
+        for (unsigned int stage = 0; stage < LOG_STAGES; ++stage) {
+            const unsigned int stride = 1u << stage;
+            #pragma unroll
+            for (unsigned int group = 0; group < VALUES; group += stride << 1) {
+                #pragma unroll
+                for (unsigned int j = 0; j < stride; ++j) {
+                    const T a = values[group + j];
+                    const T b = values[group + j + stride];
+                    values[group + j] = a + b;
+                    values[group + j + stride] = a - b;
+                }
+            }
+        }
+        #pragma unroll
+        for (unsigned int i = 0; i < VALUES; ++i)
+            data[base + static_cast<size_t>(i) * h] = values[i];
+    }
+}
 
 /* ============================================================================
  * Chunked Stage Kernel (Memory Coalescing Optimization)
@@ -923,52 +995,6 @@ __global__ void fwht_stage_kernel_coalesced(T* __restrict__ data,
             data[base + h_ll] = a - b;
         }
     }
-}
-
-static unsigned int fwht_effective_block_size(size_t pairs_per_transform) {
-    if (pairs_per_transform == 0) {
-        return 1u;
-    }
-
-    unsigned int override = g_fwht_block_override;
-    unsigned int max_unsigned = std::numeric_limits<unsigned int>::max();
-    size_t capped_pairs = std::min(pairs_per_transform, static_cast<size_t>(max_unsigned));
-    unsigned int limit = std::min<unsigned int>(fwht_cuda_max_threads_per_block(),
-        static_cast<unsigned int>(capped_pairs));
-
-    if (limit == 0) {
-        return 1u;
-    }
-
-    unsigned int block_size = override;
-    if (block_size == 0) {
-        unsigned int warp = fwht_cuda_warp_size();
-        unsigned int candidate = 1;
-        while ((candidate << 1) <= limit) {
-            candidate <<= 1;
-        }
-        block_size = candidate;
-        if (block_size < warp && limit >= warp) {
-            block_size = warp;
-        }
-    }
-
-    if (block_size > limit) {
-        block_size = limit;
-    }
-
-    unsigned int warp = fwht_cuda_warp_size();
-    if (block_size > warp) {
-        block_size = (block_size / warp) * warp;
-    }
-    if (block_size == 0) {
-        block_size = std::min<unsigned int>(warp, limit);
-        if (block_size == 0) {
-            block_size = 1u;
-        }
-    }
-
-    return block_size;
 }
 
 template <typename T>
@@ -1146,44 +1172,51 @@ fwht_status_t fwht_launch_small<double>(double* d_data, size_t n, size_t batch_s
 
 template <typename T>
 static fwht_status_t fwht_launch_large(T* d_data, size_t n, size_t batch_size, cudaStream_t stream) {
-    size_t pairs_per_transform = n >> 1;
-    unsigned int threads = fwht_effective_block_size(pairs_per_transform);
-    
-    /* WORKAROUND: Force smaller block size for n=1024 to ensure multiple blocks */
-    if (n == 1024) {
-        threads = 256;  /* Use 256 threads instead of 512 to get 2 blocks */
-    }
-    
-    unsigned long long work_items = pairs_per_transform;
-    unsigned int blocks_x = (threads == 0)
-        ? 1u
-        : static_cast<unsigned int>((work_items + threads - 1) / threads);
-
-    if (blocks_x == 0) {
-        blocks_x = 1;
-    }
-
-    /* Avoid over-launching empty blocks: cap to device grid limit only */
+    const unsigned int threads = g_fwht_block_override != 0u
+        ? std::min(g_fwht_block_override, fwht_cuda_max_threads_per_block())
+        : std::min(256u, fwht_cuda_max_threads_per_block());
     unsigned int max_grid_x = fwht_cuda_max_grid_x();
-    if (max_grid_x > 0 && blocks_x > max_grid_x) {
-        blocks_x = max_grid_x;
+    const size_t tile_size = std::min<size_t>(n, 4096u);
+    const unsigned int tile_blocks = static_cast<unsigned int>(n / tile_size);
+
+    size_t processed = 0;
+    while (processed < batch_size) {
+        const unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
+                                   ? CUDA_BATCH_LIMIT
+                                   : static_cast<unsigned int>(batch_size - processed);
+        fwht_low_stages_shared_kernel<T><<<dim3(tile_blocks, current), threads,
+                                           tile_size * sizeof(T), stream>>>(
+            d_data + processed * n, n, tile_size, current);
+        CUDA_CHECK(cudaGetLastError());
+        processed += current;
     }
 
-    for (size_t h = 1; h < n; h <<= 1) {
+    size_t h = tile_size;
+    while (h < n) {
+        unsigned int fused_stages = 0u;
+        for (size_t probe = h; probe < n && fused_stages < 3u; probe <<= 1)
+            ++fused_stages;
+        const size_t work_items = n >> fused_stages;
+        unsigned int blocks_x = static_cast<unsigned int>((work_items + threads - 1u) / threads);
+        if (blocks_x == 0u) blocks_x = 1u;
+        if (max_grid_x > 0u && blocks_x > max_grid_x) blocks_x = max_grid_x;
+
         size_t processed = 0;
         while (processed < batch_size) {
             unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
                                    ? CUDA_BATCH_LIMIT
                                    : static_cast<unsigned int>(batch_size - processed);
             dim3 grid(blocks_x, current);
-            fwht_stage_kernel<T><<<grid, threads, 0, stream>>>(d_data + processed * n,
-                                                               n,
-                                                               h,
-                                                               pairs_per_transform,
-                                                               current);
+            if (fused_stages == 3u)
+                fwht_stage_group_kernel<T, 3u><<<grid, threads, 0, stream>>>(d_data + processed * n, n, h, work_items, current);
+            else if (fused_stages == 2u)
+                fwht_stage_group_kernel<T, 2u><<<grid, threads, 0, stream>>>(d_data + processed * n, n, h, work_items, current);
+            else
+                fwht_stage_group_kernel<T, 1u><<<grid, threads, 0, stream>>>(d_data + processed * n, n, h, work_items, current);
             CUDA_CHECK(cudaGetLastError());
             processed += current;
         }
+        h <<= fused_stages;
     }
     return FWHT_SUCCESS;
 }
@@ -1321,14 +1354,14 @@ static fwht_status_t fwht_execute_cuda(T* data, size_t n, size_t batch_size) {
         (void)cudaEventRecord(evt_h2d_end, stream);
     }
 
-    // Size-based kernel dispatch with Dao-style fused kernel for medium sizes
-    if (n <= max_block_threads && n != 1024) {
+    // Small transforms stay in one block; larger transforms use fused passes.
+    if (n <= max_block_threads) {
         if (g_fwht_dispatch_logging) {
             fprintf(stderr, "[libfwht] dispatch: shared-memory kernel (n=%zu, batch=%zu)\n", n, batch_size);
         }
         // Small transforms: use shared memory kernels (warp shuffle or SMEM)
         status = fwht_launch_small<T>(d_data, n, batch_size, stream);
-    } else if (n >= 512 || (g_fwht_chunked_enabled && n >= 4096 && n <= 32768)) {
+    } else if (g_fwht_chunked_enabled) {
         if (g_fwht_dispatch_logging) {
             fprintf(stderr, "[libfwht] dispatch: chunked kernel (n=%zu, batch=%zu)\n", n, batch_size);
         }
@@ -2061,7 +2094,7 @@ static fwht_status_t fwht_launch_wht_device_kernels(T* d_data,
                     batch_size);
         }
         status = fwht_launch_small<T>(d_data, n, batch_size, stream);
-    } else if (g_fwht_chunked_enabled && n >= 4096 && n <= 32768) {
+    } else if (g_fwht_chunked_enabled) {
         if (g_fwht_dispatch_logging) {
             fprintf(stderr,
                     "[libfwht] dispatch (device): chunked kernel (n=%zu, batch=%zu)\n",
@@ -2819,7 +2852,7 @@ static fwht_status_t fwht_gpu_context_compute_impl(fwht_gpu_context_t* ctx,
                 fprintf(stderr, "[libfwht] dispatch (context): shared-memory kernel (n=%zu, batch=%zu)\n", n, batch_size);
             }
             status = fwht_launch_small<T>(d_data, n, batch_size, stream);
-        } else if (g_fwht_chunked_enabled && n >= 4096 && n <= 32768) {
+        } else if (g_fwht_chunked_enabled) {
             // Chunked coalesced kernel for medium-large sizes
             if (g_fwht_dispatch_logging) {
                 fprintf(stderr, "[libfwht] dispatch (context): chunked kernel (n=%zu, batch=%zu)\n", n, batch_size);
