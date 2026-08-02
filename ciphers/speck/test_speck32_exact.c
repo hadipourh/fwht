@@ -20,6 +20,18 @@ static int check_true(const char* label, int condition) {
     return 1;
 }
 
+static uint32_t boomerang_return_error(const speck32_exact_key_t* schedule,
+                                       uint32_t plaintext,
+                                       uint32_t input_difference,
+                                       uint32_t output_difference) {
+    const uint32_t left = speck32_exact_encrypt_block(schedule, plaintext);
+    const uint32_t right = speck32_exact_encrypt_block(schedule, plaintext ^ input_difference);
+
+    return speck32_exact_decrypt_block(schedule, left ^ output_difference) ^
+           speck32_exact_decrypt_block(schedule, right ^ output_difference) ^
+           input_difference;
+}
+
 int main(void) {
     static const uint8_t kReferenceKey[SPECK32_EXACT_KEY_BYTES] = {
         0x00, 0x01, 0x08, 0x09, 0x10, 0x11, 0x18, 0x19
@@ -56,6 +68,27 @@ int main(void) {
                          speck32_exact_decrypt_block(&key_from_bytes, reference_ciphertext),
                          reference_plaintext)) {
         return 1;
+    }
+
+    {
+        const uint32_t input_difference = UINT32_C(0x28000010);
+        const uint32_t output_difference = UINT32_C(0x81028108);
+
+        for (index = 0u; index < 128u; ++index) {
+            const uint32_t plaintext = UINT32_C(0x9e3779b9) * (uint32_t)(index + 1u);
+            const uint32_t error = boomerang_return_error(&key_from_u64,
+                                                           plaintext,
+                                                           input_difference,
+                                                           output_difference);
+            const uint32_t paired_error = boomerang_return_error(&key_from_u64,
+                                                                  plaintext ^ input_difference,
+                                                                  input_difference,
+                                                                  output_difference);
+
+            if (!check_equal_u32("boomerang pair return error", paired_error, error)) {
+                return 1;
+            }
+        }
     }
 
     selector_count = speck32_exact_enumerate_hamming_weight_one_two(selectors, 528u);

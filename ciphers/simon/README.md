@@ -5,16 +5,17 @@ This folder has the exact Simon32/64 code for libfwht.
 Core files:
 
 - `simon32_exact.h`: public API
-- `simon32_exact.c`: exact linear, differential-linear, and cube parity core
+- `simon32_exact.c`: exact linear, differential-linear, boomerang-linear, and cube parity core
 - `simon32_gpu.cu`: CUDA one-mask and cube/integral backends
-- `simon32_gpu_sweep.cu`: native CUDA linear and differential-linear sweeps
+- `simon32_gpu_sweep.cu`: native CUDA linear, differential-linear, and boomerang-linear sweeps
 - `test_simon32_exact.c`: self-test
 
 Tools and focused tests are in the repository-level `tools/` and `tests/`
 directories:
 
 - `tools/simon32_linear.c` and `tools/simon32_dl.c`: one-mask exact analyses
-- `tools/simon32_linear_sweep.c` and `tools/simon32_dl_sweep.c`: shared-process sweeps
+- `tools/simon32_linear_sweep.c`, `tools/simon32_dl_sweep.c`, and
+  `tools/simon32_boomerang_linear_sweep.c`: shared-process sweeps
 - `tools/simon32_integral.c`: cube/integral parity discovery
 - `tests/test_simon32_integral.c`: constant-sum and divisibility reducer self-test
 - `simon32_linear_sweep.py`: sweep fixed input and output masks
@@ -47,6 +48,7 @@ make test-simon32 NO_CUDA=1
 make test-simon32-integral NO_CUDA=1
 make simon32-linear NO_CUDA=1
 make simon32-dl NO_CUDA=1
+make simon32-boomerang-linear-sweep NO_CUDA=1
 make simon32-integral NO_CUDA=1
 ```
 
@@ -58,12 +60,16 @@ make test-simon32
 make test-simon32-integral
 make simon32-linear
 make simon32-dl
+make simon32-boomerang-linear-sweep
 make simon32-integral
 ```
 
 The `simon32-linear` target also builds `build/simon32_linear_sweep`, and `simon32-dl`
 also builds `build/simon32_dl_sweep`. `simon32-integral` builds
 `build/simon32_integral`.
+
+`simon32-boomerang-linear-sweep` builds
+`build/simon32_boomerang_linear_sweep`.
 
 ## Self-Tests
 
@@ -133,6 +139,79 @@ Combined stable differential-linear sweep for one-bit input differences:
   --v2-csv-output build/simon32_runs/dl_r11_v2_k6_gpu.csv \
   --force
 ```
+
+For a single exact differential-linear selector, use
+`--input-difference <hex32>` instead of `--selector-weight`. The pinned selector
+uses the same CPU/OpenMP and device-resident GPU paths as the sweep. It cannot be
+combined with `--selector-weight`.
+
+## Boomerang-Linear Discovery
+
+`build/simon32_boomerang_linear_sweep` ranks return-error masks for a fixed input
+difference $\alpha$, ciphertext shift $\beta$, and return-error mask $\gamma$. For a key
+$K$ and encryption permutation $E_K$, it evaluates
+
+$$
+r_{K,\alpha,\beta}(x) =
+E_K^{-1}(E_K(x) \oplus \beta) \oplus
+E_K^{-1}(E_K(x \oplus \alpha) \oplus \beta),
+\qquad
+e_{K,\alpha,\beta}(x) = r_{K,\alpha,\beta}(x) \oplus \alpha,
+$$
+
+then applies one FWHT to the return-error histogram to obtain
+
+$$
+\operatorname{BLCT}_K(\alpha,\beta,\gamma) =
+\sum_e \#\{x : e_{K,\alpha,\beta}(x)=e\}(-1)^{\langle \gamma,e \rangle}.
+$$
+
+The command excludes the trivial $\gamma=0$ coefficient. It uses the exact
+pair symmetry $e(x)=e(x\oplus\alpha)$, so it evaluates $2^{31}$ representatives for each
+nonzero $(\alpha,\beta)$ pair and adds two to the corresponding histogram bin.
+
+`--input-selector-weight 1|1-2` and `--output-selector-weight 1|1-2` control
+the two selector sweeps independently; `--selector-weight` configures both.
+The default is the Cartesian product of all 528 nonzero weight-one/two values
+on each side. `--input-difference <hex32>` and `--output-difference <hex32>`
+pin either side to one nonzero value and replace that side's selector sweep.
+
+Pinned CPU/OpenMP run:
+
+```bash
+./build/simon32_boomerang_linear_sweep \
+  --rounds 8 \
+  --key 0x1918111009080100 \
+  --input-difference 0x00000001 \
+  --output-difference 0x00000002 \
+  --backend openmp \
+  --csv-output build/simon32_runs/bl_r8_pinned.csv \
+  --force
+```
+
+Stable CUDA discovery over all one-bit input/ciphertext-shift pairs:
+
+```bash
+./build/simon32_boomerang_linear_sweep \
+  --rounds 11 \
+  --num-keys 6 \
+  --seed 0x1234 \
+  --selector-weight 1 \
+  --discovery-mode stable \
+  --top 128 \
+  --chunk-size 1 \
+  --backend gpu \
+  --csv-output build/simon32_runs/bl_r11_stable_k6_gpu.csv \
+  --force
+```
+
+On CUDA, each chunk uploads only its paired selector controls and the current
+key schedule. The forward codebook when requested, return-error pair histogram,
+FP64 spectrum, FWHT, RMS/stable accumulators, and top-$k$ reduction remain on
+device. The host receives only the bounded top-$k$ records. A full-domain chunk
+uses 32 GiB for the spectrum and 16 GiB for pair counts; RMS/stable aggregation
+adds 32 GiB, and `--codebook` adds 16 GiB. As with the direct sweeps, a GPU
+chunk of one pair disables `--codebook` because it has no reuse opportunity.
 
 ## Discovery Modes And Auxiliary Outputs
 

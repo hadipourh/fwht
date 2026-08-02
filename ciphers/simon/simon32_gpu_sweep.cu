@@ -381,6 +381,83 @@ __global__ void simon32_dl_histogram_kernel(const uint16_t* round_keys,
     }
 }
 
+template <bool UseCodebook>
+__global__ void simon32_boomerang_linear_histogram_kernel(
+    const uint16_t* round_keys,
+    unsigned int rounds,
+    const uint32_t* codebook,
+    const uint32_t* input_differences,
+    const uint32_t* output_differences,
+    uint64_t n,
+    uint32_t* pair_histograms) {
+    __shared__ uint32_t local_keys[kDlSharedHashSize];
+    __shared__ uint32_t local_counts[kDlSharedHashSize];
+
+    const size_t spectrum_index = static_cast<size_t>(blockIdx.y);
+    const uint32_t input_difference = input_differences[spectrum_index];
+    const uint32_t output_difference = output_differences[spectrum_index];
+    uint32_t* pair_histogram = pair_histograms + spectrum_index * static_cast<size_t>(n);
+    const uint64_t pair_count_64 = n >> 1u;
+    const uint32_t pair_count = static_cast<uint32_t>(pair_count_64);
+
+    if (input_difference == 0u || output_difference == 0u) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            pair_histogram[0] = pair_count;
+        }
+        return;
+    }
+
+    for (unsigned int i = threadIdx.x; i < kDlSharedHashSize; i += blockDim.x) {
+        local_keys[i] = 0xFFFFFFFFu;
+        local_counts[i] = 0u;
+    }
+    __syncthreads();
+
+    const unsigned int split_bit = static_cast<unsigned int>(__ffs(static_cast<int>(input_difference)) - 1);
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (pair_index < pair_count_64) {
+        const uint64_t left_plaintext = simon32_expand_zero_bit_device(pair_index, split_bit);
+        const uint64_t right_plaintext = left_plaintext ^ static_cast<uint64_t>(input_difference);
+        const uint32_t left_ciphertext = UseCodebook
+            ? codebook[static_cast<size_t>(left_plaintext)]
+            : simon32_encrypt_device(round_keys, rounds, static_cast<uint32_t>(left_plaintext));
+        const uint32_t right_ciphertext = UseCodebook
+            ? codebook[static_cast<size_t>(right_plaintext)]
+            : simon32_encrypt_device(round_keys, rounds, static_cast<uint32_t>(right_plaintext));
+        const uint32_t returned_left = simon32_decrypt_device(
+            round_keys, rounds, left_ciphertext ^ output_difference);
+        const uint32_t returned_right = simon32_decrypt_device(
+            round_keys, rounds, right_ciphertext ^ output_difference);
+        const uint32_t error = returned_left ^ returned_right ^ input_difference;
+        const uint32_t hash_seed = error * 2654435761u;
+        bool inserted = false;
+
+        for (uint32_t probe = 0u; probe < kDlSharedHashSize; ++probe) {
+            const uint32_t slot = (hash_seed + probe) & (kDlSharedHashSize - 1u);
+            const uint32_t previous = atomicCAS(&local_keys[slot], 0xFFFFFFFFu, error);
+            if (previous == 0xFFFFFFFFu || previous == error) {
+                atomicAdd(&local_counts[slot], 1u);
+                inserted = true;
+                break;
+            }
+        }
+        if (!inserted) {
+            atomicAdd(pair_histogram + static_cast<size_t>(error), 1u);
+        }
+        pair_index += stride;
+    }
+
+    __syncthreads();
+
+    for (unsigned int i = threadIdx.x; i < kDlSharedHashSize; i += blockDim.x) {
+        if (local_keys[i] != 0xFFFFFFFFu) {
+            atomicAdd(pair_histogram + static_cast<size_t>(local_keys[i]), local_counts[i]);
+        }
+    }
+}
+
 __global__ void simon32_dl_expand_pair_counts_kernel(const uint32_t* pair_histograms,
                                                       uint64_t n,
                                                       size_t batch,
@@ -2360,6 +2437,190 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
     return simon32_copy_topk_to_host(ctx, difference_count, top_k, out_top_entries);
 }
 
+static fwht_status_t simon32_gpu_boomerang_linear_sweep_chunk_mode(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    const uint32_t* output_differences,
+    size_t pair_count,
+    int use_codebook,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    SimonDiscoveryMode discovery_mode) {
+    fwht_status_t status;
+    bool use_rms;
+    bool use_stable;
+    uint64_t n;
+    unsigned int grid_x;
+
+    if (ctx == NULL || master_keys == NULL || input_differences == NULL ||
+        output_differences == NULL || out_top_entries == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    if (key_count == 0u || pair_count == 0u || pair_count > SIZE_MAX / 2u ||
+        !simon32_rounds_supported(rounds)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    use_rms = discovery_mode == kSimonDiscoveryRms && key_count > 1u;
+    use_stable = discovery_mode == kSimonDiscoveryStable;
+    if ((use_stable && key_count < 2u) ||
+        (discovery_mode != kSimonDiscoveryRms && !use_stable) ||
+        pair_count > ctx->max_chunk_size || top_k == 0u ||
+        top_k > ctx->max_top_k || top_k > kTopKMax ||
+        static_cast<uint64_t>(ctx->spectrum_length) > kSimonBlockDomainSize) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    n = static_cast<uint64_t>(ctx->spectrum_length);
+    grid_x = simon32_choose_grid_x(ctx, n, 32u, 512u);
+    status = fwht_cuda_select_device(0);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    status = simon32_prepare_common_buffers(ctx, pair_count, top_k, use_rms, true);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    status = simon32_reserve_device_buffer(&ctx->d_fixed_values,
+                                           &ctx->d_fixed_values_capacity,
+                                           2u * pair_count);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    SIMON32_GPU_CUDA_CHECK(cudaMemcpyAsync(ctx->d_fixed_values,
+                                           input_differences,
+                                           pair_count * sizeof(uint32_t),
+                                           cudaMemcpyHostToDevice,
+                                           ctx->stream));
+    SIMON32_GPU_CUDA_CHECK(cudaMemcpyAsync(ctx->d_fixed_values + pair_count,
+                                           output_differences,
+                                           pair_count * sizeof(uint32_t),
+                                           cudaMemcpyHostToDevice,
+                                           ctx->stream));
+
+    if (use_rms) {
+        SIMON32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_rms_accum,
+                                               0,
+                                               pair_count * ctx->spectrum_length * sizeof(double),
+                                               ctx->stream));
+    }
+    if (use_stable) {
+        status = simon32_reserve_device_buffer(&ctx->d_stable_mean_abs,
+                                               &ctx->d_stable_mean_abs_capacity,
+                                               pair_count * ctx->spectrum_length);
+        if (status == FWHT_SUCCESS) {
+            status = simon32_reserve_device_buffer(&ctx->d_stable_m2_abs,
+                                                   &ctx->d_stable_m2_abs_capacity,
+                                                   pair_count * ctx->spectrum_length);
+        }
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        SIMON32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_stable_mean_abs,
+                                               0,
+                                               pair_count * ctx->spectrum_length * sizeof(float),
+                                               ctx->stream));
+        SIMON32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_stable_m2_abs,
+                                               0,
+                                               pair_count * ctx->spectrum_length * sizeof(float),
+                                               ctx->stream));
+    }
+
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        status = simon32_upload_round_keys(ctx, master_keys[key_index], rounds);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        if (use_codebook) {
+            status = simon32_prepare_codebook(ctx, rounds, false);
+            if (status != FWHT_SUCCESS) {
+                return status;
+            }
+        }
+
+        SIMON32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_dl_pair_counts,
+                                               0,
+                                               pair_count * ctx->spectrum_length * sizeof(uint32_t),
+                                               ctx->stream));
+        if (use_codebook) {
+            simon32_boomerang_linear_histogram_kernel<true><<<
+                dim3(grid_x, static_cast<unsigned int>(pair_count)),
+                kThreadsPerBlock, 0, ctx->stream>>>(
+                ctx->d_round_keys, rounds, ctx->d_codebook, ctx->d_fixed_values,
+                ctx->d_fixed_values + pair_count, n, ctx->d_dl_pair_counts);
+        } else {
+            simon32_boomerang_linear_histogram_kernel<false><<<
+                dim3(grid_x, static_cast<unsigned int>(pair_count)),
+                kThreadsPerBlock, 0, ctx->stream>>>(
+                ctx->d_round_keys, rounds, NULL, ctx->d_fixed_values,
+                ctx->d_fixed_values + pair_count, n, ctx->d_dl_pair_counts);
+        }
+        SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+
+        simon32_dl_expand_pair_counts_kernel<<<
+            dim3(grid_x, static_cast<unsigned int>(pair_count)),
+            kThreadsPerBlock, 0, ctx->stream>>>(ctx->d_dl_pair_counts, n, pair_count, ctx->d_spectra);
+        SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+        status = fwht_batch_f64_cuda_device_async(ctx->d_spectra,
+                                                  ctx->spectrum_length,
+                                                  pair_count,
+                                                  ctx->stream);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+
+        if (use_rms) {
+            simon32_accumulate_squared_kernel<<<
+                dim3(grid_x, static_cast<unsigned int>(pair_count)),
+                kThreadsPerBlock, 0, ctx->stream>>>(
+                ctx->d_rms_accum, ctx->d_spectra, n, pair_count);
+        } else if (use_stable) {
+            simon32_accumulate_stable_kernel<<<
+                dim3(grid_x, static_cast<unsigned int>(pair_count)),
+                kThreadsPerBlock, 0, ctx->stream>>>(
+                ctx->d_stable_mean_abs, ctx->d_stable_m2_abs, ctx->d_spectra,
+                n, pair_count, key_index + 1u);
+        } else {
+            simon32_scale_kernel<<<dim3(grid_x, static_cast<unsigned int>(pair_count)),
+                                   kThreadsPerBlock, 0, ctx->stream>>>(
+                ctx->d_spectra, n, pair_count, kNormalization);
+        }
+        SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
+
+    if (use_rms) {
+        simon32_finalize_rms_kernel<<<dim3(grid_x, static_cast<unsigned int>(pair_count)),
+                                      kThreadsPerBlock, 0, ctx->stream>>>(
+            ctx->d_spectra, ctx->d_rms_accum, n, pair_count,
+            1.0 / static_cast<double>(key_count), kNormalization);
+        SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
+    if (use_stable) {
+        simon32_finalize_stable_kernel<<<dim3(grid_x, static_cast<unsigned int>(pair_count)),
+                                         kThreadsPerBlock, 0, ctx->stream>>>(
+            ctx->d_spectra, ctx->d_stable_mean_abs, ctx->d_stable_m2_abs,
+            n, pair_count, key_count);
+        SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
+
+    status = simon32_reduce_topk(ctx, ctx->d_spectra, pair_count, top_k, true, use_stable);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (use_stable) {
+        const size_t entry_count = pair_count * top_k;
+        const unsigned int blocks = static_cast<unsigned int>(
+            (entry_count + kThreadsPerBlock - 1u) / kThreadsPerBlock);
+        simon32_decorate_stable_top_entries_kernel<<<blocks, kThreadsPerBlock, 0, ctx->stream>>>(
+            ctx->d_top_entries, ctx->d_stable_mean_abs, ctx->d_stable_m2_abs,
+            n, top_k, pair_count, key_count);
+        SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
+    return simon32_copy_topk_to_host(ctx, pair_count, top_k, out_top_entries);
+}
+
 fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_topk(simon32_exact_gpu_context_t* ctx,
                                                         unsigned int rounds,
                                                         const uint64_t* master_keys,
@@ -2391,6 +2652,24 @@ fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_context_t* 
                                             use_codebook, top_k, out_top_entries,
                                             kSimonDiscoveryRms,
                                             false, NULL, 0u, 0u, NULL);
+}
+
+fwht_status_t fwht_simon32_gpu_boomerang_linear_sweep_chunk_topk(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    const uint32_t* output_differences,
+    size_t pair_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries) {
+    return simon32_gpu_boomerang_linear_sweep_chunk_mode(
+        ctx, rounds, master_keys, key_count, input_differences, output_differences,
+        pair_count, use_codebook, top_k, out_top_entries,
+        static_cast<SimonDiscoveryMode>(discovery_mode));
 }
 
 fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux(

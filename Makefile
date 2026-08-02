@@ -137,6 +137,10 @@ SPECK32_LINEAR_SRC = $(TOOLS_DIR)/speck32_linear.c
 SPECK32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/speck32_linear_sweep.c
 SPECK32_DL_SRC = $(TOOLS_DIR)/speck32_dl.c
 SPECK32_DL_SWEEP_SRC = $(TOOLS_DIR)/speck32_dl_sweep.c
+SPECK32_BOOMERANG_LINEAR_SWEEP_BIN = $(BUILD_DIR)/speck32_boomerang_linear_sweep
+SPECK32_BOOMERANG_LINEAR_SWEEP_TEST_BIN = $(BUILD_DIR)/test_speck32_boomerang_linear_sweep
+SPECK32_BOOMERANG_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/speck32_boomerang_linear_sweep.c
+SPECK32_BOOMERANG_LINEAR_SWEEP_TEST_SRC = $(TEST_DIR)/test_speck32_boomerang_linear_sweep.c
 SPECK32_INTEGRAL_SRC = $(TOOLS_DIR)/speck32_integral.c
 SPECK32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_speck32_sweep_csv
 SPECK32_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_speck32_sweep_csv.c
@@ -172,6 +176,8 @@ SIMON32_LINEAR_BIN = $(BUILD_DIR)/simon32_linear
 SIMON32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/simon32_linear_sweep
 SIMON32_DL_BIN = $(BUILD_DIR)/simon32_dl
 SIMON32_DL_SWEEP_BIN = $(BUILD_DIR)/simon32_dl_sweep
+SIMON32_BOOMERANG_LINEAR_SWEEP_BIN = $(BUILD_DIR)/simon32_boomerang_linear_sweep
+SIMON32_BOOMERANG_LINEAR_SWEEP_TEST_BIN = $(BUILD_DIR)/test_simon32_boomerang_linear_sweep
 SIMON32_INTEGRAL_BIN = $(BUILD_DIR)/simon32_integral
 SIMON32_INTEGRAL_TEST_BIN = $(BUILD_DIR)/test_simon32_integral
 SIMON32_MODULE_SRC = $(SIMON32_CIPHER_DIR)/simon32_exact.c
@@ -180,6 +186,8 @@ SIMON32_LINEAR_SRC = $(TOOLS_DIR)/simon32_linear.c
 SIMON32_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/simon32_linear_sweep.c
 SIMON32_DL_SRC = $(TOOLS_DIR)/simon32_dl.c
 SIMON32_DL_SWEEP_SRC = $(TOOLS_DIR)/simon32_dl_sweep.c
+SIMON32_BOOMERANG_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/simon32_boomerang_linear_sweep.c
+SIMON32_BOOMERANG_LINEAR_SWEEP_TEST_SRC = $(TEST_DIR)/test_simon32_boomerang_linear_sweep.c
 SIMON32_INTEGRAL_SRC = $(TOOLS_DIR)/simon32_integral.c
 SIMON32_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_simon32_integral.c
 SIMON32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_simon32_sweep_csv
@@ -324,6 +332,7 @@ ifeq ($(HAS_CUDA),1)
 			CUDA_LDFLAGS = -L$(CUDA_PATH)/lib64 -lcudart
 			CUDA_INCFLAGS = -I$(CUDA_PATH)/include
 				endif
+		CUDA_LDFLAGS += -lstdc++
 		CFLAGS += $(CUDA_INCFLAGS)
 		CXXFLAGS += $(CUDA_INCFLAGS)
 		endif
@@ -338,7 +347,7 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep test-simon32 simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv test-speck32-boomerang-linear-sweep speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep speck32-boomerang-linear-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep test-simon32 test-simon32-boomerang-linear-sweep simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-boomerang-linear-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -705,6 +714,17 @@ speck32-dl-sweep: directories lib
 	$(CC) $(CFLAGS) $(SPECK32_DL_SWEEP_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(SPECK32_DL_SWEEP_BIN) --help"
 
+test-speck32-boomerang-linear-sweep: directories lib
+	@echo "Building Speck32 boomerang-linear sweep self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(SPECK32_BOOMERANG_LINEAR_SWEEP_TEST_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_BOOMERANG_LINEAR_SWEEP_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running Speck32 boomerang-linear sweep self-test..."
+	@$(SPECK32_BOOMERANG_LINEAR_SWEEP_TEST_BIN)
+
+speck32-boomerang-linear-sweep: directories lib
+	@echo "Building Speck32 boomerang-linear sweep backend..."
+	$(CC) $(CFLAGS) $(SPECK32_BOOMERANG_LINEAR_SWEEP_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_BOOMERANG_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SPECK32_BOOMERANG_LINEAR_SWEEP_BIN) --help"
+
 speck32-integral: directories lib
 	@echo "Building Speck32 cube/integral parity tool..."
 	$(CC) $(CFLAGS) $(SPECK32_INTEGRAL_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -715,6 +735,12 @@ test-simon32: directories lib
 	$(CC) $(CFLAGS) $(SIMON32_TEST_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Running Simon32 exact self-test..."
 	@$(SIMON32_TEST_BIN)
+
+test-simon32-boomerang-linear-sweep: directories lib
+	@echo "Building Simon32 boomerang-linear sweep self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(SIMON32_BOOMERANG_LINEAR_SWEEP_TEST_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_BOOMERANG_LINEAR_SWEEP_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running Simon32 boomerang-linear sweep self-test..."
+	@$(SIMON32_BOOMERANG_LINEAR_SWEEP_TEST_BIN)
 
 simon32-linear: directories lib
 	@echo "Building Simon32 linear-analysis tool..."
@@ -737,6 +763,11 @@ simon32-dl-sweep: directories lib
 	@echo "Building Simon32 differential-linear sweep backend..."
 	$(CC) $(CFLAGS) $(SIMON32_DL_SWEEP_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(SIMON32_DL_SWEEP_BIN) --help"
+
+simon32-boomerang-linear-sweep: directories lib
+	@echo "Building Simon32 boomerang-linear sweep backend..."
+	$(CC) $(CFLAGS) $(SIMON32_BOOMERANG_LINEAR_SWEEP_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_BOOMERANG_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SIMON32_BOOMERANG_LINEAR_SWEEP_BIN) --help"
 
 simon32-integral: directories lib
 	@echo "Building Simon32 cube/integral parity tool..."
@@ -971,16 +1002,20 @@ help:
 	@echo "  shared    - Build shared library only"
 	@echo "  test      - Build and run test suite"
 	@echo "  test-speck32 - Build and run the Speck32 exact self-test"
+	@echo "  test-speck32-boomerang-linear-sweep - Build and run the Speck32 boomerang-linear sweep self-test"
 	@echo "  speck32-linear - Build the Speck32 exact linear-analysis tool"
 	@echo "  speck32-dl - Build the Speck32 exact differential-linear tool"
+	@echo "  speck32-boomerang-linear-sweep - Build the Speck32 exact boomerang-linear sweep"
 	@echo "  test-katan32 - Build and run the KATAN32 exact self-test"
 	@echo "  katan32-linear - Build the KATAN32 exact linear-analysis tool"
 	@echo "  katan32-dl - Build the KATAN32 exact differential-linear tool"
 	@echo "  katan32-linear-sweep - Build the KATAN32 shared-process linear sweep backend"
 	@echo "  katan32-dl-sweep - Build the KATAN32 shared-process differential-linear sweep backend"
 	@echo "  test-simon32 - Build and run the Simon32 exact self-test"
+	@echo "  test-simon32-boomerang-linear-sweep - Build and run the Simon32 boomerang-linear sweep self-test"
 	@echo "  simon32-linear - Build the Simon32 exact linear-analysis tool"
 	@echo "  simon32-dl - Build the Simon32 exact differential-linear tool"
+	@echo "  simon32-boomerang-linear-sweep - Build the Simon32 exact boomerang-linear sweep"
 	@echo "  test-byte2 - Build and run the byte2 exact self-test"
 	@echo "  byte2-linear - Build the byte2 exact linear-analysis tool"
 	@echo "  byte2-dl - Build the byte2 exact differential-linear tool"

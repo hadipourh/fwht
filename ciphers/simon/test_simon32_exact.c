@@ -36,6 +36,18 @@ static uint32_t cube_output_xor_reference(const simon32_exact_key_t* schedule,
     return output_xor;
 }
 
+static uint32_t boomerang_return_error(const simon32_exact_key_t* schedule,
+                                       uint32_t plaintext,
+                                       uint32_t input_difference,
+                                       uint32_t output_difference) {
+    const uint32_t left = simon32_exact_encrypt_block(schedule, plaintext);
+    const uint32_t right = simon32_exact_encrypt_block(schedule, plaintext ^ input_difference);
+
+    return simon32_exact_decrypt_block(schedule, left ^ output_difference) ^
+           simon32_exact_decrypt_block(schedule, right ^ output_difference) ^
+           input_difference;
+}
+
 int main(void) {
     /*
      * Test vector from the original SIMON/SPECK paper (Beaulieu et al., 2013):
@@ -151,6 +163,28 @@ int main(void) {
             return 1;
         }
     }
+
+        /* Each x and x xor alpha have the same boomerang return error. */
+        {
+            const uint32_t input_difference = UINT32_C(0x00010002);
+            const uint32_t output_difference = UINT32_C(0x80000001);
+
+            for (index = 0u; index < 128u; ++index) {
+                const uint32_t plaintext = UINT32_C(0x9e3779b9) * (uint32_t)(index + 1u);
+                const uint32_t error = boomerang_return_error(&key_from_u64,
+                                                               plaintext,
+                                                               input_difference,
+                                                               output_difference);
+                const uint32_t paired_error = boomerang_return_error(&key_from_u64,
+                                                                      plaintext ^ input_difference,
+                                                                      input_difference,
+                                                                      output_difference);
+
+                if (!check_equal_u32("boomerang pair return error", paired_error, error)) {
+                    return 1;
+                }
+            }
+        }
 
     /* Hamming-weight selector enumeration. */
     selector_count = simon32_exact_enumerate_hamming_weight_one_two(selectors, 528u);

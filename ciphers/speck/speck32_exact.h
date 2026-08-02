@@ -82,6 +82,13 @@ fwht_status_t speck32_exact_fill_dl_input_histogram_from_output_difference(const
                                                                            const uint32_t* inverse_codebook,
                                                                            double* histogram,
                                                                            size_t histogram_length);
+fwht_status_t speck32_exact_fill_boomerang_linear_error_histogram(
+    const speck32_exact_key_t* schedule,
+    uint32_t input_difference,
+    uint32_t output_difference,
+    const uint32_t* forward_codebook,
+    double* histogram,
+    size_t histogram_length);
 fwht_status_t speck32_exact_dl_output_spectrum_from_input_difference(const speck32_exact_key_t* schedule,
                                                                      uint32_t input_difference,
                                                                      const uint32_t* forward_codebook,
@@ -144,6 +151,19 @@ fwht_status_t speck32_exact_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t*
                                                      int use_codebook,
                                                      size_t top_k,
                                                      speck32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t speck32_exact_gpu_boomerang_linear_sweep_chunk_topk(
+    speck32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    const uint32_t* output_differences,
+    size_t pair_count,
+    int use_codebook,
+    speck32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries);
 
 fwht_status_t speck32_exact_gpu_linear_sweep_chunk_aux(
     speck32_exact_gpu_context_t* ctx,

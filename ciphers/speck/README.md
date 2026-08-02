@@ -18,6 +18,7 @@ From `code/fwht`:
 make test-speck32 NO_CUDA=1
 make speck32-linear NO_CUDA=1
 make speck32-dl NO_CUDA=1
+make speck32-boomerang-linear-sweep NO_CUDA=1
 ```
 
 For CUDA-enabled builds:
@@ -25,10 +26,41 @@ For CUDA-enabled builds:
 ```bash
 make speck32-linear USE_CUDA=1
 make speck32-dl USE_CUDA=1
+make speck32-boomerang-linear-sweep USE_CUDA=1
 ```
 
 The `speck32-linear` target also builds `build/speck32_linear_sweep`, and `speck32-dl`
 also builds `build/speck32_dl_sweep`.
+
+## Boomerang-Linear Discovery
+
+`build/speck32_boomerang_linear_sweep` fixes an input difference $\alpha$ and
+ciphertext shift $\beta$, then ranks nonzero return-error masks $\gamma$. It uses
+the return error
+
+$$
+E_K^{-1}(E_K(x) \oplus \beta) \oplus
+E_K^{-1}(E_K(x \oplus \alpha) \oplus \beta) \oplus \alpha.
+$$
+
+The requested ten-round stable experiment is reproducible with:
+
+```bash
+./build/speck32_boomerang_linear_sweep \
+  --rounds 10 \
+  --num-keys 5 \
+  --seed 0x1234 \
+  --input-difference 0x28000010 \
+  --output-difference 0x81028108 \
+  --discovery-mode stable \
+  --backend gpu \
+  --top 5 \
+  --csv-output ciphers/speck/results/speck32_bl_r10_stable.csv \
+  --force
+```
+
+The CUDA path builds the forward codebook, histogram, FWHT, stable aggregation,
+and top-$k$ ranking on device; only final entries are copied to the host.
 
 ## Self-Test
 

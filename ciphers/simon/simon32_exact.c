@@ -686,6 +686,68 @@ fwht_status_t simon32_exact_fill_dl_input_histogram_from_output_difference(const
     return FWHT_SUCCESS;
 }
 
+fwht_status_t simon32_exact_fill_boomerang_linear_error_histogram(
+    const simon32_exact_key_t* schedule,
+    uint32_t input_difference,
+    uint32_t output_difference,
+    const uint32_t* forward_codebook,
+    double* histogram,
+    size_t histogram_length) {
+    fwht_status_t status;
+    const uint64_t domain_length = (uint64_t)histogram_length;
+
+    status = simon32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (histogram == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = simon32_exact_validate_full_length(histogram_length);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    memset(histogram, 0, histogram_length * sizeof(*histogram));
+    if (input_difference == 0u || output_difference == 0u) {
+        histogram[0] = (double)domain_length;
+        return FWHT_SUCCESS;
+    }
+
+    {
+        const unsigned int split_bit = simon32_exact_lowest_set_bit_index(input_difference);
+        const long long pair_count = (long long)(domain_length >> 1u);
+        long long pair_index;
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (pair_count >= (long long)(1u << 20))
+#endif
+        for (pair_index = 0; pair_index < pair_count; ++pair_index) {
+            const uint64_t left_plaintext =
+                simon32_exact_expand_zero_bit((uint64_t)pair_index, split_bit);
+            const uint64_t right_plaintext = left_plaintext ^ (uint64_t)input_difference;
+            const uint32_t left_ciphertext = (forward_codebook != NULL)
+                ? forward_codebook[(size_t)left_plaintext]
+                : simon32_exact_encrypt_block(schedule, (uint32_t)left_plaintext);
+            const uint32_t right_ciphertext = (forward_codebook != NULL)
+                ? forward_codebook[(size_t)right_plaintext]
+                : simon32_exact_encrypt_block(schedule, (uint32_t)right_plaintext);
+            const uint32_t returned_left = simon32_exact_decrypt_block(
+                schedule, left_ciphertext ^ output_difference);
+            const uint32_t returned_right = simon32_exact_decrypt_block(
+                schedule, right_ciphertext ^ output_difference);
+            const uint32_t error = returned_left ^ returned_right ^ input_difference;
+
+#ifdef _OPENMP
+            #pragma omp atomic update
+#endif
+            histogram[(size_t)error] += 2.0;
+        }
+    }
+
+    return FWHT_SUCCESS;
+}
+
 fwht_status_t simon32_exact_dl_output_spectrum_from_input_difference(const simon32_exact_key_t* schedule,
                                                                      uint32_t input_difference,
                                                                      const uint32_t* forward_codebook,
@@ -904,6 +966,18 @@ extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_cont
                                                            int use_codebook,
                                                            size_t top_k,
                                                            simon32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_simon32_gpu_boomerang_linear_sweep_chunk_topk(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    const uint32_t* output_differences,
+    size_t pair_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries);
 extern fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
@@ -1058,6 +1132,38 @@ fwht_status_t simon32_exact_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_context_t*
     (void)input_differences;
     (void)difference_count;
     (void)use_codebook;
+    (void)top_k;
+    (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_boomerang_linear_sweep_chunk_topk(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    const uint32_t* output_differences,
+    size_t pair_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_boomerang_linear_sweep_chunk_topk(
+        ctx, rounds, master_keys, key_count, input_differences, output_differences,
+        pair_count, use_codebook, discovery_mode, top_k, out_top_entries);
+#else
+    (void)ctx;
+    (void)rounds;
+    (void)master_keys;
+    (void)key_count;
+    (void)input_differences;
+    (void)output_differences;
+    (void)pair_count;
+    (void)use_codebook;
+    (void)discovery_mode;
     (void)top_k;
     (void)out_top_entries;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;

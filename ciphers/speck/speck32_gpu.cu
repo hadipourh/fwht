@@ -392,6 +392,122 @@ __global__ void speck32_dl_histogram_kernel(const uint16_t* round_keys,
     }
 }
 
+template <bool UseCodebook, bool UseSharedHash>
+__global__ void speck32_boomerang_linear_histogram_kernel(
+    const uint16_t* round_keys,
+    unsigned int rounds,
+    const uint32_t* codebook,
+    const uint32_t* input_differences,
+    const uint32_t* output_differences,
+    uint64_t n,
+    uint32_t* pair_histograms) {
+    __shared__ uint32_t local_keys[kDlSharedHashSize];
+    __shared__ uint32_t local_counts[kDlSharedHashSize];
+
+    const size_t spectrum_index = static_cast<size_t>(blockIdx.y);
+    const uint32_t input_difference = input_differences[spectrum_index];
+    const uint32_t output_difference = output_differences[spectrum_index];
+    uint32_t* pair_histogram = pair_histograms + spectrum_index * static_cast<size_t>(n);
+    const uint64_t pair_count_64 = n >> 1u;
+    const uint32_t pair_count = static_cast<uint32_t>(pair_count_64);
+
+    if (input_difference == 0u || output_difference == 0u) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            pair_histogram[0] = pair_count;
+        }
+        return;
+    }
+
+    if constexpr (UseSharedHash) {
+        for (unsigned int i = threadIdx.x; i < kDlSharedHashSize; i += blockDim.x) {
+            local_keys[i] = 0xFFFFFFFFu;
+            local_counts[i] = 0u;
+        }
+        __syncthreads();
+    }
+
+    const unsigned int split_bit = static_cast<unsigned int>(__ffs(static_cast<int>(input_difference)) - 1);
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (pair_index < pair_count_64) {
+        const uint64_t left_plaintext = speck32_expand_zero_bit_device(pair_index, split_bit);
+        const uint64_t right_plaintext = left_plaintext ^ static_cast<uint64_t>(input_difference);
+        const uint32_t left_ciphertext = UseCodebook
+            ? codebook[static_cast<size_t>(left_plaintext)]
+            : speck32_encrypt_device(round_keys, rounds, static_cast<uint32_t>(left_plaintext));
+        const uint32_t right_ciphertext = UseCodebook
+            ? codebook[static_cast<size_t>(right_plaintext)]
+            : speck32_encrypt_device(round_keys, rounds, static_cast<uint32_t>(right_plaintext));
+        const uint32_t returned_left = speck32_decrypt_device(
+            round_keys, rounds, left_ciphertext ^ output_difference);
+        const uint32_t returned_right = speck32_decrypt_device(
+            round_keys, rounds, right_ciphertext ^ output_difference);
+        const uint32_t error = returned_left ^ returned_right ^ input_difference;
+
+        if constexpr (UseSharedHash) {
+            const uint32_t hash_seed = error * 2654435761u;
+            bool inserted = false;
+
+            for (uint32_t probe = 0u; probe < kDlSharedHashSize; ++probe) {
+                const uint32_t slot = (hash_seed + probe) & (kDlSharedHashSize - 1u);
+                const uint32_t previous = atomicCAS(&local_keys[slot], 0xFFFFFFFFu, error);
+                if (previous == 0xFFFFFFFFu || previous == error) {
+                    atomicAdd(&local_counts[slot], 1u);
+                    inserted = true;
+                    break;
+                }
+            }
+            if (!inserted) {
+                atomicAdd(pair_histogram + static_cast<size_t>(error), 1u);
+            }
+        } else {
+            atomicAdd(pair_histogram + static_cast<size_t>(error), 1u);
+        }
+        pair_index += stride;
+    }
+
+    if constexpr (UseSharedHash) {
+        __syncthreads();
+        for (unsigned int i = threadIdx.x; i < kDlSharedHashSize; i += blockDim.x) {
+            if (local_keys[i] != 0xFFFFFFFFu) {
+                atomicAdd(pair_histogram + static_cast<size_t>(local_keys[i]), local_counts[i]);
+            }
+        }
+    }
+}
+
+static void speck32_launch_boomerang_linear_histogram(
+    speck32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    int use_codebook,
+    const uint32_t* input_differences,
+    const uint32_t* output_differences,
+    uint64_t n,
+    size_t difference_count,
+    unsigned int grid_x) {
+    const bool use_shared_hash = speck32_use_legacy_dl_shared_hash();
+    const dim3 grid(grid_x, static_cast<unsigned int>(difference_count));
+
+    if (use_codebook && use_shared_hash) {
+        speck32_boomerang_linear_histogram_kernel<true, true><<<grid, kThreadsPerBlock, 0, ctx->stream>>>(
+            ctx->d_round_keys, rounds, ctx->d_codebook, input_differences,
+            output_differences, n, ctx->d_dl_pair_counts);
+    } else if (use_codebook) {
+        speck32_boomerang_linear_histogram_kernel<true, false><<<grid, kThreadsPerBlock, 0, ctx->stream>>>(
+            ctx->d_round_keys, rounds, ctx->d_codebook, input_differences,
+            output_differences, n, ctx->d_dl_pair_counts);
+    } else if (use_shared_hash) {
+        speck32_boomerang_linear_histogram_kernel<false, true><<<grid, kThreadsPerBlock, 0, ctx->stream>>>(
+            ctx->d_round_keys, rounds, NULL, input_differences,
+            output_differences, n, ctx->d_dl_pair_counts);
+    } else {
+        speck32_boomerang_linear_histogram_kernel<false, false><<<grid, kThreadsPerBlock, 0, ctx->stream>>>(
+            ctx->d_round_keys, rounds, NULL, input_differences,
+            output_differences, n, ctx->d_dl_pair_counts);
+    }
+}
+
 __global__ void speck32_dl_expand_pair_counts_kernel(const uint32_t* pair_histograms,
                                                       uint64_t n,
                                                       size_t batch,
@@ -2070,6 +2186,7 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
                                                       const uint64_t* master_keys,
                                                       size_t key_count,
                                                       const uint32_t* input_differences,
+                                                      const uint32_t* output_differences,
                                                       size_t difference_count,
                                                       int use_codebook,
                                                       size_t top_k,
@@ -2122,11 +2239,27 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
         return status;
     }
 
+    if (output_differences != NULL) {
+        status = speck32_reserve_device_buffer(&ctx->d_fixed_values,
+                                               &ctx->d_fixed_values_capacity,
+                                               2u * difference_count);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+
     SPECK32_GPU_CUDA_CHECK(cudaMemcpyAsync(ctx->d_fixed_values,
                                            input_differences,
                                            difference_count * sizeof(uint32_t),
                                            cudaMemcpyHostToDevice,
                                            ctx->stream));
+    if (output_differences != NULL) {
+        SPECK32_GPU_CUDA_CHECK(cudaMemcpyAsync(ctx->d_fixed_values + difference_count,
+                                               output_differences,
+                                               difference_count * sizeof(uint32_t),
+                                               cudaMemcpyHostToDevice,
+                                               ctx->stream));
+    }
 
     if (use_auxiliary) {
         status = speck32_prepare_auxiliary_buffers(ctx, difference_count, zero_words_per_selector);
@@ -2174,47 +2307,53 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
                                difference_count * ctx->spectrum_length * sizeof(uint32_t),
                                                ctx->stream));
 
-        const bool use_shared_hash = speck32_use_legacy_dl_shared_hash();
-        if (use_codebook && use_shared_hash) {
-            speck32_dl_histogram_kernel<true, true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
-                                               kThreadsPerBlock,
-                                               0,
-                                               ctx->stream>>>(ctx->d_round_keys,
-                                                              rounds,
-                                                              ctx->d_codebook,
-                                                              ctx->d_fixed_values,
-                                                              n,
-                                                              ctx->d_dl_pair_counts);
-        } else if (use_codebook) {
-            speck32_dl_histogram_kernel<true, false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
-                                                kThreadsPerBlock,
-                                                0,
-                                                ctx->stream>>>(ctx->d_round_keys,
-                                                               rounds,
-                                                               ctx->d_codebook,
-                                                               ctx->d_fixed_values,
-                                                               n,
-                                                               ctx->d_dl_pair_counts);
-        } else if (use_shared_hash) {
-            speck32_dl_histogram_kernel<false, true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
-                                                kThreadsPerBlock,
-                                                0,
-                                                ctx->stream>>>(ctx->d_round_keys,
-                                                               rounds,
-                                                               NULL,
-                                                               ctx->d_fixed_values,
-                                                               n,
-                                                               ctx->d_dl_pair_counts);
+        if (output_differences != NULL) {
+            speck32_launch_boomerang_linear_histogram(
+                ctx, rounds, use_codebook, ctx->d_fixed_values,
+                ctx->d_fixed_values + difference_count, n, difference_count, grid_x);
         } else {
-            speck32_dl_histogram_kernel<false, false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
-                                                kThreadsPerBlock,
-                                                0,
-                                                ctx->stream>>>(ctx->d_round_keys,
-                                                               rounds,
-                                                               NULL,
-                                                               ctx->d_fixed_values,
-                                                               n,
-                                                               ctx->d_dl_pair_counts);
+            const bool use_shared_hash = speck32_use_legacy_dl_shared_hash();
+            if (use_codebook && use_shared_hash) {
+                speck32_dl_histogram_kernel<true, true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                   kThreadsPerBlock,
+                                                   0,
+                                                   ctx->stream>>>(ctx->d_round_keys,
+                                                                  rounds,
+                                                                  ctx->d_codebook,
+                                                                  ctx->d_fixed_values,
+                                                                  n,
+                                                                  ctx->d_dl_pair_counts);
+            } else if (use_codebook) {
+                speck32_dl_histogram_kernel<true, false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                    kThreadsPerBlock,
+                                                    0,
+                                                    ctx->stream>>>(ctx->d_round_keys,
+                                                                   rounds,
+                                                                   ctx->d_codebook,
+                                                                   ctx->d_fixed_values,
+                                                                   n,
+                                                                   ctx->d_dl_pair_counts);
+            } else if (use_shared_hash) {
+                speck32_dl_histogram_kernel<false, true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                    kThreadsPerBlock,
+                                                    0,
+                                                    ctx->stream>>>(ctx->d_round_keys,
+                                                                   rounds,
+                                                                   NULL,
+                                                                   ctx->d_fixed_values,
+                                                                   n,
+                                                                   ctx->d_dl_pair_counts);
+            } else {
+                speck32_dl_histogram_kernel<false, false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                     kThreadsPerBlock,
+                                                     0,
+                                                     ctx->stream>>>(ctx->d_round_keys,
+                                                                    rounds,
+                                                                    NULL,
+                                                                    ctx->d_fixed_values,
+                                                                    n,
+                                                                    ctx->d_dl_pair_counts);
+            }
         }
 
         SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
@@ -2366,10 +2505,29 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
                                                     size_t top_k,
                                                     speck32_exact_top_entry_t* out_top_entries) {
     return speck32_gpu_dl_sweep_chunk_mode(ctx, rounds, master_keys, key_count,
-                                            input_differences, difference_count,
+                                            input_differences, NULL, difference_count,
                                             use_codebook, top_k, out_top_entries,
                                             kSpeckDiscoveryRms,
                                             false, NULL, 0u, 0u, NULL);
+}
+
+fwht_status_t fwht_speck32_gpu_boomerang_linear_sweep_chunk_topk(
+    speck32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    const uint32_t* output_differences,
+    size_t pair_count,
+    int use_codebook,
+    speck32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries) {
+    return speck32_gpu_dl_sweep_chunk_mode(
+        ctx, rounds, master_keys, key_count, input_differences, output_differences,
+        pair_count, use_codebook, top_k, out_top_entries,
+        static_cast<SpeckDiscoveryMode>(discovery_mode),
+        false, NULL, 0u, 0u, NULL);
 }
 
 fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_aux(
@@ -2410,7 +2568,7 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_aux(
     size_t v2_top_k,
     speck32_exact_v2_entry_t* out_v2_entries) {
     return speck32_gpu_dl_sweep_chunk_mode(
-        ctx, rounds, master_keys, key_count, input_differences, difference_count,
+        ctx, rounds, master_keys, key_count, input_differences, NULL, difference_count,
         use_codebook, top_k, out_top_entries, static_cast<SpeckDiscoveryMode>(discovery_mode),
         true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
 }
@@ -2442,7 +2600,7 @@ fwht_status_t fwht_speck32_gpu_dl_discovery_chunk_stable(speck32_exact_gpu_conte
                                                           size_t top_k,
                                                           speck32_exact_top_entry_t* out_top_entries) {
     return speck32_gpu_dl_sweep_chunk_mode(ctx, rounds, master_keys, key_count,
-                                            input_differences, difference_count,
+                                            input_differences, NULL, difference_count,
                                             use_codebook, top_k, out_top_entries,
                                             kSpeckDiscoveryStable,
                                             false, NULL, 0u, 0u, NULL);
