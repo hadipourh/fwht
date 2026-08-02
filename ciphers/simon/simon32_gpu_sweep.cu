@@ -110,6 +110,17 @@ enum SimonDiscoveryMode {
     kSimonDiscoveryStable = 1
 };
 
+static bool simon32_use_legacy_dl_shared_hash(void) {
+    static int use_shared_hash = -1;
+    if (use_shared_hash < 0) {
+        const char* mode = getenv("FWHT_DL_HISTOGRAM_MODE");
+        use_shared_hash = mode != NULL && strcmp(mode, "shared") == 0;
+        fprintf(stderr, "[libfwht] SIMON32 DL histogram: %s\n",
+                use_shared_hash ? "legacy shared hash" : "direct global atomics");
+    }
+    return use_shared_hash != 0;
+}
+
 static fwht_status_t simon32_gpu_report(cudaError_t err, const char* file, int line) {
     fprintf(stderr, "Simon32 GPU error at %s:%d: %s\n", file, line, cudaGetErrorString(err));
     return FWHT_ERROR_CUDA;
@@ -289,7 +300,7 @@ __global__ void simon32_linear_fill_kernel(const uint16_t* round_keys,
     }
 }
 
-template <bool UseCodebook>
+template <bool UseCodebook, bool UseSharedHash>
 __global__ void simon32_dl_histogram_kernel(const uint16_t* round_keys,
                                             unsigned int rounds,
                                             const uint32_t* codebook,
@@ -312,11 +323,13 @@ __global__ void simon32_dl_histogram_kernel(const uint16_t* round_keys,
         return;
     }
 
-    for (unsigned int i = threadIdx.x; i < kDlSharedHashSize; i += blockDim.x) {
-        local_keys[i] = 0xFFFFFFFFu;
-        local_counts[i] = 0u;
+    if constexpr (UseSharedHash) {
+        for (unsigned int i = threadIdx.x; i < kDlSharedHashSize; i += blockDim.x) {
+            local_keys[i] = 0xFFFFFFFFu;
+            local_counts[i] = 0u;
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     const unsigned int split_bit = static_cast<unsigned int>(__ffs(static_cast<int>(input_difference)) - 1);
     uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -334,31 +347,36 @@ __global__ void simon32_dl_histogram_kernel(const uint16_t* round_keys,
             : simon32_encrypt_device(round_keys, rounds, static_cast<uint32_t>(right_point));
         const uint32_t derivative = left ^ right;
 
-        const uint32_t hash_seed = derivative * 2654435761u;
-        bool inserted = false;
-        for (uint32_t probe = 0u; probe < kDlSharedHashSize; ++probe) {
-            const uint32_t slot = (hash_seed + probe) & (kDlSharedHashSize - 1u);
-            const uint32_t prev = atomicCAS(&local_keys[slot], 0xFFFFFFFFu, derivative);
-            if (prev == 0xFFFFFFFFu || prev == derivative) {
-                atomicAdd(&local_counts[slot], 1u);
-                inserted = true;
-                break;
+        if constexpr (UseSharedHash) {
+            const uint32_t hash_seed = derivative * 2654435761u;
+            bool inserted = false;
+            for (uint32_t probe = 0u; probe < kDlSharedHashSize; ++probe) {
+                const uint32_t slot = (hash_seed + probe) & (kDlSharedHashSize - 1u);
+                const uint32_t prev = atomicCAS(&local_keys[slot], 0xFFFFFFFFu, derivative);
+                if (prev == 0xFFFFFFFFu || prev == derivative) {
+                    atomicAdd(&local_counts[slot], 1u);
+                    inserted = true;
+                    break;
+                }
             }
-        }
 
-        if (!inserted) {
+            if (!inserted) {
+                atomicAdd(pair_histogram + static_cast<size_t>(derivative), 1u);
+            }
+        } else {
             atomicAdd(pair_histogram + static_cast<size_t>(derivative), 1u);
         }
 
         pair_index += stride;
     }
 
-    __syncthreads();
-
-    for (unsigned int i = threadIdx.x; i < kDlSharedHashSize; i += blockDim.x) {
-        const uint32_t key = local_keys[i];
-        if (key != 0xFFFFFFFFu) {
-            atomicAdd(pair_histogram + static_cast<size_t>(key), local_counts[i]);
+    if constexpr (UseSharedHash) {
+        __syncthreads();
+        for (unsigned int i = threadIdx.x; i < kDlSharedHashSize; i += blockDim.x) {
+            const uint32_t key = local_keys[i];
+            if (key != 0xFFFFFFFFu) {
+                atomicAdd(pair_histogram + static_cast<size_t>(key), local_counts[i]);
+            }
         }
     }
 }
@@ -722,71 +740,168 @@ __device__ __forceinline__ void simon32_topk_insert(double score,
     }
 }
 
-__global__ void simon32_topk_stage_kernel(const double* spectra,
-                                          uint64_t n,
-                                          size_t batch,
-                                          size_t top_k,
-                                          SimonGpuCandidate* stage,
-                                          size_t stage_blocks,
-                                          bool exclude_zero_mask,
-                                          bool direct_score) {
-    __shared__ double top_scores[kTopKMax];
-    __shared__ double top_values[kTopKMax];
-    __shared__ uint32_t top_masks[kTopKMax];
+
+__device__ __forceinline__ bool simon32_candidate_better(double lhs_score,
+                                                          uint32_t lhs_mask,
+                                                          double rhs_score,
+                                                          uint32_t rhs_mask) {
+    return lhs_score > rhs_score || (lhs_score == rhs_score && lhs_mask < rhs_mask);
+}
+
+__device__ __forceinline__ void simon32_block_sort_candidates(double* scores,
+                                                               double* values,
+                                                               uint32_t* masks) {
+    const unsigned int index = threadIdx.x;
+    for (unsigned int size = 2u; size <= kThreadsPerBlock; size <<= 1u) {
+        for (unsigned int stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            const unsigned int partner = index ^ stride;
+            if (partner > index) {
+                const bool descending = (index & size) == 0u;
+                const bool partner_better = simon32_candidate_better(
+                    scores[partner], masks[partner], scores[index], masks[index]);
+                const bool index_better = simon32_candidate_better(
+                    scores[index], masks[index], scores[partner], masks[partner]);
+                if ((descending && partner_better) || (!descending && index_better)) {
+                    const double score = scores[index];
+                    const double value = values[index];
+                    const uint32_t mask = masks[index];
+                    scores[index] = scores[partner];
+                    values[index] = values[partner];
+                    masks[index] = masks[partner];
+                    scores[partner] = score;
+                    values[partner] = value;
+                    masks[partner] = mask;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void simon32_topk_stage_filtered_kernel(const double* spectra,
+                                                    uint64_t n,
+                                                    size_t batch,
+                                                    size_t top_k,
+                                                    SimonGpuCandidate* stage,
+                                                    size_t stage_blocks,
+                                                    bool exclude_zero_mask,
+                                                    bool direct_score) {
+    __shared__ double candidate_scores[kThreadsPerBlock];
+    __shared__ double candidate_values[kThreadsPerBlock];
+    __shared__ uint32_t candidate_masks[kThreadsPerBlock];
+    __shared__ unsigned int candidate_count;
+    __shared__ double filter_threshold;
+    __shared__ double fallback_scores[kTopKMax];
+    __shared__ double fallback_values[kTopKMax];
+    __shared__ uint32_t fallback_masks[kTopKMax];
     __shared__ int lock_flag;
 
     const unsigned int k = static_cast<unsigned int>(top_k);
-    if (k == 0u || k > kTopKMax) {
-        return;
-    }
-
-    for (unsigned int i = threadIdx.x; i < k; i += blockDim.x) {
-        top_scores[i] = direct_score ? -DBL_MAX : -1.0;
-        top_values[i] = 0.0;
-        top_masks[i] = 0u;
-    }
-    if (threadIdx.x == 0u) {
-        lock_flag = 0;
-    }
-    __syncthreads();
-
     const size_t spectrum_index = static_cast<size_t>(blockIdx.y);
-    if (spectrum_index >= batch) {
+    if (k == 0u || k > kTopKMax || spectrum_index >= batch) {
         return;
     }
 
+    const double sentinel = direct_score ? -DBL_MAX : -1.0;
     const double* spectrum = spectra + spectrum_index * static_cast<size_t>(n);
-    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const uint64_t first_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t grid_stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
 
-    while (idx < n) {
+    double local_score = sentinel;
+    double local_value = 0.0;
+    uint32_t local_mask = UINT32_MAX;
+    for (uint64_t idx = first_idx; idx < n; idx += grid_stride) {
         const double value = spectrum[static_cast<size_t>(idx)];
         const double score = direct_score ? value : fabs(value);
-
-        if ((!exclude_zero_mask || idx != 0u) && score > top_scores[k - 1u]) {
-            while (atomicCAS(&lock_flag, 0, 1) != 0) {
-            }
-            simon32_topk_insert(score,
-                                value,
-                                static_cast<uint32_t>(idx),
-                                top_scores,
-                                top_values,
-                                top_masks,
-                                k);
-            __threadfence_block();
-            atomicExch(&lock_flag, 0);
+        const uint32_t mask = static_cast<uint32_t>(idx);
+        if ((!exclude_zero_mask || idx != 0u) &&
+            simon32_candidate_better(score, mask, local_score, local_mask)) {
+            local_score = score;
+            local_value = value;
+            local_mask = mask;
         }
-
-        idx += stride;
     }
 
+    candidate_scores[threadIdx.x] = local_score;
+    candidate_values[threadIdx.x] = local_value;
+    candidate_masks[threadIdx.x] = local_mask;
+    __syncthreads();
+    simon32_block_sort_candidates(candidate_scores, candidate_values, candidate_masks);
+
+    if (threadIdx.x == 0u) {
+        filter_threshold = candidate_scores[k - 1u];
+        candidate_count = 0u;
+    }
     __syncthreads();
 
-    const size_t out_base = (spectrum_index * stage_blocks + static_cast<size_t>(blockIdx.x)) * top_k;
-    for (unsigned int i = threadIdx.x; i < k; i += blockDim.x) {
-        stage[out_base + i].mask = top_masks[i];
-        stage[out_base + i].value = top_values[i];
-        stage[out_base + i].score = top_scores[i];
+    for (uint64_t idx = first_idx; idx < n; idx += grid_stride) {
+        const double value = spectrum[static_cast<size_t>(idx)];
+        const double score = direct_score ? value : fabs(value);
+        if ((!exclude_zero_mask || idx != 0u) && score >= filter_threshold) {
+            const unsigned int position = atomicAdd(&candidate_count, 1u);
+            if (position < kThreadsPerBlock) {
+                candidate_scores[position] = score;
+                candidate_values[position] = value;
+                candidate_masks[position] = static_cast<uint32_t>(idx);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (candidate_count <= kThreadsPerBlock) {
+        for (unsigned int index = candidate_count + threadIdx.x;
+             index < kThreadsPerBlock;
+             index += blockDim.x) {
+            candidate_scores[index] = sentinel;
+            candidate_values[index] = 0.0;
+            candidate_masks[index] = UINT32_MAX;
+        }
+        __syncthreads();
+        simon32_block_sort_candidates(candidate_scores, candidate_values, candidate_masks);
+    } else {
+        for (unsigned int index = threadIdx.x; index < k; index += blockDim.x) {
+            fallback_scores[index] = sentinel;
+            fallback_values[index] = 0.0;
+            fallback_masks[index] = UINT32_MAX;
+        }
+        if (threadIdx.x == 0u) {
+            lock_flag = 0;
+        }
+        __syncthreads();
+
+        for (uint64_t idx = first_idx; idx < n; idx += grid_stride) {
+            const double value = spectrum[static_cast<size_t>(idx)];
+            const double score = direct_score ? value : fabs(value);
+            if ((!exclude_zero_mask || idx != 0u) && score >= filter_threshold) {
+                while (atomicCAS(&lock_flag, 0, 1) != 0) {
+                }
+                simon32_topk_insert(score,
+                                    value,
+                                    static_cast<uint32_t>(idx),
+                                    fallback_scores,
+                                    fallback_values,
+                                    fallback_masks,
+                                    k);
+                __threadfence_block();
+                atomicExch(&lock_flag, 0);
+            }
+        }
+        __syncthreads();
+
+        for (unsigned int index = threadIdx.x; index < k; index += blockDim.x) {
+            candidate_scores[index] = fallback_scores[index];
+            candidate_values[index] = fallback_values[index];
+            candidate_masks[index] = fallback_masks[index];
+        }
+    }
+    __syncthreads();
+
+    const size_t out_base =
+        (spectrum_index * stage_blocks + static_cast<size_t>(blockIdx.x)) * top_k;
+    for (unsigned int index = threadIdx.x; index < k; index += blockDim.x) {
+        stage[out_base + index].mask = candidate_masks[index];
+        stage[out_base + index].value = candidate_values[index];
+        stage[out_base + index].score = candidate_scores[index];
     }
 }
 
@@ -800,6 +915,7 @@ __global__ void simon32_topk_merge_kernel(const SimonGpuCandidate* stage,
     __shared__ double top_values[kTopKMax];
     __shared__ uint32_t top_masks[kTopKMax];
     __shared__ int lock_flag;
+    __shared__ double filter_threshold;
 
     const unsigned int k = static_cast<unsigned int>(top_k);
     if (k == 0u || k > kTopKMax) {
@@ -824,9 +940,45 @@ __global__ void simon32_topk_merge_kernel(const SimonGpuCandidate* stage,
     const SimonGpuCandidate* src = stage + spectrum_index * stage_blocks * top_k;
     const size_t candidate_count = stage_blocks * top_k;
 
+    double local_score = direct_score ? -DBL_MAX : -1.0;
+    double local_value = 0.0;
+    uint32_t local_mask = 0u;
     for (size_t idx = threadIdx.x; idx < candidate_count; idx += blockDim.x) {
         const SimonGpuCandidate candidate = src[idx];
-        if (candidate.score > top_scores[k - 1u]) {
+        if (candidate.score > local_score) {
+            local_score = candidate.score;
+            local_value = candidate.value;
+            local_mask = candidate.mask;
+        }
+    }
+
+    while (atomicCAS(&lock_flag, 0, 1) != 0) {
+    }
+    simon32_topk_insert(local_score,
+                        local_value,
+                        local_mask,
+                        top_scores,
+                        top_values,
+                        top_masks,
+                        k);
+    __threadfence_block();
+    atomicExch(&lock_flag, 0);
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        filter_threshold = top_scores[k - 1u];
+        lock_flag = 0;
+    }
+    for (unsigned int i = threadIdx.x; i < k; i += blockDim.x) {
+        top_scores[i] = direct_score ? -DBL_MAX : -1.0;
+        top_values[i] = 0.0;
+        top_masks[i] = 0u;
+    }
+    __syncthreads();
+
+    for (size_t idx = threadIdx.x; idx < candidate_count; idx += blockDim.x) {
+        const SimonGpuCandidate candidate = src[idx];
+        if (candidate.score >= filter_threshold) {
             while (atomicCAS(&lock_flag, 0, 1) != 0) {
             }
             simon32_topk_insert(candidate.score,
@@ -1269,7 +1421,7 @@ static fwht_status_t simon32_reduce_topk(simon32_exact_gpu_context_t* ctx,
         return status;
     }
 
-    simon32_topk_stage_kernel<<<dim3(stage_blocks, static_cast<unsigned int>(batch)),
+    simon32_topk_stage_filtered_kernel<<<dim3(stage_blocks, static_cast<unsigned int>(batch)),
                                  kThreadsPerBlock,
                                  0,
                                  ctx->stream>>>(values,
@@ -2041,8 +2193,9 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
                                difference_count * ctx->spectrum_length * sizeof(uint32_t),
                                                ctx->stream));
 
-        if (use_codebook) {
-            simon32_dl_histogram_kernel<true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+        const bool use_shared_hash = simon32_use_legacy_dl_shared_hash();
+        if (use_codebook && use_shared_hash) {
+            simon32_dl_histogram_kernel<true, true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
                                                kThreadsPerBlock,
                                                0,
                                                ctx->stream>>>(ctx->d_round_keys,
@@ -2051,8 +2204,28 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
                                                               ctx->d_fixed_values,
                                                               n,
                                                               ctx->d_dl_pair_counts);
+        } else if (use_codebook) {
+            simon32_dl_histogram_kernel<true, false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                kThreadsPerBlock,
+                                                0,
+                                                ctx->stream>>>(ctx->d_round_keys,
+                                                               rounds,
+                                                               ctx->d_codebook,
+                                                               ctx->d_fixed_values,
+                                                               n,
+                                                               ctx->d_dl_pair_counts);
+        } else if (use_shared_hash) {
+            simon32_dl_histogram_kernel<false, true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                kThreadsPerBlock,
+                                                0,
+                                                ctx->stream>>>(ctx->d_round_keys,
+                                                               rounds,
+                                                               NULL,
+                                                               ctx->d_fixed_values,
+                                                               n,
+                                                               ctx->d_dl_pair_counts);
         } else {
-            simon32_dl_histogram_kernel<false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+            simon32_dl_histogram_kernel<false, false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
                                                 kThreadsPerBlock,
                                                 0,
                                                 ctx->stream>>>(ctx->d_round_keys,
