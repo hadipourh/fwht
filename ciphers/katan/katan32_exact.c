@@ -210,6 +210,138 @@ uint32_t katan32_exact_decrypt_block(const katan32_exact_key_t* schedule, uint32
     return (l1 << 19u) | l2;
 }
 
+fwht_status_t katan32_exact_cube_output_xor(const katan32_exact_key_t* schedule,
+                                            uint32_t cube_base,
+                                            uint32_t cube_mask,
+                                            uint32_t* out_output_xor) {
+    fwht_status_t status;
+    uint32_t free_bits[KATAN32_EXACT_BLOCK_BITS];
+    uint32_t remaining_mask = cube_mask;
+    uint32_t output_xor = 0u;
+    unsigned int cube_dimension = 0u;
+    uint64_t cube_size;
+
+    if (out_output_xor == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = katan32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if ((cube_base & cube_mask) != 0u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    while (remaining_mask != 0u) {
+        free_bits[cube_dimension++] = remaining_mask & (~remaining_mask + 1u);
+        remaining_mask &= remaining_mask - 1u;
+    }
+    cube_size = UINT64_C(1) << cube_dimension;
+
+#ifdef _OPENMP
+    if (cube_size >= UINT64_C(1) << 16u) {
+        #pragma omp parallel
+        {
+            const unsigned int thread_index = (unsigned int)omp_get_thread_num();
+            const unsigned int thread_count = (unsigned int)omp_get_num_threads();
+            const uint64_t start = cube_size * thread_index / thread_count;
+            const uint64_t end = cube_size * (thread_index + 1u) / thread_count;
+            uint64_t gray_code = start ^ (start >> 1u);
+            uint32_t plaintext = cube_base;
+            uint32_t partial_output_xor = 0u;
+
+            while (gray_code != 0u) {
+                const unsigned int bit_index =
+                    katan32_exact_lowest_set_bit_index((uint32_t)gray_code);
+                plaintext ^= free_bits[bit_index];
+                gray_code &= gray_code - 1u;
+            }
+            for (uint64_t cube_index = start; cube_index < end; ++cube_index) {
+                partial_output_xor ^= katan32_exact_encrypt_block(schedule, plaintext);
+                if (cube_index + 1u < end) {
+                    const uint64_t next_gray_code = (cube_index + 1u) ^ ((cube_index + 1u) >> 1u);
+                    const unsigned int bit_index = katan32_exact_lowest_set_bit_index(
+                        (uint32_t)((cube_index ^ (cube_index >> 1u)) ^ next_gray_code));
+                    plaintext ^= free_bits[bit_index];
+                }
+            }
+
+            #pragma omp critical
+            output_xor ^= partial_output_xor;
+        }
+    } else
+#endif
+    {
+        uint64_t gray_code = 0u;
+        uint32_t plaintext = cube_base;
+        uint64_t cube_index;
+
+        for (cube_index = 0u; cube_index < cube_size; ++cube_index) {
+            output_xor ^= katan32_exact_encrypt_block(schedule, plaintext);
+            if (cube_index + 1u < cube_size) {
+                const uint64_t next_gray_code = (cube_index + 1u) ^ ((cube_index + 1u) >> 1u);
+                const unsigned int bit_index = katan32_exact_lowest_set_bit_index(
+                    (uint32_t)(gray_code ^ next_gray_code));
+                plaintext ^= free_bits[bit_index];
+                gray_code = next_gray_code;
+            }
+        }
+    }
+
+    *out_output_xor = output_xor;
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t katan32_exact_cube_output_histogram(const katan32_exact_key_t* schedule,
+                                                   uint32_t cube_base,
+                                                   uint32_t cube_mask,
+                                                   double* out_histogram,
+                                                   size_t histogram_length) {
+    fwht_status_t status;
+    const uint64_t cube_size = UINT64_C(1) << katan32_exact_hamming_weight(cube_mask);
+    long long cube_index;
+
+    if (out_histogram == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = katan32_exact_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    status = katan32_exact_validate_full_length(histogram_length);
+    if (status != FWHT_SUCCESS || (cube_base & cube_mask) != 0u) {
+        return status == FWHT_SUCCESS ? FWHT_ERROR_INVALID_ARGUMENT : status;
+    }
+
+    memset(out_histogram, 0, histogram_length * sizeof(*out_histogram));
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (cube_size >= UINT64_C(1) << 16u)
+#endif
+    for (cube_index = 0; cube_index < (long long)cube_size; ++cube_index) {
+        uint64_t compressed_index = (uint64_t)cube_index;
+        uint32_t remaining_mask = cube_mask;
+        uint32_t plaintext = cube_base;
+        uint32_t ciphertext;
+
+        while (remaining_mask != 0u) {
+            const uint32_t free_bit = remaining_mask & (~remaining_mask + 1u);
+
+            if ((compressed_index & UINT64_C(1)) != 0u) {
+                plaintext |= free_bit;
+            }
+            compressed_index >>= 1u;
+            remaining_mask &= remaining_mask - 1u;
+        }
+        ciphertext = katan32_exact_encrypt_block(schedule, plaintext);
+#ifdef _OPENMP
+        #pragma omp atomic update
+#endif
+        out_histogram[ciphertext] += 1.0;
+    }
+    return FWHT_SUCCESS;
+}
+
 unsigned int katan32_exact_hamming_weight(uint32_t value) {
 #if defined(__GNUC__) || defined(__clang__)
     return (unsigned int)__builtin_popcount(value);
@@ -649,6 +781,24 @@ extern fwht_status_t fwht_katan32_gpu_build_inverse_codebook(const katan32_exact
                                                               uint32_t* codebook,
                                                               size_t codebook_length,
                                                               int gpu_device);
+extern fwht_status_t fwht_katan32_gpu_cube_output_xor(const katan32_exact_key_t* schedule,
+                                                       uint32_t cube_base,
+                                                       uint32_t cube_mask,
+                                                       uint32_t* out_output_xor,
+                                                       int gpu_device);
+extern fwht_status_t fwht_katan32_gpu_cube_divisibility(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device);
 extern katan32_exact_gpu_context_t* fwht_katan32_gpu_context_create(size_t spectrum_length,
                                                                      size_t max_chunk_size,
                                                                      size_t max_top_k,
@@ -745,6 +895,70 @@ fwht_status_t katan32_exact_gpu_build_inverse_codebook(const katan32_exact_key_t
     (void)schedule;
     (void)codebook;
     (void)codebook_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t katan32_exact_gpu_cube_output_xor(const katan32_exact_key_t* schedule,
+                                                 uint32_t cube_base,
+                                                 uint32_t cube_mask,
+                                                 uint32_t* out_output_xor,
+                                                 int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_cube_output_xor(schedule,
+                                             cube_base,
+                                             cube_mask,
+                                             out_output_xor,
+                                             gpu_device);
+#else
+    (void)schedule;
+    (void)cube_base;
+    (void)cube_mask;
+    (void)out_output_xor;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t katan32_exact_gpu_cube_divisibility(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_katan32_gpu_cube_divisibility(schedules,
+                                              key_count,
+                                              cube_base,
+                                              cube_mask,
+                                              track_count_v2,
+                                              track_zero_counts,
+                                              out_min_count_v2,
+                                              out_key_count_at_min_v2,
+                                              out_zero_count_survivors,
+                                              zero_count_survivor_words,
+                                              out_output_xors,
+                                              gpu_device);
+#else
+    (void)schedules;
+    (void)key_count;
+    (void)cube_base;
+    (void)cube_mask;
+    (void)track_count_v2;
+    (void)track_zero_counts;
+    (void)out_min_count_v2;
+    (void)out_key_count_at_min_v2;
+    (void)out_zero_count_survivors;
+    (void)zero_count_survivor_words;
+    (void)out_output_xors;
     (void)gpu_device;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif

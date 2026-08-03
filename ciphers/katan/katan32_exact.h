@@ -32,6 +32,34 @@ int katan32_exact_init_key(katan32_exact_key_t* schedule,
 uint32_t katan32_exact_encrypt_block(const katan32_exact_key_t* schedule, uint32_t plaintext);
 uint32_t katan32_exact_decrypt_block(const katan32_exact_key_t* schedule, uint32_t ciphertext);
 
+fwht_status_t katan32_exact_cube_output_xor(const katan32_exact_key_t* schedule,
+                                            uint32_t cube_base,
+                                            uint32_t cube_mask,
+                                            uint32_t* out_output_xor);
+fwht_status_t katan32_exact_cube_output_histogram(const katan32_exact_key_t* schedule,
+                                                   uint32_t cube_base,
+                                                   uint32_t cube_mask,
+                                                   double* out_histogram,
+                                                   size_t histogram_length);
+fwht_status_t katan32_exact_gpu_cube_output_xor(const katan32_exact_key_t* schedule,
+                                                 uint32_t cube_base,
+                                                 uint32_t cube_mask,
+                                                 uint32_t* out_output_xor,
+                                                 int gpu_device);
+fwht_status_t katan32_exact_gpu_cube_divisibility(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device);
+
 unsigned int katan32_exact_hamming_weight(uint32_t value);
 int katan32_exact_has_hamming_weight_one_or_two(uint32_t value);
 size_t katan32_exact_hamming_weight_one_two_count(void);

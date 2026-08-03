@@ -61,6 +61,34 @@ int beanie_exact_ushape_init_key(beanie_exact_ushape_key_t* schedule,
 uint32_t beanie_exact_ushape_midpoint(const beanie_exact_ushape_key_t* schedule, uint32_t plaintext);
 uint32_t beanie_exact_ushape_apply(const beanie_exact_ushape_key_t* schedule, uint32_t plaintext);
 
+fwht_status_t beanie_exact_ushape_cube_output_xor(const beanie_exact_ushape_key_t* schedule,
+                                                   uint32_t cube_base,
+                                                   uint32_t cube_mask,
+                                                   uint32_t* out_output_xor);
+fwht_status_t beanie_exact_ushape_cube_output_histogram(const beanie_exact_ushape_key_t* schedule,
+                                                         uint32_t cube_base,
+                                                         uint32_t cube_mask,
+                                                         double* histogram,
+                                                         size_t histogram_length);
+fwht_status_t beanie_exact_ushape_gpu_cube_output_xor(const beanie_exact_ushape_key_t* schedule,
+                                                       uint32_t cube_base,
+                                                       uint32_t cube_mask,
+                                                       uint32_t* out_output_xor,
+                                                       int gpu_device);
+fwht_status_t beanie_exact_ushape_gpu_cube_divisibility(
+    const beanie_exact_ushape_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device);
+
 /* U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)) is itself a bijection; its functional
    inverse is U^{-1}(C) = D_{K,T1,R1}(E_{K,T2,R2}(C)), obtained by simply
    swapping which schedule plays the encrypt/decrypt role. `inverted` may

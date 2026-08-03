@@ -37,6 +37,22 @@ static int parse_key_hex(const char* text, uint8_t key[KATAN32_EXACT_KEY_BYTES])
     return 1;
 }
 
+static uint32_t cube_output_xor_reference(const katan32_exact_key_t* schedule,
+                                          uint32_t cube_base,
+                                          uint32_t cube_mask) {
+    uint32_t output_xor = 0u;
+    uint32_t subset = cube_mask;
+
+    for (;;) {
+        output_xor ^= katan32_exact_encrypt_block(schedule, cube_base | subset);
+        if (subset == 0u) {
+            break;
+        }
+        subset = (subset - 1u) & cube_mask;
+    }
+    return output_xor;
+}
+
 int main(void) {
     static const struct {
         unsigned int start_round;
@@ -77,6 +93,45 @@ int main(void) {
         if (!check_equal_u32("KATAN32 decrypt",
                              katan32_exact_decrypt_block(&schedule, kCases[case_index].ciphertext),
                              kCases[case_index].plaintext)) {
+            return 1;
+        }
+    }
+
+    {
+        katan32_exact_key_t schedule;
+        uint8_t key[KATAN32_EXACT_KEY_BYTES];
+        const uint32_t cube_base = UINT32_C(0x00804000);
+        const uint32_t cube_mask = UINT32_C(0x40010005);
+        uint32_t output_xor;
+
+        if (!parse_key_hex(kCases[1].key_hex, key) ||
+            !katan32_exact_init_key(&schedule, key, kCases[1].start_round, kCases[1].rounds) ||
+            katan32_exact_cube_output_xor(&schedule,
+                                           cube_base,
+                                           cube_mask,
+                                           &output_xor) != FWHT_SUCCESS ||
+            !check_equal_u32("cube output XOR",
+                             output_xor,
+                             cube_output_xor_reference(&schedule, cube_base, cube_mask))) {
+            return 1;
+        }
+        if (fwht_has_gpu()) {
+            uint32_t gpu_output_xor = 0u;
+
+            if (katan32_exact_gpu_cube_output_xor(&schedule,
+                                                   cube_base,
+                                                   cube_mask,
+                                                   &gpu_output_xor,
+                                                   0) != FWHT_SUCCESS ||
+                !check_equal_u32("GPU cube output XOR", gpu_output_xor, output_xor)) {
+                return 1;
+            }
+        }
+        if (katan32_exact_cube_output_xor(&schedule,
+                                           cube_base,
+                                           cube_base,
+                                           &output_xor) != FWHT_ERROR_INVALID_ARGUMENT) {
+            fputs("overlapping cube base was accepted\n", stderr);
             return 1;
         }
     }

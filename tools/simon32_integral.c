@@ -24,6 +24,48 @@
 #define SIMON32_INTEGRAL_REPORT_EXTRA(output) ((void)(output))
 #endif
 
+#ifndef SIMON32_INTEGRAL_OPTIONS_EXTRA_FIELDS
+#define SIMON32_INTEGRAL_OPTIONS_EXTRA_FIELDS
+#endif
+
+#ifndef SIMON32_INTEGRAL_PARSE_KEY
+#define SIMON32_INTEGRAL_PARSE_KEY(text, options) \
+    simon32_integral_parse_u64((text), &(options)->key)
+#endif
+
+#ifndef SIMON32_INTEGRAL_WRITE_SINGLE_KEY
+#define SIMON32_INTEGRAL_WRITE_SINGLE_KEY(output, options) \
+    fprintf((output), "0x%016" PRIx64, (options)->key)
+#endif
+
+#ifndef SIMON32_INTEGRAL_INIT_SCHEDULE
+#define SIMON32_INTEGRAL_INIT_SCHEDULE(schedule, options, random_state) \
+    simon32_exact_init_key_le64((schedule), \
+                                (options)->key_is_set ? (options)->key : \
+                                    simon32_integral_splitmix64_next((random_state)), \
+                                (options)->rounds)
+#endif
+
+#ifndef SIMON32_INTEGRAL_CSV_SAMPLE_HEADER
+#define SIMON32_INTEGRAL_CSV_SAMPLE_HEADER "key_mode,key_hex,num_keys"
+#endif
+
+#ifndef SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE
+#define SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE "single_key"
+#endif
+
+#ifndef SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE
+#define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE "random_keys"
+#endif
+
+#ifndef SIMON32_INTEGRAL_SAMPLE_SINGULAR
+#define SIMON32_INTEGRAL_SAMPLE_SINGULAR "key"
+#endif
+
+#ifndef SIMON32_INTEGRAL_SAMPLE_PLURAL
+#define SIMON32_INTEGRAL_SAMPLE_PLURAL "keys"
+#endif
+
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -62,6 +104,7 @@ typedef struct {
     bool v2_top_is_set;
     bool force;
     bool dry_run;
+    SIMON32_INTEGRAL_OPTIONS_EXTRA_FIELDS
 } simon32_integral_options_t;
 
 typedef struct {
@@ -221,8 +264,8 @@ static int simon32_integral_parse_options(int argc,
             continue;
         }
         if (strcmp(argument, "--key") == 0) {
-            if (++index >= argc || !simon32_integral_parse_u64(argv[index], &options->key)) {
-                fputs("Error: --key expects a 64-bit hexadecimal value.\n", stderr);
+            if (++index >= argc || !SIMON32_INTEGRAL_PARSE_KEY(argv[index], options)) {
+                fputs("Error: --key expects a valid hexadecimal key value.\n", stderr);
                 return -1;
             }
             options->key_is_set = true;
@@ -696,16 +739,18 @@ static int simon32_integral_write_v2_csv(const char* output_path,
         return 0;
     }
         fputs("rounds," SIMON32_INTEGRAL_CSV_EXTRA_HEADER
-            "key_mode,key_hex,num_keys,seed_hex,cube_base_hex,cube_mask_hex,cube_dimension,rank,output_mask_hex,min_component_count_v2,keys_above_min_v2,property\n",
+            SIMON32_INTEGRAL_CSV_SAMPLE_HEADER ",seed_hex,cube_base_hex,cube_mask_hex,cube_dimension,rank,output_mask_hex,min_component_count_v2,keys_above_min_v2,property\n",
           output);
     for (entry_index = 0u; entry_index < entry_count; ++entry_index) {
         const simon32_integral_v2_entry_t* entry = entries + entry_index;
 
         fprintf(output, "%u,", options->rounds);
         SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options);
-        fprintf(output, "%s,", options->key_is_set ? "single_key" : "random_keys");
+        fprintf(output, "%s,", options->key_is_set ? SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE :
+                SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE);
         if (options->key_is_set) {
-            fprintf(output, "0x%016" PRIx64 ",", options->key);
+            SIMON32_INTEGRAL_WRITE_SINGLE_KEY(output, options);
+            fputc(',', output);
         } else {
             fputc(',', output);
         }
@@ -752,7 +797,7 @@ static int simon32_integral_write_zero_csv(const char* output_path,
         return 0;
     }
         fputs("rounds," SIMON32_INTEGRAL_CSV_EXTRA_HEADER
-            "key_mode,key_hex,num_keys,seed_hex,cube_base_hex,cube_mask_hex,cube_dimension,rank,output_mask_hex,property\n",
+            SIMON32_INTEGRAL_CSV_SAMPLE_HEADER ",seed_hex,cube_base_hex,cube_mask_hex,cube_dimension,rank,output_mask_hex,property\n",
           output);
     for (output_mask = 1u; output_mask < spectrum_length; ++output_mask) {
         if ((zero_count_survivors[output_mask >> 6u] &
@@ -761,9 +806,11 @@ static int simon32_integral_write_zero_csv(const char* output_path,
         }
         fprintf(output, "%u,", options->rounds);
         SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options);
-        fprintf(output, "%s,", options->key_is_set ? "single_key" : "random_keys");
+        fprintf(output, "%s,", options->key_is_set ? SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE :
+                SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE);
         if (options->key_is_set) {
-            fprintf(output, "0x%016" PRIx64 ",", options->key);
+            SIMON32_INTEGRAL_WRITE_SINGLE_KEY(output, options);
+            fputc(',', output);
         } else {
             fputc(',', output);
         }
@@ -799,7 +846,7 @@ static void simon32_integral_write_main_results(
     size_t key_index;
 
     for (key_index = 0u; key_index < key_count; ++key_index) {
-        fprintf(output, "  key %zu output XOR: 0x%08" PRIx32 "\n",
+        fprintf(output, "  " SIMON32_INTEGRAL_SAMPLE_SINGULAR " %zu output XOR: 0x%08" PRIx32 "\n",
                 key_index + 1u, output_xors[key_index]);
     }
     if (constant_sum->is_constant) {
@@ -807,12 +854,13 @@ static void simon32_integral_write_main_results(
                 constant_sum->expected_output_xor);
     } else {
         fprintf(output, "  output-XOR sum is not constant: expected 0x%08" PRIx32
-                ", key %zu has 0x%08" PRIx32 "\n",
+                ", " SIMON32_INTEGRAL_SAMPLE_SINGULAR " %zu has 0x%08" PRIx32 "\n",
                 constant_sum->expected_output_xor,
                 constant_sum->first_different_key_index + 1u,
                 constant_sum->first_different_output_xor);
     }
-    fprintf(output, "  key-difference matrix rank: %zu\n", constant_sum->difference_rank);
+        fprintf(output, "  " SIMON32_INTEGRAL_SAMPLE_SINGULAR
+            "-difference matrix rank: %zu\n", constant_sum->difference_rank);
     fprintf(output, "  constant-parity output-mask kernel dimension: %zu\n",
             constant_parity_basis_count);
     for (key_index = 0u; key_index < constant_parity_basis_count; ++key_index) {
@@ -823,9 +871,11 @@ static void simon32_integral_write_main_results(
                                         constant_sum->expected_output_xor));
     }
     if (key_count == 1u) {
-        fputs("  note: one key leaves cross-key constancy unconstrained.\n", output);
+          fputs("  note: one " SIMON32_INTEGRAL_SAMPLE_SINGULAR
+              " leaves cross-sample constancy unconstrained.\n", output);
     } else {
-        fputs("  note: the kernel is exact for this key sample; independent keys can only shrink it.\n",
+          fputs("  note: the kernel is exact for this sample; independent "
+              SIMON32_INTEGRAL_SAMPLE_PLURAL " can only shrink it.\n",
               output);
     }
 }
@@ -857,9 +907,11 @@ static int simon32_integral_write_report(
     fprintf(output, "cube free mask: 0x%08" PRIx32 "\n", options->cube_mask);
     fprintf(output, "cube dimension: %u\n", cube_dimension);
     if (options->key_is_set) {
-        fprintf(output, "key: 0x%016" PRIx64 "\n", options->key);
+        fprintf(output, SIMON32_INTEGRAL_SAMPLE_SINGULAR ": ");
+        SIMON32_INTEGRAL_WRITE_SINGLE_KEY(output, options);
+        fputc('\n', output);
     } else {
-        fprintf(output, "tested keys: %zu\n", key_count);
+        fprintf(output, "tested " SIMON32_INTEGRAL_SAMPLE_PLURAL ": %zu\n", key_count);
         fprintf(output, "seed: 0x%016" PRIx64 "\n", options->seed);
     }
     simon32_integral_write_main_results(output,
@@ -925,12 +977,16 @@ static void simon32_integral_print_plan(const simon32_integral_options_t* option
         printf("  GPU device: %d\n", options->gpu_device);
     }
     if (options->key_is_set) {
-        printf("  key: 0x%016" PRIx64 "\n", options->key);
+        printf("  " SIMON32_INTEGRAL_SAMPLE_SINGULAR ": ");
+        SIMON32_INTEGRAL_WRITE_SINGLE_KEY(stdout, options);
+        putchar('\n');
     } else {
-        printf("  tested keys: %zu\n", options->key_count);
+        printf("  tested " SIMON32_INTEGRAL_SAMPLE_PLURAL ": %zu\n", options->key_count);
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
-        printf("  key-difference rows: %zu\n", options->key_count - 1u);
-        printf("  property: affine constant-parity kernel over the tested key sample\n");
+        printf("  " SIMON32_INTEGRAL_SAMPLE_SINGULAR
+               "-difference rows: %zu\n", options->key_count - 1u);
+        printf("  property: affine constant-parity kernel over the tested "
+               SIMON32_INTEGRAL_SAMPLE_PLURAL "\n");
     }
     if (options->report_output_path != NULL) {
         printf("  main-result report: %s\n", options->report_output_path);
@@ -1056,10 +1112,9 @@ int main(int argc, char** argv) {
             goto cleanup;
         }
         for (key_index = 0u; key_index < key_count; ++key_index) {
-            const uint64_t master_key = options.key_is_set ? options.key :
-                simon32_integral_splitmix64_next(&random_state);
-
-            if (!simon32_exact_init_key_le64(schedules + key_index, master_key, options.rounds)) {
+            if (!SIMON32_INTEGRAL_INIT_SCHEDULE(schedules + key_index,
+                                                 &options,
+                                                 &random_state)) {
                 fprintf(stderr, "Error: unable to initialize the %s key schedule.\n",
                     SIMON32_INTEGRAL_CIPHER_NAME);
                 goto cleanup;
@@ -1095,13 +1150,11 @@ int main(int argc, char** argv) {
             }
         }
         for (key_index = 0u; key_index < key_count; ++key_index) {
-            const uint64_t master_key = options.key_is_set ? options.key :
-                simon32_integral_splitmix64_next(&random_state);
             simon32_exact_key_t schedule;
             uint32_t output_xor;
             fwht_status_t status;
 
-            if (!simon32_exact_init_key_le64(&schedule, master_key, options.rounds)) {
+            if (!SIMON32_INTEGRAL_INIT_SCHEDULE(&schedule, &options, &random_state)) {
                 fprintf(stderr, "Error: unable to initialize the %s key schedule.\n",
                     SIMON32_INTEGRAL_CIPHER_NAME);
                 goto cleanup;

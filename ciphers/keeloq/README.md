@@ -19,8 +19,25 @@ The integration was adapted on 2026-08-01 for this repository. It adds:
 Build and test from the repository root:
 
 ```sh
-make test-keeloq keeloq-linear-sweep keeloq-dl-sweep
+make test-keeloq test-keeloq-integral keeloq-linear-sweep keeloq-dl-sweep keeloq-integral
 ```
+
+## Integral Cube Analysis
+
+`build/keeloq_integral` uses the same cube, constant-parity, zero-count, and
+component-count divisibility interface as the Simon32 frontend. It accepts one
+64-bit `--key`, or deterministic discovery samples through `--num-keys` and
+`--seed`:
+
+```sh
+make keeloq-integral
+build/keeloq_integral --rounds 128 --num-keys 64 --seed 0x1234 \
+  --cube-mask 0x0000ffff --backend auto --report-output keeloq-integral.txt
+```
+
+Use `--v2-csv-output` or `--zero-csv-output` for all-output component analysis;
+those modes require `--force` after the memory plan is displayed. CUDA-capable
+builds use the native KeeLoq cube backend for `--backend gpu`.
 
 The full-domain FP64 spectrum is 32 GiB. Stable ranking plus zero-correlation
 and Walsh-v2 tracking uses about 72.5 GiB with `--chunk-size 1`, so one attack

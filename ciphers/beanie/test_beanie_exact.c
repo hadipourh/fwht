@@ -252,6 +252,58 @@ int main(void) {
                                                       6u, BEANIE_EXACT_MIN_ROUNDS - 1u))) {
             return 1;
         }
+
+        if (!check_true("ushape init for cube XOR",
+                        beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, kZeroTweak, 5u, 7u))) {
+            return 1;
+        }
+        {
+            const uint32_t cube_base = UINT32_C(0x00000100);
+            const uint32_t cube_mask = UINT32_C(0x0000000f);
+            uint32_t reference_output_xor = 0u;
+            uint32_t cpu_output_xor;
+            unsigned int cube_index;
+
+            for (cube_index = 0u; cube_index < 16u; ++cube_index) {
+                reference_output_xor ^= beanie_exact_ushape_apply(&ushape, cube_base ^ cube_index);
+            }
+            if (!check_true("ushape cube XOR API",
+                            beanie_exact_ushape_cube_output_xor(&ushape,
+                                                                cube_base,
+                                                                cube_mask,
+                                                                &cpu_output_xor) == FWHT_SUCCESS) ||
+                !check_equal_u32("ushape cube XOR matches reference",
+                                 cpu_output_xor,
+                                 reference_output_xor)) {
+                return 1;
+            }
+            if (fwht_has_gpu()) {
+                uint32_t gpu_output_xor;
+
+                if (!check_true("ushape GPU cube XOR API",
+                                beanie_exact_ushape_gpu_cube_output_xor(&ushape,
+                                                                        cube_base,
+                                                                        cube_mask,
+                                                                        &gpu_output_xor,
+                                                                        0) == FWHT_SUCCESS) ||
+                    !check_equal_u32("ushape GPU cube XOR matches CPU",
+                                     gpu_output_xor,
+                                     cpu_output_xor)) {
+                    return 1;
+                }
+            } else {
+                uint32_t unavailable_output_xor;
+
+                if (!check_true("ushape GPU cube XOR unavailable",
+                                beanie_exact_ushape_gpu_cube_output_xor(&ushape,
+                                                                        cube_base,
+                                                                        cube_mask,
+                                                                        &unavailable_output_xor,
+                                                                        0) == FWHT_ERROR_BACKEND_UNAVAILABLE)) {
+                    return 1;
+                }
+            }
+        }
     }
 
     /* Hamming-weight selector enumeration. */

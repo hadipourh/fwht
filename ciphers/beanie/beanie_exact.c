@@ -19,6 +19,8 @@ static const double kBeanieExactNormalization = 1.0 / 4294967296.0;
 static const uint8_t kBeanieExactSBox[16] = {0, 4, 2, 11, 10, 12, 9, 8, 5, 15, 13, 3, 7, 1, 6, 14};
 static const uint8_t kBeanieExactSBoxInv[16] = {0, 13, 2, 11, 1, 8, 14, 12, 7, 6, 4, 3, 5, 10, 15, 9};
 
+static unsigned int beanie_exact_lowest_set_bit_index(uint32_t value);
+
 /* The tweak-key schedule uses one round constant per round plus a final
    whitening constant; the high 64 bits of every constant are zero. */
 static const beanie_exact_u128_t kBeanieExactRC[BEANIE_EXACT_MAX_ROUND_KEYS] = {
@@ -441,6 +443,139 @@ uint32_t beanie_exact_ushape_apply(const beanie_exact_ushape_key_t* schedule, ui
         return 0u;
     }
     return beanie_exact_decrypt_block(&schedule->backward, beanie_exact_encrypt_block(&schedule->forward, plaintext));
+}
+
+fwht_status_t beanie_exact_ushape_cube_output_xor(const beanie_exact_ushape_key_t* schedule,
+                                                   uint32_t cube_base,
+                                                   uint32_t cube_mask,
+                                                   uint32_t* out_output_xor) {
+    fwht_status_t status;
+    uint32_t free_bits[BEANIE_EXACT_BLOCK_BITS];
+    uint32_t remaining_mask = cube_mask;
+    uint32_t output_xor = 0u;
+    unsigned int cube_dimension = 0u;
+    uint64_t cube_size;
+
+    if (out_output_xor == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = beanie_exact_ushape_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if ((cube_base & cube_mask) != 0u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    while (remaining_mask != 0u) {
+        free_bits[cube_dimension++] = remaining_mask & (~remaining_mask + 1u);
+        remaining_mask &= remaining_mask - 1u;
+    }
+    cube_size = UINT64_C(1) << cube_dimension;
+
+#ifdef _OPENMP
+    if (cube_size >= UINT64_C(1) << 16u) {
+        #pragma omp parallel
+        {
+            const unsigned int thread_index = (unsigned int)omp_get_thread_num();
+            const unsigned int thread_count = (unsigned int)omp_get_num_threads();
+            const uint64_t start = cube_size * thread_index / thread_count;
+            const uint64_t end = cube_size * (thread_index + 1u) / thread_count;
+            uint64_t gray_code = start ^ (start >> 1u);
+            uint32_t plaintext = cube_base;
+            uint32_t partial_output_xor = 0u;
+
+            while (gray_code != 0u) {
+                const unsigned int bit_index = beanie_exact_lowest_set_bit_index((uint32_t)gray_code);
+
+                plaintext ^= free_bits[bit_index];
+                gray_code &= gray_code - 1u;
+            }
+            for (uint64_t cube_index = start; cube_index < end; ++cube_index) {
+                partial_output_xor ^= beanie_exact_ushape_apply(schedule, plaintext);
+                if (cube_index + 1u < end) {
+                    const uint64_t next_gray_code = (cube_index + 1u) ^ ((cube_index + 1u) >> 1u);
+                    const unsigned int bit_index = beanie_exact_lowest_set_bit_index(
+                        (uint32_t)((cube_index ^ (cube_index >> 1u)) ^ next_gray_code));
+
+                    plaintext ^= free_bits[bit_index];
+                }
+            }
+
+            #pragma omp critical
+            output_xor ^= partial_output_xor;
+        }
+    } else
+#endif
+    {
+        uint64_t gray_code = 0u;
+        uint32_t plaintext = cube_base;
+        uint64_t cube_index;
+
+        for (cube_index = 0u; cube_index < cube_size; ++cube_index) {
+            output_xor ^= beanie_exact_ushape_apply(schedule, plaintext);
+            if (cube_index + 1u < cube_size) {
+                const uint64_t next_gray_code = (cube_index + 1u) ^ ((cube_index + 1u) >> 1u);
+                const unsigned int bit_index = beanie_exact_lowest_set_bit_index(
+                    (uint32_t)(gray_code ^ next_gray_code));
+
+                plaintext ^= free_bits[bit_index];
+                gray_code = next_gray_code;
+            }
+        }
+    }
+
+    *out_output_xor = output_xor;
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t beanie_exact_ushape_cube_output_histogram(const beanie_exact_ushape_key_t* schedule,
+                                                         uint32_t cube_base,
+                                                         uint32_t cube_mask,
+                                                         double* histogram,
+                                                         size_t histogram_length) {
+    fwht_status_t status;
+    const uint64_t cube_size = UINT64_C(1) << beanie_exact_hamming_weight(cube_mask);
+    long long cube_index;
+
+    if (histogram == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    status = beanie_exact_ushape_validate_schedule(schedule);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    status = beanie_exact_validate_full_length(histogram_length);
+    if (status != FWHT_SUCCESS || (cube_base & cube_mask) != 0u) {
+        return status == FWHT_SUCCESS ? FWHT_ERROR_INVALID_ARGUMENT : status;
+    }
+
+    memset(histogram, 0, histogram_length * sizeof(*histogram));
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (cube_size >= UINT64_C(1) << 16u)
+#endif
+    for (cube_index = 0; cube_index < (long long)cube_size; ++cube_index) {
+        uint64_t subset = (uint64_t)cube_index;
+        uint32_t remaining_mask = cube_mask;
+        uint32_t plaintext = cube_base;
+
+        while (remaining_mask != 0u) {
+            const uint32_t free_bit = remaining_mask & (~remaining_mask + 1u);
+
+            if ((subset & UINT64_C(1)) != 0u) {
+                plaintext |= free_bit;
+            }
+            subset >>= 1u;
+            remaining_mask &= remaining_mask - 1u;
+        }
+
+#ifdef _OPENMP
+        #pragma omp atomic update
+#endif
+        histogram[beanie_exact_ushape_apply(schedule, plaintext)] += 1.0;
+    }
+    return FWHT_SUCCESS;
 }
 
 void beanie_exact_ushape_invert(const beanie_exact_ushape_key_t* schedule,
@@ -1138,7 +1273,90 @@ extern fwht_status_t fwht_beanie_gpu_auxiliary_chunk(
     size_t v2_top_k,
     beanie_exact_aux_v2_entry_t* out_v2_entries,
     size_t* out_v2_counts);
+extern fwht_status_t fwht_beanie_ushape_gpu_cube_output_xor(
+    const beanie_exact_ushape_key_t* schedule,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    uint32_t* out_output_xor,
+    int gpu_device);
+extern fwht_status_t fwht_beanie_ushape_gpu_cube_divisibility(
+    const beanie_exact_ushape_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device);
 #endif
+
+fwht_status_t beanie_exact_ushape_gpu_cube_output_xor(const beanie_exact_ushape_key_t* schedule,
+                                                       uint32_t cube_base,
+                                                       uint32_t cube_mask,
+                                                       uint32_t* out_output_xor,
+                                                       int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_beanie_ushape_gpu_cube_output_xor(schedule,
+                                                   cube_base,
+                                                   cube_mask,
+                                                   out_output_xor,
+                                                   gpu_device);
+#else
+    (void)schedule;
+    (void)cube_base;
+    (void)cube_mask;
+    (void)out_output_xor;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t beanie_exact_ushape_gpu_cube_divisibility(
+    const beanie_exact_ushape_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_beanie_ushape_gpu_cube_divisibility(schedules,
+                                                     key_count,
+                                                     cube_base,
+                                                     cube_mask,
+                                                     track_count_v2,
+                                                     track_zero_counts,
+                                                     out_min_count_v2,
+                                                     out_key_count_at_min_v2,
+                                                     out_zero_count_survivors,
+                                                     zero_count_survivor_words,
+                                                     out_output_xors,
+                                                     gpu_device);
+#else
+    (void)schedules;
+    (void)key_count;
+    (void)cube_base;
+    (void)cube_mask;
+    (void)track_count_v2;
+    (void)track_zero_counts;
+    (void)out_min_count_v2;
+    (void)out_key_count_at_min_v2;
+    (void)out_zero_count_survivors;
+    (void)zero_count_survivor_words;
+    (void)out_output_xors;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
 
 beanie_exact_gpu_context_t* beanie_exact_gpu_context_create(size_t spectrum_length,
                                                              size_t max_chunk_size,

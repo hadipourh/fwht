@@ -150,15 +150,36 @@ KATAN32_LINEAR_BIN = $(BUILD_DIR)/katan32_linear
 KATAN32_DL_BIN = $(BUILD_DIR)/katan32_dl
 KATAN32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/katan32_linear_sweep
 KATAN32_DL_SWEEP_BIN = $(BUILD_DIR)/katan32_dl_sweep
+KATAN32_INTEGRAL_BIN = $(BUILD_DIR)/katan32_integral
+KATAN32_INTEGRAL_TEST_BIN = $(BUILD_DIR)/test_katan32_integral
 KATAN32_MODULE_SRC = $(KATAN32_CIPHER_DIR)/katan32_exact.c
 KATAN32_TEST_SRC = $(KATAN32_CIPHER_DIR)/test_katan32_exact.c
 KATAN32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_katan32_sweep_csv
 KATAN32_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_katan32_sweep_csv.c
 KATAN32_ANALYSIS_SRC = $(TOOLS_DIR)/katan32_analysis.c
 KATAN32_SWEEP_SRC = $(TOOLS_DIR)/katan32_sweep.c
+KATAN32_INTEGRAL_SRC = $(TOOLS_DIR)/katan32_integral.c
+KATAN32_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_katan32_integral.c
 KATAN32_MODULE_OBJ = $(BUILD_DIR)/katan32_exact.o
 KATAN32_ANALYSIS_OBJ = $(BUILD_DIR)/katan32_analysis.o
 KATAN32_SWEEP_OBJ = $(BUILD_DIR)/katan32_sweep.o
+RC532_CIPHER_DIR = ciphers/rc5
+RC532_TEST_BIN = $(BUILD_DIR)/test_rc532_exact
+RC532_LINEAR_BIN = $(BUILD_DIR)/rc532_linear
+RC532_LINEAR_SWEEP_BIN = $(BUILD_DIR)/rc532_linear_sweep
+RC532_DL_BIN = $(BUILD_DIR)/rc532_dl
+RC532_DL_SWEEP_BIN = $(BUILD_DIR)/rc532_dl_sweep
+RC532_INTEGRAL_BIN = $(BUILD_DIR)/rc532_integral
+RC532_INTEGRAL_TEST_BIN = $(BUILD_DIR)/test_rc532_integral
+RC532_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_rc532_sweep_csv
+RC532_MODULE_SRC = $(RC532_CIPHER_DIR)/rc532_exact.c
+RC532_TEST_SRC = $(RC532_CIPHER_DIR)/test_rc532_exact.c
+RC532_LINEAR_SRC = $(TOOLS_DIR)/rc532_linear.c
+RC532_SWEEP_SRC = $(TOOLS_DIR)/rc532_sweep.c
+RC532_DL_SRC = $(TOOLS_DIR)/rc532_dl.c
+RC532_INTEGRAL_SRC = $(TOOLS_DIR)/rc532_integral.c
+RC532_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_rc532_integral.c
+RC532_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_rc532_sweep_csv.c
 SMALLPRESENT_CIPHER_DIR = ciphers/smallpresent
 SMALLPRESENT_TEST_BIN = $(BUILD_DIR)/test_smallpresent
 SMALLPRESENT_LINEAR_BIN = $(BUILD_DIR)/smallpresent_linear
@@ -202,12 +223,16 @@ KEELOQ_LINEAR_BIN = $(BUILD_DIR)/keeloq_linear
 KEELOQ_LINEAR_SWEEP_BIN = $(BUILD_DIR)/keeloq_linear_sweep
 KEELOQ_DL_BIN = $(BUILD_DIR)/keeloq_dl
 KEELOQ_DL_SWEEP_BIN = $(BUILD_DIR)/keeloq_dl_sweep
+KEELOQ_INTEGRAL_BIN = $(BUILD_DIR)/keeloq_integral
+KEELOQ_INTEGRAL_TEST_BIN = $(BUILD_DIR)/test_keeloq_integral
 KEELOQ_MODULE_SRC = $(KEELOQ_CIPHER_DIR)/keeloq_exact.c
 KEELOQ_TEST_SRC = $(KEELOQ_CIPHER_DIR)/test_keeloq_exact.c
 KEELOQ_LINEAR_SRC = $(TOOLS_DIR)/keeloq_linear.c
 KEELOQ_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/keeloq_linear_sweep.c
 KEELOQ_DL_SRC = $(TOOLS_DIR)/keeloq_dl.c
 KEELOQ_DL_SWEEP_SRC = $(TOOLS_DIR)/keeloq_dl_sweep.c
+KEELOQ_INTEGRAL_SRC = $(TOOLS_DIR)/keeloq_integral.c
+KEELOQ_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_keeloq_integral.c
 BYTE2_CIPHER_DIR = ciphers/byte2
 BYTE2_TEST_BIN = $(BUILD_DIR)/test_byte2_exact
 BYTE2_LINEAR_BIN = $(BUILD_DIR)/byte2_linear
@@ -239,6 +264,7 @@ BEANIE_LINEAR_SWEEP_BIN = $(BUILD_DIR)/beanie_linear_sweep
 BEANIE_DL_BIN = $(BUILD_DIR)/beanie_dl
 BEANIE_DL_SWEEP_BIN = $(BUILD_DIR)/beanie_dl_sweep
 BEANIE_INTEGRAL_BIN = $(BUILD_DIR)/beanie_integral
+BEANIE_INTEGRAL_TEST_BIN = $(BUILD_DIR)/test_beanie_integral
 BEANIE_MODULE_SRC = $(BEANIE_CIPHER_DIR)/beanie_exact.c
 BEANIE_TEST_SRC = $(BEANIE_CIPHER_DIR)/test_beanie_exact.c
 BEANIE_LINEAR_SRC = $(TOOLS_DIR)/beanie_linear.c
@@ -246,6 +272,7 @@ BEANIE_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/beanie_linear_sweep.c
 BEANIE_DL_SRC = $(TOOLS_DIR)/beanie_dl.c
 BEANIE_DL_SWEEP_SRC = $(TOOLS_DIR)/beanie_dl_sweep.c
 BEANIE_INTEGRAL_SRC = $(TOOLS_DIR)/beanie_integral.c
+BEANIE_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_beanie_integral.c
 BEANIE_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_beanie_sweep_csv
 BEANIE_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_beanie_sweep_csv.c
 
@@ -260,7 +287,7 @@ CORE_CUDA_OBJS = $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CORE_CUDA_SRCS))
 CIPHER_CUDA_OBJS = $(patsubst ciphers/%.cu,$(BUILD_DIR)/ciphers/%.o,$(CIPHER_CUDA_SRCS))
 CUDA_SRCS = $(CORE_CUDA_SRCS) $(CIPHER_CUDA_SRCS)
 CUDA_OBJS = $(CORE_CUDA_OBJS) $(CIPHER_CUDA_OBJS)
-CIPHER_CPU_SUPPORT_SRCS = $(BEANIE_MODULE_SRC) $(KATAN32_MODULE_SRC) $(SIMON32_MODULE_SRC) $(SPECK32_MODULE_SRC) $(KEELOQ_MODULE_SRC)
+CIPHER_CPU_SUPPORT_SRCS = $(BEANIE_MODULE_SRC) $(KATAN32_MODULE_SRC) $(RC532_MODULE_SRC) $(SIMON32_MODULE_SRC) $(SPECK32_MODULE_SRC) $(KEELOQ_MODULE_SRC)
 CIPHER_CPU_SUPPORT_OBJS = $(patsubst ciphers/%.c,$(BUILD_DIR)/ciphers/%.o,$(CIPHER_CPU_SUPPORT_SRCS))
 
 # Test files
@@ -351,7 +378,7 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv test-speck32-boomerang-linear-sweep speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep speck32-boomerang-linear-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent test-smallpresent-comparison-sweep smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep smallpresent-comparison-sweep test-simon32 test-simon32-boomerang-linear-sweep simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-boomerang-linear-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv test-speck32-boomerang-linear-sweep speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep speck32-boomerang-linear-sweep test-katan32 test-katan32-sweep-csv test-katan32-integral katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep katan32-integral test-rc532 test-rc532-sweep-csv test-rc532-integral rc532-linear rc532-linear-sweep rc532-dl rc532-dl-sweep rc532-integral test-smallpresent test-smallpresent-comparison-sweep smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep smallpresent-comparison-sweep test-simon32 test-simon32-boomerang-linear-sweep simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-boomerang-linear-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq test-keeloq-integral keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep keeloq-integral test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie test-beanie-integral beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -630,6 +657,57 @@ test-katan32-sweep-csv: directories lib
 	@echo "Running KATAN32 sweep CSV self-test..."
 	@$(KATAN32_SWEEP_CSV_TEST_BIN)
 
+test-katan32-integral: directories lib
+	@echo "Building KATAN32 integral adapter self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(KATAN32_INTEGRAL_TEST_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_INTEGRAL_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running KATAN32 integral adapter self-test..."
+	@$(KATAN32_INTEGRAL_TEST_BIN)
+
+test-rc532: directories lib
+	@echo "Building RC5-32 exact self-test..."
+	$(CC) $(CFLAGS) $(RC532_TEST_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running RC5-32 exact self-test..."
+	@$(RC532_TEST_BIN)
+
+test-rc532-sweep-csv: directories lib
+	@echo "Building RC5-32 sweep CSV self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(RC532_SWEEP_CSV_TEST_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running RC5-32 sweep CSV self-test..."
+	@$(RC532_SWEEP_CSV_TEST_BIN)
+
+test-rc532-integral: directories lib
+	@echo "Building RC5-32 integral adapter self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(RC532_INTEGRAL_TEST_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_INTEGRAL_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running RC5-32 integral adapter self-test..."
+	@$(RC532_INTEGRAL_TEST_BIN)
+
+rc532-linear: directories lib
+	@echo "Building RC5-32 exact linear-analysis tool..."
+	$(CC) $(CFLAGS) $(RC532_LINEAR_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(RC532_LINEAR_BIN) --help"
+	@$(MAKE) rc532-linear-sweep NO_CUDA=$(NO_CUDA)
+
+rc532-linear-sweep: directories lib
+	@echo "Building RC5-32 linear sweep backend..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(RC532_SWEEP_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(RC532_LINEAR_SWEEP_BIN) --help"
+
+rc532-dl: directories lib
+	@echo "Building RC5-32 exact differential-linear tool..."
+	$(CC) $(CFLAGS) $(RC532_DL_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(RC532_DL_BIN) --help"
+	@$(MAKE) rc532-dl-sweep NO_CUDA=$(NO_CUDA)
+
+rc532-dl-sweep: directories lib
+	@echo "Building RC5-32 differential-linear sweep backend..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(RC532_SWEEP_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(RC532_DL_SWEEP_BIN) --help"
+
+rc532-integral: directories lib
+	@echo "Building RC5-32 exact integral-analysis tool..."
+	$(CC) $(CFLAGS) $(RC532_INTEGRAL_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(RC532_INTEGRAL_BIN) --help"
+
 test-smallpresent: directories lib
 	@echo "Building SmallPRESENT specification-vector self-test..."
 	$(CC) $(CFLAGS) -I$(SMALLPRESENT_CIPHER_DIR) $(SMALLPRESENT_TEST_SRC) $(SMALLPRESENT_MODULE_SRC) -L$(LIB_DIR) -lfwht $(LDFLAGS) -lm -o $(SMALLPRESENT_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -706,6 +784,11 @@ else
 	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 endif
 	@echo "Run with: $(KATAN32_DL_SWEEP_BIN) --help"
+
+katan32-integral: directories lib
+	@echo "Building KATAN32 cube/integral parity tool..."
+	$(CC) $(CFLAGS) $(KATAN32_INTEGRAL_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(KATAN32_INTEGRAL_BIN) --help"
 
 speck32-linear: directories lib
 	@echo "Building Speck32 linear-analysis tool..."
@@ -822,6 +905,17 @@ keeloq-dl: directories lib
 keeloq-dl-sweep: directories lib
 	$(CC) $(CFLAGS) $(KEELOQ_DL_SWEEP_SRC) $(KEELOQ_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KEELOQ_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 
+keeloq-integral: directories lib
+	@echo "Building KeeLoq cube/integral parity tool..."
+	$(CC) $(CFLAGS) $(KEELOQ_INTEGRAL_SRC) $(KEELOQ_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KEELOQ_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(KEELOQ_INTEGRAL_BIN) --help"
+
+test-keeloq-integral: directories lib
+	@echo "Building KeeLoq integral CLI self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(KEELOQ_INTEGRAL_TEST_SRC) $(KEELOQ_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KEELOQ_INTEGRAL_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running KeeLoq integral CLI self-test..."
+	@$(KEELOQ_INTEGRAL_TEST_BIN)
+
 test-byte2: directories lib
 	@echo "Building byte2 exact self-test..."
 	$(CC) $(CFLAGS) $(BYTE2_TEST_SRC) $(BYTE2_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE2_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -910,6 +1004,12 @@ beanie-integral: directories lib
 	@echo "Building BEANIE U-shape cube/integral parity tool..."
 	$(CC) $(CFLAGS) $(BEANIE_INTEGRAL_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(BEANIE_INTEGRAL_BIN) --help"
+
+test-beanie-integral: directories lib
+	@echo "Building BEANIE U-shape integral self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(BEANIE_INTEGRAL_TEST_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_INTEGRAL_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running BEANIE U-shape integral self-test..."
+	@$(BEANIE_INTEGRAL_TEST_BIN)
 
 test-beanie-sweep-csv: directories lib
 	@echo "Building BEANIE sweep CSV self-test..."
@@ -1026,11 +1126,21 @@ help:
 	@echo "  katan32-dl - Build the KATAN32 exact differential-linear tool"
 	@echo "  katan32-linear-sweep - Build the KATAN32 shared-process linear sweep backend"
 	@echo "  katan32-dl-sweep - Build the KATAN32 shared-process differential-linear sweep backend"
+	@echo "  katan32-integral - Build the KATAN32 exact cube/integral tool"
+	@echo "  test-rc532 - Build and run the RC5-32 exact self-test"
+	@echo "  test-rc532-sweep-csv - Build and run the RC5-32 sweep CSV self-test"
+	@echo "  test-rc532-integral - Build and run the RC5-32 integral adapter self-test"
+	@echo "  rc532-linear - Build the RC5-32 exact word-slice linear-analysis tool"
+	@echo "  rc532-linear-sweep - Build the RC5-32 word-slice linear selector sweep"
+	@echo "  rc532-dl - Build the RC5-32 exact word-slice differential-linear tool"
+	@echo "  rc532-dl-sweep - Build the RC5-32 word-slice differential-linear selector sweep"
+	@echo "  rc532-integral - Build the RC5-32 exact word-slice integral-analysis tool"
 	@echo "  test-simon32 - Build and run the Simon32 exact self-test"
 	@echo "  test-simon32-boomerang-linear-sweep - Build and run the Simon32 boomerang-linear sweep self-test"
 	@echo "  simon32-linear - Build the Simon32 exact linear-analysis tool"
 	@echo "  simon32-dl - Build the Simon32 exact differential-linear tool"
 	@echo "  simon32-boomerang-linear-sweep - Build the Simon32 exact boomerang-linear sweep"
+	@echo "  keeloq-integral - Build the KeeLoq exact cube/integral tool"
 	@echo "  test-byte2 - Build and run the byte2 exact self-test"
 	@echo "  byte2-linear - Build the byte2 exact linear-analysis tool"
 	@echo "  byte2-dl - Build the byte2 exact differential-linear tool"

@@ -55,115 +55,16 @@ static int beanie_integral_init_key_le64(beanie_exact_ushape_key_t* schedule,
                                         beanie_integral_rounds_r2);
 }
 
-static uint32_t beanie_integral_expand_cube_index(uint64_t index, uint32_t cube_mask) {
-    uint32_t point = 0u;
-
-    while (cube_mask != 0u) {
-        const uint32_t bit = cube_mask & (UINT32_C(0) - cube_mask);
-
-        if ((index & UINT64_C(1)) != 0u) {
-            point |= bit;
-        }
-        index >>= 1u;
-        cube_mask &= cube_mask - 1u;
-    }
-    return point;
-}
-
-static fwht_status_t beanie_integral_cube_output_xor(const beanie_exact_ushape_key_t* schedule,
-                                                      uint32_t cube_base,
-                                                      uint32_t cube_mask,
-                                                      uint32_t* out_output_xor) {
-    const uint64_t cube_size = UINT64_C(1) << beanie_exact_hamming_weight(cube_mask);
-    uint32_t output_xor = 0u;
-    long long index;
-
-    if (schedule == NULL || out_output_xor == NULL || (cube_base & cube_mask) != 0u) {
-        return FWHT_ERROR_INVALID_ARGUMENT;
-    }
-    #ifdef _OPENMP
-    #pragma omp parallel for reduction(^ : output_xor) schedule(static) if (cube_size >= (UINT64_C(1) << 14u))
-    #endif
-    for (index = 0; index < (long long)cube_size; ++index) {
-        const uint32_t plaintext = cube_base ^ beanie_integral_expand_cube_index((uint64_t)index, cube_mask);
-
-        output_xor ^= beanie_exact_ushape_apply(schedule, plaintext);
-    }
-    *out_output_xor = output_xor;
-    return FWHT_SUCCESS;
-}
-
-static fwht_status_t beanie_integral_cube_output_histogram(const beanie_exact_ushape_key_t* schedule,
-                                                            uint32_t cube_base,
-                                                            uint32_t cube_mask,
-                                                            double* histogram,
-                                                            size_t histogram_length) {
-    const uint64_t cube_size = UINT64_C(1) << beanie_exact_hamming_weight(cube_mask);
-    long long index;
-
-    if (schedule == NULL || histogram == NULL || histogram_length != beanie_exact_domain_size() ||
-        (cube_base & cube_mask) != 0u) {
-        return FWHT_ERROR_INVALID_ARGUMENT;
-    }
-    memset(histogram, 0, histogram_length * sizeof(*histogram));
-    #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (cube_size >= (UINT64_C(1) << 14u))
-    #endif
-    for (index = 0; index < (long long)cube_size; ++index) {
-        const uint32_t plaintext = cube_base ^ beanie_integral_expand_cube_index((uint64_t)index, cube_mask);
-
-        histogram[beanie_exact_ushape_apply(schedule, plaintext)] = 1.0;
-    }
-    return FWHT_SUCCESS;
-}
-
-static fwht_status_t beanie_integral_gpu_cube_divisibility(
-    const beanie_exact_ushape_key_t* schedules,
-    size_t key_count,
-    uint32_t cube_base,
-    uint32_t cube_mask,
-    bool track_v2,
-    bool track_zero,
-    uint8_t* min_count_v2,
-    uint8_t* key_count_at_min_v2,
-    uint64_t* zero_count_survivors,
-    size_t zero_count_survivor_words,
-    uint32_t* output_xors,
-    int gpu_device) {
-    (void)schedules;
-    (void)key_count;
-    (void)cube_base;
-    (void)cube_mask;
-    (void)track_v2;
-    (void)track_zero;
-    (void)min_count_v2;
-    (void)key_count_at_min_v2;
-    (void)zero_count_survivors;
-    (void)zero_count_survivor_words;
-    (void)output_xors;
-    (void)gpu_device;
-    return FWHT_ERROR_BACKEND_UNAVAILABLE;
-}
-
-static fwht_status_t beanie_integral_gpu_cube_output_xor(
-    const beanie_exact_ushape_key_t* schedule,
-    uint32_t cube_base,
-    uint32_t cube_mask,
-    uint32_t* out_output_xor,
-    int gpu_device) {
-    (void)schedule;
-    (void)cube_base;
-    (void)cube_mask;
-    (void)out_output_xor;
-    (void)gpu_device;
-    return FWHT_ERROR_BACKEND_UNAVAILABLE;
-}
-
 #define SIMON32_INTEGRAL_CIPHER_HEADER "../ciphers/beanie/beanie_exact.h"
 #define SIMON32_INTEGRAL_CIPHER_NAME "BEANIE U-shape"
 #define SIMON32_INTEGRAL_ROUNDS_RANGE "[2, 9]"
-#define SIMON32_INTEGRAL_FORCE_CPU_CUBE
 #define SIMON32_INTEGRAL_CSV_EXTRA_HEADER "rounds_r1,rounds_r2,"
+#define SIMON32_INTEGRAL_CSV_SAMPLE_HEADER \
+    "key_tweak_mode,key_tweak_tuple_seed,num_configurations"
+#define SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE "single_configuration"
+#define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE "sampled_configurations"
+#define SIMON32_INTEGRAL_SAMPLE_SINGULAR "configuration"
+#define SIMON32_INTEGRAL_SAMPLE_PLURAL "configurations"
 #define SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options) \
     fprintf((output), "%u,%u,", beanie_integral_rounds_r1, beanie_integral_rounds_r2)
 #define SIMON32_INTEGRAL_REPORT_EXTRA(output) \
@@ -176,10 +77,10 @@ static fwht_status_t beanie_integral_gpu_cube_output_xor(
 #define simon32_exact_domain_size beanie_exact_domain_size
 #define simon32_exact_required_spectrum_bytes beanie_exact_required_spectrum_bytes
 #define simon32_exact_init_key_le64 beanie_integral_init_key_le64
-#define simon32_exact_cube_output_xor beanie_integral_cube_output_xor
-#define simon32_exact_cube_output_histogram beanie_integral_cube_output_histogram
-#define simon32_exact_gpu_cube_divisibility beanie_integral_gpu_cube_divisibility
-#define simon32_exact_gpu_cube_output_xor beanie_integral_gpu_cube_output_xor
+#define simon32_exact_cube_output_xor beanie_exact_ushape_cube_output_xor
+#define simon32_exact_cube_output_histogram beanie_exact_ushape_cube_output_histogram
+#define simon32_exact_gpu_cube_divisibility beanie_exact_ushape_gpu_cube_divisibility
+#define simon32_exact_gpu_cube_output_xor beanie_exact_ushape_gpu_cube_output_xor
 #define main beanie_integral_engine_main
 #include "simon32_integral.c"
 #undef main
@@ -217,14 +118,15 @@ static void beanie_integral_print_usage(const char* program) {
             "  --v2-top <n>          Candidates in the divisibility CSV (default: 256).\n"
             "  --zero-csv-output <p> All-key zero-component CSV.\n"
             "  --report-output <p>   Constant-parity kernel-basis report.\n"
-            "  --backend <name>      cpu or openmp (default: openmp).\n"
+            "  --backend <name>      cpu, openmp, or gpu (default: openmp).\n"
             "  --threads <n>         OpenMP thread count.\n"
+            "  --gpu-device <n>      CUDA device index (default: 0).\n"
             "  --dry-run             Print the cube plan without evaluating it.\n"
             "  --force               Required for all-output count analysis.\n",
             program);
 }
 
-int main(int argc, char** argv) {
+static int beanie_integral_program_main(int argc, char** argv) {
     char** engine_argv;
     int engine_argc = 1;
     int index;
@@ -269,8 +171,9 @@ int main(int argc, char** argv) {
         }
         if (strcmp(argv[index], "--backend") == 0) {
             if (++index >= argc ||
-                (strcmp(argv[index], "cpu") != 0 && strcmp(argv[index], "openmp") != 0)) {
-                fputs("Error: BEANIE U-shape integral analysis supports only --backend cpu or openmp.\n", stderr);
+                (strcmp(argv[index], "cpu") != 0 && strcmp(argv[index], "openmp") != 0 &&
+                 strcmp(argv[index], "gpu") != 0)) {
+                fputs("Error: BEANIE U-shape integral analysis supports --backend cpu, openmp, or gpu.\n", stderr);
                 free(engine_argv);
                 return 1;
             }
@@ -278,11 +181,6 @@ int main(int argc, char** argv) {
             engine_argv[engine_argc++] = argv[index];
             has_backend = 1;
             continue;
-        }
-        if (strcmp(argv[index], "--gpu-device") == 0) {
-            fputs("Error: BEANIE U-shape integral analysis does not support GPU cube evaluation.\n", stderr);
-            free(engine_argv);
-            return 1;
         }
         engine_argv[engine_argc++] = argv[index];
     }
@@ -312,3 +210,9 @@ int main(int argc, char** argv) {
     free(engine_argv);
     return exit_code;
 }
+
+#ifndef BEANIE_INTEGRAL_NO_ENTRYPOINT
+int main(int argc, char** argv) {
+    return beanie_integral_program_main(argc, argv);
+}
+#endif

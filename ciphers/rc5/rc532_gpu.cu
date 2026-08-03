@@ -1,0 +1,649 @@
+#ifndef USE_CUDA
+#define USE_CUDA
+#endif
+
+#include "../../src/fwht_internal.h"
+#include "rc532_exact.h"
+
+#include <cuda_runtime.h>
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+namespace {
+
+constexpr unsigned int kRc532Threads = 256u;
+constexpr unsigned int kRc532CubeMaxBlocks = 4096u;
+constexpr uint64_t kRc532DomainSize = UINT64_C(1) << RC532_EXACT_WORD_BITS;
+
+static fwht_status_t rc532_gpu_report(cudaError_t error, const char* file, int line) {
+    fprintf(stderr, "RC5-32 GPU error at %s:%d: %s\n", file, line, cudaGetErrorString(error));
+    return FWHT_ERROR_CUDA;
+}
+
+#define RC532_GPU_CUDA_CHECK_GOTO(call, status)                                        \
+    do {                                                                                 \
+        const cudaError_t rc532_cuda_error__ = (call);                                  \
+        if (rc532_cuda_error__ != cudaSuccess) {                                        \
+            status = rc532_gpu_report(rc532_cuda_error__, __FILE__, __LINE__);          \
+            goto cleanup;                                                                \
+        }                                                                                \
+    } while (0)
+
+__device__ __forceinline__ uint32_t rc532_gpu_rotl32(uint32_t value, unsigned int amount) {
+    amount &= 31u;
+    return amount == 0u ? value : (value << amount) | (value >> (32u - amount));
+}
+
+__device__ __forceinline__ uint32_t rc532_gpu_rotr32(uint32_t value, unsigned int amount) {
+    amount &= 31u;
+    return amount == 0u ? value : (value >> amount) | (value << (32u - amount));
+}
+
+__device__ __forceinline__ uint64_t rc532_gpu_encrypt_block(const uint32_t* subkeys,
+                                                              unsigned int offset,
+                                                              unsigned int rounds,
+                                                              uint64_t plaintext) {
+    uint32_t a = static_cast<uint32_t>(plaintext);
+    uint32_t b = static_cast<uint32_t>(plaintext >> RC532_EXACT_WORD_BITS);
+    unsigned int round_index = offset;
+    const unsigned int round_end = offset == 0u ? rounds + 1u : offset + rounds;
+
+    if (round_index == 0u) {
+        a += subkeys[0];
+        b += subkeys[1];
+        round_index = 1u;
+    }
+    for (; round_index < round_end; ++round_index) {
+        a = rc532_gpu_rotl32(a ^ b, b) + subkeys[2u * round_index];
+        b = rc532_gpu_rotl32(b ^ a, a) + subkeys[2u * round_index + 1u];
+    }
+    return static_cast<uint64_t>(a) | (static_cast<uint64_t>(b) << RC532_EXACT_WORD_BITS);
+}
+
+__device__ __forceinline__ uint64_t rc532_gpu_slice_plaintext(uint32_t active_input,
+                                                                uint32_t fixed_input,
+                                                                unsigned int active_input_word) {
+    return active_input_word == 0u
+        ? static_cast<uint64_t>(active_input) |
+              (static_cast<uint64_t>(fixed_input) << RC532_EXACT_WORD_BITS)
+        : static_cast<uint64_t>(fixed_input) |
+              (static_cast<uint64_t>(active_input) << RC532_EXACT_WORD_BITS);
+}
+
+__device__ __forceinline__ uint32_t rc532_gpu_slice_output(const uint32_t* subkeys,
+                                                            unsigned int offset,
+                                                            unsigned int rounds,
+                                                            uint32_t active_input,
+                                                            uint32_t fixed_input,
+                                                            unsigned int active_input_word,
+                                                            unsigned int output_word) {
+    const uint64_t ciphertext = rc532_gpu_encrypt_block(
+        subkeys,
+        offset,
+        rounds,
+        rc532_gpu_slice_plaintext(active_input, fixed_input, active_input_word));
+
+    return output_word == 0u ? static_cast<uint32_t>(ciphertext)
+                             : static_cast<uint32_t>(ciphertext >> RC532_EXACT_WORD_BITS);
+}
+
+__device__ __forceinline__ uint32_t rc532_gpu_cube_input(uint64_t cube_index,
+                                                           uint32_t cube_base,
+                                                           uint32_t cube_mask) {
+    uint32_t active_input = cube_base;
+
+    while (cube_mask != 0u) {
+        const uint32_t free_bit = cube_mask & (~cube_mask + 1u);
+
+        if ((cube_index & UINT64_C(1)) != 0u) {
+            active_input |= free_bit;
+        }
+        cube_index >>= 1u;
+        cube_mask &= cube_mask - 1u;
+    }
+    return active_input;
+}
+
+__global__ void rc532_gpu_linear_input_kernel(const uint32_t* subkeys,
+                                                unsigned int offset,
+                                                unsigned int rounds,
+                                                uint32_t output_mask,
+                                                uint32_t fixed_input,
+                                                unsigned int active_input_word,
+                                                unsigned int output_word,
+                                                double* spectrum) {
+    uint64_t input = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (input < kRc532DomainSize) {
+        const uint32_t output = rc532_gpu_slice_output(subkeys,
+                                                        offset,
+                                                        rounds,
+                                                        static_cast<uint32_t>(input),
+                                                        fixed_input,
+                                                        active_input_word,
+                                                        output_word);
+        spectrum[input] = __popc(output & output_mask) & 1u ? -1.0 : 1.0;
+        input += stride;
+    }
+}
+
+__global__ void rc532_gpu_linear_output_histogram_kernel(const uint32_t* subkeys,
+                                                           unsigned int offset,
+                                                           unsigned int rounds,
+                                                           uint32_t input_mask,
+                                                           uint32_t fixed_input,
+                                                           unsigned int active_input_word,
+                                                           unsigned int output_word,
+                                                           double* histogram) {
+    uint64_t input = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (input < kRc532DomainSize) {
+        const uint32_t input32 = static_cast<uint32_t>(input);
+        const uint32_t output = rc532_gpu_slice_output(subkeys,
+                                                        offset,
+                                                        rounds,
+                                                        input32,
+                                                        fixed_input,
+                                                        active_input_word,
+                                                        output_word);
+        atomicAdd(histogram + output, __popc(input32 & input_mask) & 1u ? -1.0 : 1.0);
+        input += stride;
+    }
+}
+
+__global__ void rc532_gpu_dl_histogram_kernel(const uint32_t* subkeys,
+                                               unsigned int offset,
+                                               unsigned int rounds,
+                                               uint32_t input_difference,
+                                               unsigned int split_bit,
+                                               uint32_t fixed_input,
+                                               unsigned int active_input_word,
+                                               unsigned int output_word,
+                                               double* histogram) {
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const uint64_t lower_mask = split_bit == 0u ? 0u : (UINT64_C(1) << split_bit) - 1u;
+
+    while (pair_index < kRc532DomainSize / 2u) {
+        const uint64_t input = (pair_index & lower_mask) |
+            ((pair_index & ~lower_mask) << 1u);
+        const uint64_t paired_input = input ^ input_difference;
+        const uint32_t left = rc532_gpu_slice_output(subkeys,
+                                                      offset,
+                                                      rounds,
+                                                      static_cast<uint32_t>(input),
+                                                      fixed_input,
+                                                      active_input_word,
+                                                      output_word);
+        const uint32_t right = rc532_gpu_slice_output(subkeys,
+                                                       offset,
+                                                       rounds,
+                                                       static_cast<uint32_t>(paired_input),
+                                                       fixed_input,
+                                                       active_input_word,
+                                                       output_word);
+
+        atomicAdd(histogram + (left ^ right), 2.0);
+        pair_index += stride;
+    }
+}
+
+__global__ void rc532_gpu_cube_output_xor_kernel(const uint32_t* subkeys,
+                                                   unsigned int offset,
+                                                   unsigned int rounds,
+                                                   uint32_t cube_base,
+                                                   uint32_t cube_mask,
+                                                   uint64_t cube_size,
+                                                   uint32_t fixed_input,
+                                                   unsigned int active_input_word,
+                                                   unsigned int output_word,
+                                                   uint32_t* block_output_xors) {
+    __shared__ uint32_t partial_xors[kRc532Threads];
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    uint64_t cube_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    uint32_t partial_output_xor = 0u;
+
+    while (cube_index < cube_size) {
+        partial_output_xor ^= rc532_gpu_slice_output(subkeys,
+                                                      offset,
+                                                      rounds,
+                                                      rc532_gpu_cube_input(cube_index,
+                                                                           cube_base,
+                                                                           cube_mask),
+                                                      fixed_input,
+                                                      active_input_word,
+                                                      output_word);
+        cube_index += stride;
+    }
+    partial_xors[threadIdx.x] = partial_output_xor;
+    __syncthreads();
+    for (unsigned int delta = blockDim.x / 2u; delta > 0u; delta >>= 1u) {
+        if (threadIdx.x < delta) {
+            partial_xors[threadIdx.x] ^= partial_xors[threadIdx.x + delta];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        block_output_xors[blockIdx.x] = partial_xors[0];
+    }
+}
+
+__global__ void rc532_gpu_cube_histogram_kernel(const uint32_t* subkeys,
+                                                  unsigned int offset,
+                                                  unsigned int rounds,
+                                                  uint32_t cube_base,
+                                                  uint32_t cube_mask,
+                                                  uint64_t cube_size,
+                                                  uint32_t fixed_input,
+                                                  unsigned int active_input_word,
+                                                  unsigned int output_word,
+                                                  double* histogram) {
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    uint64_t cube_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    while (cube_index < cube_size) {
+        const uint32_t output = rc532_gpu_slice_output(subkeys,
+                                                        offset,
+                                                        rounds,
+                                                        rc532_gpu_cube_input(cube_index,
+                                                                             cube_base,
+                                                                             cube_mask),
+                                                        fixed_input,
+                                                        active_input_word,
+                                                        output_word);
+        atomicAdd(histogram + output, 1.0);
+        cube_index += stride;
+    }
+}
+
+__global__ void rc532_gpu_normalize_kernel(double* spectrum) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < kRc532DomainSize) {
+        spectrum[index] *= 1.0 / 4294967296.0;
+        index += stride;
+    }
+}
+
+static int rc532_gpu_schedule_valid(const rc532_exact_key_t* schedule) {
+    return schedule != NULL && rc532_exact_round_window_supported(schedule->total_rounds,
+                                                                    schedule->offset,
+                                                                    schedule->rounds);
+}
+
+static unsigned int rc532_gpu_grid_size(uint64_t work_items,
+                                        const cudaDeviceProp& properties,
+                                        uint64_t maximum_blocks) {
+    uint64_t blocks = (work_items + kRc532Threads - 1u) / kRc532Threads;
+
+    if (blocks > maximum_blocks) {
+        blocks = maximum_blocks;
+    }
+    if (blocks > static_cast<uint64_t>(properties.maxGridSize[0])) {
+        blocks = static_cast<uint64_t>(properties.maxGridSize[0]);
+    }
+    return blocks == 0u ? 1u : static_cast<unsigned int>(blocks);
+}
+
+static fwht_status_t rc532_gpu_prepare(const rc532_exact_key_t* schedule,
+                                       int gpu_device,
+                                       uint32_t** out_subkeys,
+                                       cudaDeviceProp* out_properties) {
+    const size_t subkey_count = 2u * ((size_t)schedule->total_rounds + 1u);
+
+    if (!rc532_gpu_schedule_valid(schedule) || out_subkeys == NULL || out_properties == NULL) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (fwht_cuda_select_device(gpu_device) != FWHT_SUCCESS ||
+        cudaGetDeviceProperties(out_properties, gpu_device) != cudaSuccess ||
+        cudaMalloc(reinterpret_cast<void**>(out_subkeys), subkey_count * sizeof(**out_subkeys)) != cudaSuccess ||
+        cudaMemcpy(*out_subkeys,
+                   schedule->subkeys,
+                   subkey_count * sizeof(**out_subkeys),
+                   cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (*out_subkeys != NULL) {
+            cudaFree(*out_subkeys);
+            *out_subkeys = NULL;
+        }
+        return FWHT_ERROR_CUDA;
+    }
+    return FWHT_SUCCESS;
+}
+
+enum rc532_gpu_spectrum_kind {
+    RC532_GPU_LINEAR_INPUT,
+    RC532_GPU_LINEAR_OUTPUT,
+    RC532_GPU_DL_OUTPUT
+};
+
+static fwht_status_t rc532_gpu_spectrum(const rc532_exact_key_t* schedule,
+                                        uint32_t selector,
+                                        uint32_t fixed_input,
+                                        unsigned int active_input_word,
+                                        unsigned int output_word,
+                                        double* spectrum,
+                                        size_t spectrum_length,
+                                        int gpu_device,
+                                        rc532_gpu_spectrum_kind kind) {
+    fwht_status_t status = FWHT_SUCCESS;
+    uint32_t* d_subkeys = NULL;
+    double* d_spectrum = NULL;
+    cudaDeviceProp properties;
+    unsigned int grid_size;
+
+    if (spectrum == NULL || spectrum_length != static_cast<size_t>(kRc532DomainSize) ||
+        !rc532_gpu_schedule_valid(schedule) || active_input_word >= 2u || output_word >= 2u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    status = rc532_gpu_prepare(schedule, gpu_device, &d_subkeys, &properties);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize, properties, 65535u);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_spectrum),
+                                         spectrum_length * sizeof(*d_spectrum)),
+                              status);
+
+    if (kind == RC532_GPU_LINEAR_INPUT) {
+        rc532_gpu_linear_input_kernel<<<grid_size, kRc532Threads>>>(d_subkeys,
+                                                                      schedule->offset,
+                                                                      schedule->rounds,
+                                                                      selector,
+                                                                      fixed_input,
+                                                                      active_input_word,
+                                                                      output_word,
+                                                                      d_spectrum);
+    } else {
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_spectrum, 0, spectrum_length * sizeof(*d_spectrum)),
+                                  status);
+        if (kind == RC532_GPU_LINEAR_OUTPUT) {
+            rc532_gpu_linear_output_histogram_kernel<<<grid_size, kRc532Threads>>>(d_subkeys,
+                                                                                       schedule->offset,
+                                                                                       schedule->rounds,
+                                                                                       selector,
+                                                                                       fixed_input,
+                                                                                       active_input_word,
+                                                                                       output_word,
+                                                                                       d_spectrum);
+        } else if (selector == 0u) {
+            const double domain_size = static_cast<double>(kRc532DomainSize);
+
+            RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(d_spectrum,
+                                                  &domain_size,
+                                                  sizeof(domain_size),
+                                                  cudaMemcpyHostToDevice),
+                                      status);
+        } else {
+            const unsigned int split_bit = static_cast<unsigned int>(__builtin_ctz(selector));
+
+            rc532_gpu_dl_histogram_kernel<<<grid_size, kRc532Threads>>>(d_subkeys,
+                                                                          schedule->offset,
+                                                                          schedule->rounds,
+                                                                          selector,
+                                                                          split_bit,
+                                                                          fixed_input,
+                                                                          active_input_word,
+                                                                          output_word,
+                                                                          d_spectrum);
+        }
+    }
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    status = fwht_batch_f64_cuda_device_async(d_spectrum, spectrum_length, 1u, 0);
+    if (status != FWHT_SUCCESS) {
+        goto cleanup;
+    }
+    rc532_gpu_normalize_kernel<<<grid_size, kRc532Threads>>>(d_spectrum);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(spectrum,
+                                         d_spectrum,
+                                         spectrum_length * sizeof(*spectrum),
+                                         cudaMemcpyDeviceToHost),
+                              status);
+
+cleanup:
+    if (d_spectrum != NULL) {
+        cudaFree(d_spectrum);
+    }
+    if (d_subkeys != NULL) {
+        cudaFree(d_subkeys);
+    }
+    return status;
+}
+
+static fwht_status_t rc532_gpu_cube_output_xor(const rc532_exact_key_t* schedule,
+                                                uint32_t cube_base,
+                                                uint32_t cube_mask,
+                                                uint32_t fixed_input,
+                                                unsigned int active_input_word,
+                                                unsigned int output_word,
+                                                uint32_t* out_output_xor,
+                                                int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    uint32_t* d_subkeys = NULL;
+    uint32_t* d_block_output_xors = NULL;
+    uint32_t* block_output_xors = NULL;
+    cudaDeviceProp properties;
+    const uint64_t cube_size = UINT64_C(1) << rc532_exact_hamming_weight(cube_mask);
+    unsigned int grid_size;
+    uint32_t output_xor = 0u;
+
+    if (out_output_xor == NULL || !rc532_gpu_schedule_valid(schedule) ||
+        active_input_word >= 2u || output_word >= 2u || (cube_base & cube_mask) != 0u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    status = rc532_gpu_prepare(schedule, gpu_device, &d_subkeys, &properties);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    grid_size = rc532_gpu_grid_size(cube_size, properties, kRc532CubeMaxBlocks);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_block_output_xors),
+                                         grid_size * sizeof(*d_block_output_xors)),
+                              status);
+    rc532_gpu_cube_output_xor_kernel<<<grid_size, kRc532Threads>>>(d_subkeys,
+                                                                     schedule->offset,
+                                                                     schedule->rounds,
+                                                                     cube_base,
+                                                                     cube_mask,
+                                                                     cube_size,
+                                                                     fixed_input,
+                                                                     active_input_word,
+                                                                     output_word,
+                                                                     d_block_output_xors);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    block_output_xors = static_cast<uint32_t*>(malloc(grid_size * sizeof(*block_output_xors)));
+    if (block_output_xors == NULL) {
+        status = FWHT_ERROR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(block_output_xors,
+                                         d_block_output_xors,
+                                         grid_size * sizeof(*block_output_xors),
+                                         cudaMemcpyDeviceToHost),
+                              status);
+    for (unsigned int block_index = 0u; block_index < grid_size; ++block_index) {
+        output_xor ^= block_output_xors[block_index];
+    }
+    *out_output_xor = output_xor;
+
+cleanup:
+    free(block_output_xors);
+    if (d_block_output_xors != NULL) {
+        cudaFree(d_block_output_xors);
+    }
+    if (d_subkeys != NULL) {
+        cudaFree(d_subkeys);
+    }
+    return status;
+}
+
+static fwht_status_t rc532_gpu_cube_output_walsh(const rc532_exact_key_t* schedule,
+                                                  uint32_t cube_base,
+                                                  uint32_t cube_mask,
+                                                  uint32_t fixed_input,
+                                                  unsigned int active_input_word,
+                                                  unsigned int output_word,
+                                                  double* out_walsh,
+                                                  size_t walsh_length,
+                                                  int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    uint32_t* d_subkeys = NULL;
+    double* d_walsh = NULL;
+    cudaDeviceProp properties;
+    const uint64_t cube_size = UINT64_C(1) << rc532_exact_hamming_weight(cube_mask);
+    unsigned int grid_size;
+
+    if (out_walsh == NULL || walsh_length != static_cast<size_t>(kRc532DomainSize) ||
+        !rc532_gpu_schedule_valid(schedule) || active_input_word >= 2u || output_word >= 2u ||
+        (cube_base & cube_mask) != 0u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    status = rc532_gpu_prepare(schedule, gpu_device, &d_subkeys, &properties);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    grid_size = rc532_gpu_grid_size(cube_size, properties, kRc532CubeMaxBlocks);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_walsh),
+                                         walsh_length * sizeof(*d_walsh)),
+                              status);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_walsh, 0, walsh_length * sizeof(*d_walsh)), status);
+    rc532_gpu_cube_histogram_kernel<<<grid_size, kRc532Threads>>>(d_subkeys,
+                                                                    schedule->offset,
+                                                                    schedule->rounds,
+                                                                    cube_base,
+                                                                    cube_mask,
+                                                                    cube_size,
+                                                                    fixed_input,
+                                                                    active_input_word,
+                                                                    output_word,
+                                                                    d_walsh);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    status = fwht_batch_f64_cuda_device_async(d_walsh, walsh_length, 1u, 0);
+    if (status != FWHT_SUCCESS) {
+        goto cleanup;
+    }
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(out_walsh,
+                                         d_walsh,
+                                         walsh_length * sizeof(*out_walsh),
+                                         cudaMemcpyDeviceToHost),
+                              status);
+
+cleanup:
+    if (d_walsh != NULL) {
+        cudaFree(d_walsh);
+    }
+    if (d_subkeys != NULL) {
+        cudaFree(d_subkeys);
+    }
+    return status;
+}
+
+}  // namespace
+
+extern "C" {
+
+fwht_status_t fwht_rc532_gpu_linear_input_spectrum_from_output_mask(
+    const rc532_exact_key_t* schedule,
+    uint32_t output_mask,
+    uint32_t fixed_input,
+    unsigned int active_input_word,
+    unsigned int output_word,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+    return rc532_gpu_spectrum(schedule,
+                              output_mask,
+                              fixed_input,
+                              active_input_word,
+                              output_word,
+                              spectrum,
+                              spectrum_length,
+                              gpu_device,
+                              RC532_GPU_LINEAR_INPUT);
+}
+
+fwht_status_t fwht_rc532_gpu_linear_output_spectrum_from_input_mask(
+    const rc532_exact_key_t* schedule,
+    uint32_t input_mask,
+    uint32_t fixed_input,
+    unsigned int active_input_word,
+    unsigned int output_word,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+    return rc532_gpu_spectrum(schedule,
+                              input_mask,
+                              fixed_input,
+                              active_input_word,
+                              output_word,
+                              spectrum,
+                              spectrum_length,
+                              gpu_device,
+                              RC532_GPU_LINEAR_OUTPUT);
+}
+
+fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
+    const rc532_exact_key_t* schedule,
+    uint32_t input_difference,
+    uint32_t fixed_input,
+    unsigned int active_input_word,
+    unsigned int output_word,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+    return rc532_gpu_spectrum(schedule,
+                              input_difference,
+                              fixed_input,
+                              active_input_word,
+                              output_word,
+                              spectrum,
+                              spectrum_length,
+                              gpu_device,
+                              RC532_GPU_DL_OUTPUT);
+}
+
+fwht_status_t fwht_rc532_gpu_word_slice_cube_output_xor(
+    const rc532_exact_key_t* schedule,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    uint32_t fixed_input,
+    unsigned int active_input_word,
+    unsigned int output_word,
+    uint32_t* out_output_xor,
+    int gpu_device) {
+    return rc532_gpu_cube_output_xor(schedule,
+                                     cube_base,
+                                     cube_mask,
+                                     fixed_input,
+                                     active_input_word,
+                                     output_word,
+                                     out_output_xor,
+                                     gpu_device);
+}
+
+fwht_status_t fwht_rc532_gpu_word_slice_cube_output_walsh(
+    const rc532_exact_key_t* schedule,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    uint32_t fixed_input,
+    unsigned int active_input_word,
+    unsigned int output_word,
+    double* out_walsh,
+    size_t walsh_length,
+    int gpu_device) {
+    return rc532_gpu_cube_output_walsh(schedule,
+                                       cube_base,
+                                       cube_mask,
+                                       fixed_input,
+                                       active_input_word,
+                                       output_word,
+                                       out_walsh,
+                                       walsh_length,
+                                       gpu_device);
+}
+
+}  // extern "C"
