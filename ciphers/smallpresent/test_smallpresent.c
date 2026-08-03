@@ -125,6 +125,46 @@ static int smallpresent_test_exact_dl_coefficients(const uint8_t key[SMALLPRESEN
     return 1;
 }
 
+static int smallpresent_test_boomerang_linear_coefficients(const uint8_t key[SMALLPRESENT_KEY_BYTES]) {
+    smallpresent_schedule_t schedule;
+    double spectrum[UINT32_C(1) << 8u] = {0};
+    const uint32_t input_difference = UINT32_C(0x13);
+    const uint32_t output_difference = UINT32_C(0x56);
+    const uint32_t return_error_mask = UINT32_C(0x29);
+    int direct_sum = 0;
+    size_t point;
+
+    if (!smallpresent_init_schedule(&schedule, key, 2u, 3u)) {
+        return 0;
+    }
+    for (point = 0u; point < sizeof(spectrum) / sizeof(spectrum[0]); ++point) {
+        const uint32_t paired_point = (uint32_t)point ^ input_difference;
+        const uint32_t return_error = (uint32_t)(
+            smallpresent_decrypt_block(&schedule,
+                                       smallpresent_encrypt_block(&schedule, point) ^ output_difference) ^
+            smallpresent_decrypt_block(&schedule,
+                                       smallpresent_encrypt_block(&schedule, paired_point) ^ output_difference) ^
+            input_difference);
+
+        if (return_error != (uint32_t)(
+                smallpresent_decrypt_block(&schedule,
+                                           smallpresent_encrypt_block(&schedule, paired_point) ^ output_difference) ^
+                smallpresent_decrypt_block(&schedule,
+                                           smallpresent_encrypt_block(&schedule, point) ^ output_difference) ^
+                input_difference)) {
+            return 0;
+        }
+        spectrum[return_error] += 1.0;
+        direct_sum += smallpresent_test_parity(return_error & return_error_mask) ? -1 : 1;
+    }
+    if (fwht_f64_backend(spectrum,
+                         sizeof(spectrum) / sizeof(spectrum[0]),
+                         FWHT_BACKEND_CPU) != FWHT_SUCCESS) {
+        return 0;
+    }
+    return spectrum[return_error_mask] == (double)direct_sum;
+}
+
 static int smallpresent_test_zero_linear_survivors(void) {
     static const uint8_t keys[][SMALLPRESENT_KEY_BYTES] = {
         {0x01u, 0x23u, 0x45u, 0x67u, 0x89u, 0xabu, 0xcdu, 0xefu, 0x01u, 0x23u},
@@ -305,6 +345,10 @@ int main(void) {
     }
     if (!smallpresent_test_exact_dl_coefficients(zero_key)) {
         fputs("SmallPRESENT exact differential-linear coefficient mismatch\n", stderr);
+        return 1;
+    }
+    if (!smallpresent_test_boomerang_linear_coefficients(zero_key)) {
+        fputs("SmallPRESENT boomerang-linear coefficient mismatch\n", stderr);
         return 1;
     }
     if (!smallpresent_test_zero_linear_survivors()) {

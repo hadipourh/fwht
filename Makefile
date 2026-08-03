@@ -165,11 +165,15 @@ SMALLPRESENT_LINEAR_BIN = $(BUILD_DIR)/smallpresent_linear
 SMALLPRESENT_LINEAR_SWEEP_BIN = $(BUILD_DIR)/smallpresent_linear_sweep
 SMALLPRESENT_DL_BIN = $(BUILD_DIR)/smallpresent_dl
 SMALLPRESENT_DL_SWEEP_BIN = $(BUILD_DIR)/smallpresent_dl_sweep
+SMALLPRESENT_COMPARISON_SWEEP_BIN = $(BUILD_DIR)/smallpresent_comparison_sweep
+SMALLPRESENT_COMPARISON_SWEEP_TEST_BIN = $(BUILD_DIR)/test_smallpresent_comparison_sweep
 SMALLPRESENT_MODULE_SRC = $(SMALLPRESENT_CIPHER_DIR)/smallpresent.c
 SMALLPRESENT_TEST_SRC = $(SMALLPRESENT_CIPHER_DIR)/test_smallpresent.c
 SMALLPRESENT_LINEAR_SRC = $(TOOLS_DIR)/smallpresent_linear.c
 SMALLPRESENT_LINEAR_SWEEP_SRC = $(TOOLS_DIR)/smallpresent_linear_sweep.c
 SMALLPRESENT_DL_SRC = $(TOOLS_DIR)/smallpresent_dl.c
+SMALLPRESENT_COMPARISON_SWEEP_SRC = $(TOOLS_DIR)/smallpresent_comparison_sweep.c
+SMALLPRESENT_COMPARISON_SWEEP_TEST_SRC = $(TEST_DIR)/test_smallpresent_comparison_sweep.c
 SIMON32_CIPHER_DIR = ciphers/simon
 SIMON32_TEST_BIN = $(BUILD_DIR)/test_simon32_exact
 SIMON32_LINEAR_BIN = $(BUILD_DIR)/simon32_linear
@@ -347,7 +351,7 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv test-speck32-boomerang-linear-sweep speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep speck32-boomerang-linear-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep test-simon32 test-simon32-boomerang-linear-sweep simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-boomerang-linear-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv test-speck32-boomerang-linear-sweep speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep speck32-boomerang-linear-sweep test-katan32 test-katan32-sweep-csv katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep test-smallpresent test-smallpresent-comparison-sweep smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep smallpresent-comparison-sweep test-simon32 test-simon32-boomerang-linear-sweep simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-boomerang-linear-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -632,6 +636,12 @@ test-smallpresent: directories lib
 	@echo "Running SmallPRESENT specification-vector self-test..."
 	@$(SMALLPRESENT_TEST_BIN)
 
+test-smallpresent-comparison-sweep: directories lib
+	@echo "Building SmallPRESENT comparison-sweep self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function -I$(SMALLPRESENT_CIPHER_DIR) $(SMALLPRESENT_COMPARISON_SWEEP_TEST_SRC) $(SMALLPRESENT_MODULE_SRC) -L$(LIB_DIR) -lfwht $(LDFLAGS) -lm -o $(SMALLPRESENT_COMPARISON_SWEEP_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running SmallPRESENT comparison-sweep self-test..."
+	@$(SMALLPRESENT_COMPARISON_SWEEP_TEST_BIN)
+
 smallpresent-linear: directories lib
 	@echo "Building SmallPRESENT CPU pinned linear evaluator..."
 	$(CC) $(CFLAGS) -I$(SMALLPRESENT_CIPHER_DIR) $(SMALLPRESENT_LINEAR_SRC) $(SMALLPRESENT_MODULE_SRC) $(LDFLAGS) -lm -o $(SMALLPRESENT_LINEAR_BIN)
@@ -651,6 +661,11 @@ smallpresent-dl-sweep: directories lib
 	@echo "Building SmallPRESENT CPU differential-linear discovery tool..."
 	$(CC) $(CFLAGS) -DSMALLPRESENT_DIFFERENTIAL_LINEAR=1 -I$(SMALLPRESENT_CIPHER_DIR) $(SMALLPRESENT_LINEAR_SWEEP_SRC) $(SMALLPRESENT_MODULE_SRC) -L$(LIB_DIR) -lfwht $(LDFLAGS) -lm -o $(SMALLPRESENT_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(SMALLPRESENT_DL_SWEEP_BIN) --help"
+
+smallpresent-comparison-sweep: directories lib
+	@echo "Building SmallPRESENT all-pairs comparison sweep..."
+	$(CC) $(CFLAGS) -I$(SMALLPRESENT_CIPHER_DIR) $(SMALLPRESENT_COMPARISON_SWEEP_SRC) $(SMALLPRESENT_MODULE_SRC) -L$(LIB_DIR) -lfwht $(LDFLAGS) -lm -o $(SMALLPRESENT_COMPARISON_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(SMALLPRESENT_COMPARISON_SWEEP_BIN) --help"
 
 katan32-linear: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_ANALYSIS_OBJ)
 	@echo "Building KATAN32 linear-analysis tool..."
