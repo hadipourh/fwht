@@ -1,60 +1,45 @@
 #include "rc532_exact.h"
 
-#include <stddef.h>
 #include <string.h>
 
 #ifdef _OPENMP
 #include <omp.h>
 #endif
 
+#define RC532_EXACT_P16 UINT16_C(0xb7e1)
+#define RC532_EXACT_Q16 UINT16_C(0x9e37)
+
 enum {
-    RC532_EXACT_KEY_WORDS = RC532_EXACT_KEY_BYTES / sizeof(uint32_t)
+    RC532_EXACT_MAX_KEY_WORDS =
+        (RC532_EXACT_MAX_KEY_BYTES + sizeof(uint16_t) - 1u) / sizeof(uint16_t)
 };
 
-static uint32_t rc532_exact_rotl32(uint32_t value, unsigned int amount) {
-    amount &= 31u;
-    return amount == 0u ? value : ((value << amount) | (value >> (32u - amount)));
+static uint16_t rotl16(uint16_t value, unsigned int amount) {
+    amount &= 15u;
+    return amount == 0u ? value : (uint16_t)((value << amount) | (value >> (16u - amount)));
 }
 
-static uint32_t rc532_exact_rotr32(uint32_t value, unsigned int amount) {
-    amount &= 31u;
-    return amount == 0u ? value : ((value >> amount) | (value << (32u - amount)));
+static uint16_t rotr16(uint16_t value, unsigned int amount) {
+    amount &= 15u;
+    return amount == 0u ? value : (uint16_t)((value >> amount) | (value << (16u - amount)));
 }
 
-static uint32_t rc532_exact_load_word_le(const uint8_t* bytes) {
-    return (uint32_t)bytes[0] |
-           ((uint32_t)bytes[1] << 8u) |
-           ((uint32_t)bytes[2] << 16u) |
-           ((uint32_t)bytes[3] << 24u);
-}
-
-static int rc532_exact_schedule_valid(const rc532_exact_key_t* schedule) {
+static int schedule_valid(const rc532_exact_key_t* schedule) {
     return schedule != NULL && rc532_exact_round_window_supported(schedule->total_rounds,
                                                                     schedule->offset,
                                                                     schedule->rounds);
 }
 
-static fwht_status_t rc532_exact_validate_analysis_request(
-    const rc532_exact_key_t* schedule,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    size_t length) {
-    if (!rc532_exact_schedule_valid(schedule) ||
-        !rc532_exact_word_index_supported(active_input_word) ||
-        !rc532_exact_word_index_supported(output_word)) {
-        return FWHT_ERROR_INVALID_ARGUMENT;
-    }
-    return length == rc532_exact_analysis_domain_size()
-        ? FWHT_SUCCESS
-        : FWHT_ERROR_INVALID_SIZE;
+static fwht_status_t validate_analysis(const rc532_exact_key_t* schedule, size_t length) {
+    if (!schedule_valid(schedule)) return FWHT_ERROR_INVALID_ARGUMENT;
+    return length == rc532_exact_analysis_domain_size() ? FWHT_SUCCESS : FWHT_ERROR_INVALID_SIZE;
 }
 
-static unsigned int rc532_exact_lowest_set_bit_index(uint32_t value) {
+static unsigned int lowest_set_bit(uint32_t value) {
 #if defined(__GNUC__) || defined(__clang__)
     return (unsigned int)__builtin_ctz(value);
 #else
     unsigned int index = 0u;
-
     while ((value & 1u) == 0u) {
         value >>= 1u;
         ++index;
@@ -63,43 +48,34 @@ static unsigned int rc532_exact_lowest_set_bit_index(uint32_t value) {
 #endif
 }
 
-static uint64_t rc532_exact_expand_zero_bit(uint64_t compressed_value,
-                                             unsigned int zero_bit_index) {
-    const uint64_t lower_mask = zero_bit_index == 0u
-        ? 0u
-        : ((UINT64_C(1) << zero_bit_index) - 1u);
-    const uint64_t lower = compressed_value & lower_mask;
-    const uint64_t upper = compressed_value & ~lower_mask;
-
-    return lower | (upper << 1u);
+static uint64_t expand_zero_bit(uint64_t compressed, unsigned int zero_bit) {
+    const uint64_t lower_mask = zero_bit == 0u ? 0u : (UINT64_C(1) << zero_bit) - 1u;
+    return (compressed & lower_mask) | ((compressed & ~lower_mask) << 1u);
 }
 
-static fwht_status_t rc532_exact_transform_and_normalize(fwht_context_t* ctx,
-                                                          double* spectrum,
-                                                          size_t spectrum_length) {
-    fwht_status_t status = ctx != NULL
-        ? fwht_transform_f64(ctx, spectrum, spectrum_length)
-        : fwht_f64(spectrum, spectrum_length);
-    long long index;
-
-    if (status != FWHT_SUCCESS) {
-        return status;
+static uint32_t cube_input(uint64_t cube_index, uint32_t cube_base, uint32_t cube_mask) {
+    uint32_t input = cube_base;
+    while (cube_mask != 0u) {
+        const uint32_t free_bit = cube_mask & (~cube_mask + 1u);
+        if ((cube_index & UINT64_C(1)) != 0u) input |= free_bit;
+        cube_index >>= 1u;
+        cube_mask &= cube_mask - 1u;
     }
+    return input;
+}
+
+static fwht_status_t transform_normalize(fwht_context_t* ctx, double* spectrum, size_t length) {
+    fwht_status_t status = ctx == NULL ? fwht_f64(spectrum, length)
+                                       : fwht_transform_f64(ctx, spectrum, length);
+    long long index;
+    if (status != FWHT_SUCCESS) return status;
 #ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (spectrum_length >= (size_t)(1u << 20))
+    #pragma omp parallel for schedule(static) if (length >= (size_t)(1u << 20))
 #endif
-    for (index = 0; index < (long long)spectrum_length; ++index) {
+    for (index = 0; index < (long long)length; ++index) {
         spectrum[(size_t)index] *= 1.0 / 4294967296.0;
     }
     return FWHT_SUCCESS;
-}
-
-static uint64_t rc532_exact_make_slice_plaintext(uint32_t active_input,
-                                                  uint32_t fixed_input,
-                                                  unsigned int active_input_word) {
-    return active_input_word == 0u
-        ? (uint64_t)active_input | ((uint64_t)fixed_input << RC532_EXACT_WORD_BITS)
-        : (uint64_t)fixed_input | ((uint64_t)active_input << RC532_EXACT_WORD_BITS);
 }
 
 int rc532_exact_rounds_supported(unsigned int total_rounds) {
@@ -109,56 +85,60 @@ int rc532_exact_rounds_supported(unsigned int total_rounds) {
 int rc532_exact_round_window_supported(unsigned int total_rounds,
                                        unsigned int offset,
                                        unsigned int rounds) {
-    if (!rc532_exact_rounds_supported(total_rounds) || rounds == 0u) {
-        return 0;
-    }
-    if (offset == 0u) {
-        return rounds <= total_rounds;
-    }
+    if (!rc532_exact_rounds_supported(total_rounds) || rounds == 0u) return 0;
+    if (offset == 0u) return rounds <= total_rounds;
     return offset <= total_rounds && rounds <= total_rounds - offset + 1u;
+}
+
+int rc532_exact_init_key_bytes(rc532_exact_key_t* schedule,
+                               const uint8_t* master_key,
+                               size_t master_key_length,
+                               unsigned int total_rounds) {
+    uint16_t key_words[RC532_EXACT_MAX_KEY_WORDS] = {0};
+    const unsigned int subkey_count = 2u * (total_rounds + 1u);
+    const unsigned int key_word_count = master_key_length == 0u ? 1u :
+        (unsigned int)((master_key_length + sizeof(uint16_t) - 1u) / sizeof(uint16_t));
+    const unsigned int mix_count = 3u * (subkey_count > key_word_count ? subkey_count : key_word_count);
+    unsigned int index;
+    unsigned int key_index = 0u;
+    uint16_t a = 0u;
+    uint16_t b = 0u;
+
+    if (schedule == NULL || master_key_length > RC532_EXACT_MAX_KEY_BYTES ||
+        (master_key_length != 0u && master_key == NULL) ||
+        !rc532_exact_rounds_supported(total_rounds)) return 0;
+    for (index = 0u; index < master_key_length; ++index) {
+        key_words[index / sizeof(uint16_t)] |=
+            (uint16_t)master_key[index] << (8u * (index % sizeof(uint16_t)));
+    }
+    memset(schedule, 0, sizeof(*schedule));
+    schedule->subkeys[0] = RC532_EXACT_P16;
+    for (index = 1u; index < subkey_count; ++index) {
+        schedule->subkeys[index] = (uint16_t)(schedule->subkeys[index - 1u] + RC532_EXACT_Q16);
+    }
+    for (index = 0u; index < mix_count; ++index) {
+        const unsigned int subkey_index = index % subkey_count;
+        a = schedule->subkeys[subkey_index] = rotl16(
+            (uint16_t)(schedule->subkeys[subkey_index] + a + b), 3u);
+        b = key_words[key_index] = rotl16((uint16_t)(key_words[key_index] + a + b),
+                                           (unsigned int)a + b);
+        key_index = (key_index + 1u) % key_word_count;
+    }
+    schedule->total_rounds = total_rounds;
+    schedule->rounds = total_rounds;
+    return 1;
 }
 
 int rc532_exact_init_key(rc532_exact_key_t* schedule,
                          const uint8_t master_key[RC532_EXACT_KEY_BYTES],
                          unsigned int total_rounds) {
-    uint32_t key_words[RC532_EXACT_KEY_WORDS];
-    const unsigned int subkey_count = 2u * (total_rounds + 1u);
-    unsigned int index;
-    unsigned int key_index = 0u;
-    uint32_t a = 0u;
-    uint32_t b = 0u;
-
-    if (schedule == NULL || master_key == NULL || !rc532_exact_rounds_supported(total_rounds)) {
-        return 0;
-    }
-
-    for (index = 0u; index < RC532_EXACT_KEY_WORDS; ++index) {
-        key_words[index] = rc532_exact_load_word_le(master_key + index * sizeof(uint32_t));
-    }
-
-    memset(schedule, 0, sizeof(*schedule));
-    schedule->subkeys[0] = UINT32_C(0xb7e15163);
-    for (index = 1u; index < subkey_count; ++index) {
-        schedule->subkeys[index] = schedule->subkeys[index - 1u] + UINT32_C(0x9e3779b9);
-    }
-    for (index = 0u; index < 3u * subkey_count; ++index) {
-        a = schedule->subkeys[index % subkey_count] = rc532_exact_rotl32(
-            schedule->subkeys[index % subkey_count] + a + b, 3u);
-        b = key_words[key_index] = rc532_exact_rotl32(key_words[key_index] + a + b, a + b);
-        key_index = (key_index + 1u) % RC532_EXACT_KEY_WORDS;
-    }
-
-    schedule->total_rounds = total_rounds;
-    schedule->offset = 0u;
-    schedule->rounds = total_rounds;
-    return 1;
+    return rc532_exact_init_key_bytes(schedule, master_key, RC532_EXACT_KEY_BYTES, total_rounds);
 }
 
 int rc532_exact_set_round_window(rc532_exact_key_t* schedule,
                                   unsigned int offset,
                                   unsigned int rounds) {
-    if (schedule == NULL ||
-        !rc532_exact_round_window_supported(schedule->total_rounds, offset, rounds)) {
+    if (schedule == NULL || !rc532_exact_round_window_supported(schedule->total_rounds, offset, rounds)) {
         return 0;
     }
     schedule->offset = offset;
@@ -166,80 +146,48 @@ int rc532_exact_set_round_window(rc532_exact_key_t* schedule,
     return 1;
 }
 
-uint64_t rc532_exact_encrypt_block(const rc532_exact_key_t* schedule,
-                                   uint64_t plaintext) {
-    uint32_t a;
-    uint32_t b;
+uint32_t rc532_exact_encrypt_block(const rc532_exact_key_t* schedule, uint32_t plaintext) {
+    uint16_t a;
+    uint16_t b;
     unsigned int round_index;
-
-    if (!rc532_exact_schedule_valid(schedule)) {
-        return 0u;
-    }
-
-    a = (uint32_t)plaintext;
-    b = (uint32_t)(plaintext >> RC532_EXACT_WORD_BITS);
+    const unsigned int round_end = schedule == NULL || schedule->offset == 0u
+        ? 0u : schedule->offset + schedule->rounds;
+    if (!schedule_valid(schedule)) return 0u;
+    a = (uint16_t)plaintext;
+    b = (uint16_t)(plaintext >> RC532_EXACT_WORD_BITS);
     round_index = schedule->offset;
     if (round_index == 0u) {
-        a += schedule->subkeys[0];
-        b += schedule->subkeys[1];
+        a = (uint16_t)(a + schedule->subkeys[0]);
+        b = (uint16_t)(b + schedule->subkeys[1]);
         round_index = 1u;
     }
-    for (; round_index < (schedule->offset == 0u
-                               ? schedule->rounds + 1u
-                               : schedule->offset + schedule->rounds);
+    for (; round_index < (schedule->offset == 0u ? schedule->rounds + 1u : round_end);
          ++round_index) {
-        a = rc532_exact_rotl32(a ^ b, b) + schedule->subkeys[2u * round_index];
-        b = rc532_exact_rotl32(b ^ a, a) + schedule->subkeys[2u * round_index + 1u];
+        a = (uint16_t)(rotl16((uint16_t)(a ^ b), b) + schedule->subkeys[2u * round_index]);
+        b = (uint16_t)(rotl16((uint16_t)(b ^ a), a) + schedule->subkeys[2u * round_index + 1u]);
     }
-    return (uint64_t)a | ((uint64_t)b << RC532_EXACT_WORD_BITS);
+    return (uint32_t)a | ((uint32_t)b << RC532_EXACT_WORD_BITS);
 }
 
-uint64_t rc532_exact_decrypt_block(const rc532_exact_key_t* schedule,
-                                   uint64_t ciphertext) {
-    uint32_t a;
-    uint32_t b;
+uint32_t rc532_exact_decrypt_block(const rc532_exact_key_t* schedule, uint32_t ciphertext) {
+    uint16_t a;
+    uint16_t b;
     unsigned int round_index;
-
-    if (!rc532_exact_schedule_valid(schedule)) {
-        return 0u;
-    }
-
-    a = (uint32_t)ciphertext;
-    b = (uint32_t)(ciphertext >> RC532_EXACT_WORD_BITS);
-    round_index = schedule->offset == 0u
-        ? schedule->rounds + 1u
-        : schedule->offset + schedule->rounds;
+    if (!schedule_valid(schedule)) return 0u;
+    a = (uint16_t)ciphertext;
+    b = (uint16_t)(ciphertext >> RC532_EXACT_WORD_BITS);
+    round_index = schedule->offset == 0u ? schedule->rounds + 1u
+                                         : schedule->offset + schedule->rounds;
     while (round_index > (schedule->offset == 0u ? 1u : schedule->offset)) {
         --round_index;
-        b = rc532_exact_rotr32(b - schedule->subkeys[2u * round_index + 1u], a) ^ a;
-        a = rc532_exact_rotr32(a - schedule->subkeys[2u * round_index], b) ^ b;
+        b = (uint16_t)(rotr16((uint16_t)(b - schedule->subkeys[2u * round_index + 1u]), a) ^ a);
+        a = (uint16_t)(rotr16((uint16_t)(a - schedule->subkeys[2u * round_index]), b) ^ b);
     }
     if (schedule->offset == 0u) {
-        b -= schedule->subkeys[1];
-        a -= schedule->subkeys[0];
+        b = (uint16_t)(b - schedule->subkeys[1]);
+        a = (uint16_t)(a - schedule->subkeys[0]);
     }
-    return (uint64_t)a | ((uint64_t)b << RC532_EXACT_WORD_BITS);
-}
-
-int rc532_exact_word_index_supported(unsigned int word_index) {
-    return word_index < 2u;
-}
-
-uint32_t rc532_exact_encrypt_word_slice(const rc532_exact_key_t* schedule,
-                                        uint32_t active_input,
-                                        uint32_t fixed_input,
-                                        unsigned int active_input_word,
-                                        unsigned int output_word) {
-    const uint64_t ciphertext = rc532_exact_encrypt_block(
-        schedule,
-        rc532_exact_make_slice_plaintext(active_input, fixed_input, active_input_word));
-
-    if (!rc532_exact_word_index_supported(active_input_word) ||
-        !rc532_exact_word_index_supported(output_word)) {
-        return 0u;
-    }
-    return output_word == 0u ? (uint32_t)ciphertext :
-        (uint32_t)(ciphertext >> RC532_EXACT_WORD_BITS);
+    return (uint32_t)a | ((uint32_t)b << RC532_EXACT_WORD_BITS);
 }
 
 unsigned int rc532_exact_hamming_weight(uint32_t value) {
@@ -247,7 +195,6 @@ unsigned int rc532_exact_hamming_weight(uint32_t value) {
     return (unsigned int)__builtin_popcount(value);
 #else
     unsigned int weight = 0u;
-
     while (value != 0u) {
         value &= value - 1u;
         ++weight;
@@ -257,138 +204,78 @@ unsigned int rc532_exact_hamming_weight(uint32_t value) {
 }
 
 size_t rc532_exact_analysis_domain_size(void) {
-    return sizeof(size_t) < sizeof(uint64_t) ? 0u : ((size_t)1u << RC532_EXACT_WORD_BITS);
+    return sizeof(size_t) < sizeof(uint64_t) ? 0u : ((size_t)1u << RC532_EXACT_BLOCK_BITS);
 }
 
 size_t rc532_exact_required_codebook_bytes(void) {
     const size_t domain_size = rc532_exact_analysis_domain_size();
-
     return domain_size == 0u || domain_size > SIZE_MAX / sizeof(uint32_t)
-        ? 0u
-        : domain_size * sizeof(uint32_t);
+        ? 0u : domain_size * sizeof(uint32_t);
 }
 
 size_t rc532_exact_required_spectrum_bytes(void) {
     const size_t domain_size = rc532_exact_analysis_domain_size();
-
     return domain_size == 0u || domain_size > SIZE_MAX / sizeof(double)
-        ? 0u
-        : domain_size * sizeof(double);
+        ? 0u : domain_size * sizeof(double);
 }
 
-fwht_status_t rc532_exact_build_word_slice_codebook(
-    const rc532_exact_key_t* schedule,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    uint32_t* codebook,
-    size_t codebook_length) {
+fwht_status_t rc532_exact_build_codebook(const rc532_exact_key_t* schedule,
+                                         uint32_t* codebook,
+                                         size_t codebook_length) {
     fwht_status_t status;
     long long value;
-
-    if (codebook == NULL) {
-        return FWHT_ERROR_NULL_POINTER;
-    }
-    status = rc532_exact_validate_analysis_request(schedule,
-                                                    active_input_word,
-                                                    output_word,
-                                                    codebook_length);
-    if (status != FWHT_SUCCESS) {
-        return status;
-    }
+    if (codebook == NULL) return FWHT_ERROR_NULL_POINTER;
+    status = validate_analysis(schedule, codebook_length);
+    if (status != FWHT_SUCCESS) return status;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (codebook_length >= (size_t)(1u << 20))
 #endif
     for (value = 0; value < (long long)codebook_length; ++value) {
-        codebook[(size_t)value] = rc532_exact_encrypt_word_slice(schedule,
-                                                                  (uint32_t)(uint64_t)value,
-                                                                  fixed_input,
-                                                                  active_input_word,
-                                                                  output_word);
+        codebook[(size_t)value] = rc532_exact_encrypt_block(schedule, (uint32_t)(uint64_t)value);
     }
     return FWHT_SUCCESS;
 }
 
-fwht_status_t rc532_exact_fill_linear_input_truth_table(
-    const rc532_exact_key_t* schedule,
-    uint32_t output_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    const uint32_t* codebook,
-    double* truth_table,
-    size_t truth_table_length) {
+fwht_status_t rc532_exact_fill_linear_input_truth_table(const rc532_exact_key_t* schedule,
+                                                         uint32_t output_mask,
+                                                         const uint32_t* codebook,
+                                                         double* truth_table,
+                                                         size_t truth_table_length) {
     fwht_status_t status;
     long long value;
-
-    if (truth_table == NULL) {
-        return FWHT_ERROR_NULL_POINTER;
-    }
-    status = rc532_exact_validate_analysis_request(schedule,
-                                                    active_input_word,
-                                                    output_word,
-                                                    truth_table_length);
-    if (status != FWHT_SUCCESS) {
-        return status;
-    }
+    if (truth_table == NULL) return FWHT_ERROR_NULL_POINTER;
+    status = validate_analysis(schedule, truth_table_length);
+    if (status != FWHT_SUCCESS) return status;
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (truth_table_length >= (size_t)(1u << 20))
 #endif
     for (value = 0; value < (long long)truth_table_length; ++value) {
-        const uint32_t output = codebook != NULL
-            ? codebook[(size_t)value]
-            : rc532_exact_encrypt_word_slice(schedule,
-                                              (uint32_t)(uint64_t)value,
-                                              fixed_input,
-                                              active_input_word,
-                                              output_word);
-
-        truth_table[(size_t)value] = (rc532_exact_hamming_weight(output & output_mask) & 1u)
-            ? -1.0
-            : 1.0;
+        const uint32_t output = codebook == NULL ?
+            rc532_exact_encrypt_block(schedule, (uint32_t)(uint64_t)value) : codebook[(size_t)value];
+        truth_table[(size_t)value] = (rc532_exact_hamming_weight(output & output_mask) & 1u) ? -1.0 : 1.0;
     }
     return FWHT_SUCCESS;
 }
 
-fwht_status_t rc532_exact_fill_linear_output_histogram(
-    const rc532_exact_key_t* schedule,
-    uint32_t input_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    const uint32_t* codebook,
-    double* histogram,
-    size_t histogram_length) {
+fwht_status_t rc532_exact_fill_linear_output_histogram(const rc532_exact_key_t* schedule,
+                                                        uint32_t input_mask,
+                                                        const uint32_t* codebook,
+                                                        double* histogram,
+                                                        size_t histogram_length) {
     fwht_status_t status;
     long long value;
-
-    if (histogram == NULL) {
-        return FWHT_ERROR_NULL_POINTER;
-    }
-    status = rc532_exact_validate_analysis_request(schedule,
-                                                    active_input_word,
-                                                    output_word,
-                                                    histogram_length);
-    if (status != FWHT_SUCCESS) {
-        return status;
-    }
+    if (histogram == NULL) return FWHT_ERROR_NULL_POINTER;
+    status = validate_analysis(schedule, histogram_length);
+    if (status != FWHT_SUCCESS) return status;
     memset(histogram, 0, histogram_length * sizeof(*histogram));
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (histogram_length >= (size_t)(1u << 20))
 #endif
     for (value = 0; value < (long long)histogram_length; ++value) {
         const uint32_t input = (uint32_t)(uint64_t)value;
-        const uint32_t output = codebook != NULL
-            ? codebook[(size_t)value]
-            : rc532_exact_encrypt_word_slice(schedule,
-                                              input,
-                                              fixed_input,
-                                              active_input_word,
-                                              output_word);
-        const double sign = (rc532_exact_hamming_weight(input & input_mask) & 1u)
-            ? -1.0
-            : 1.0;
-
+        const uint32_t output = codebook == NULL ? rc532_exact_encrypt_block(schedule, input)
+                                                  : codebook[(size_t)value];
+        const double sign = (rc532_exact_hamming_weight(input & input_mask) & 1u) ? -1.0 : 1.0;
 #ifdef _OPENMP
         #pragma omp atomic update
 #endif
@@ -397,108 +284,57 @@ fwht_status_t rc532_exact_fill_linear_output_histogram(
     return FWHT_SUCCESS;
 }
 
-fwht_status_t rc532_exact_linear_input_spectrum_from_output_mask(
-    const rc532_exact_key_t* schedule,
-    uint32_t output_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    const uint32_t* codebook,
-    fwht_context_t* ctx,
-    double* spectrum,
-    size_t spectrum_length) {
-    fwht_status_t status = rc532_exact_fill_linear_input_truth_table(schedule,
-                                                                      output_mask,
-                                                                      fixed_input,
-                                                                      active_input_word,
-                                                                      output_word,
-                                                                      codebook,
-                                                                      spectrum,
-                                                                      spectrum_length);
-
-    return status == FWHT_SUCCESS
-        ? rc532_exact_transform_and_normalize(ctx, spectrum, spectrum_length)
-        : status;
+fwht_status_t rc532_exact_linear_input_spectrum_from_output_mask(const rc532_exact_key_t* schedule,
+                                                                  uint32_t output_mask,
+                                                                  const uint32_t* codebook,
+                                                                  fwht_context_t* ctx,
+                                                                  double* spectrum,
+                                                                  size_t spectrum_length) {
+    fwht_status_t status = rc532_exact_fill_linear_input_truth_table(schedule, output_mask, codebook,
+                                                                      spectrum, spectrum_length);
+    return status == FWHT_SUCCESS ? transform_normalize(ctx, spectrum, spectrum_length) : status;
 }
 
-fwht_status_t rc532_exact_linear_output_spectrum_from_input_mask(
-    const rc532_exact_key_t* schedule,
-    uint32_t input_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    const uint32_t* codebook,
-    fwht_context_t* ctx,
-    double* spectrum,
-    size_t spectrum_length) {
-    fwht_status_t status = rc532_exact_fill_linear_output_histogram(schedule,
-                                                                     input_mask,
-                                                                     fixed_input,
-                                                                     active_input_word,
-                                                                     output_word,
-                                                                     codebook,
-                                                                     spectrum,
-                                                                     spectrum_length);
-
-    return status == FWHT_SUCCESS
-        ? rc532_exact_transform_and_normalize(ctx, spectrum, spectrum_length)
-        : status;
+fwht_status_t rc532_exact_linear_output_spectrum_from_input_mask(const rc532_exact_key_t* schedule,
+                                                                  uint32_t input_mask,
+                                                                  const uint32_t* codebook,
+                                                                  fwht_context_t* ctx,
+                                                                  double* spectrum,
+                                                                  size_t spectrum_length) {
+    fwht_status_t status = rc532_exact_fill_linear_output_histogram(schedule, input_mask, codebook,
+                                                                     spectrum, spectrum_length);
+    return status == FWHT_SUCCESS ? transform_normalize(ctx, spectrum, spectrum_length) : status;
 }
 
-fwht_status_t rc532_exact_fill_dl_output_histogram(
-    const rc532_exact_key_t* schedule,
-    uint32_t input_difference,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    const uint32_t* codebook,
-    double* histogram,
-    size_t histogram_length) {
+fwht_status_t rc532_exact_fill_dl_output_histogram(const rc532_exact_key_t* schedule,
+                                                    uint32_t input_difference,
+                                                    const uint32_t* codebook,
+                                                    double* histogram,
+                                                    size_t histogram_length) {
     fwht_status_t status;
-    const uint64_t domain_length = (uint64_t)histogram_length;
-
-    if (histogram == NULL) {
-        return FWHT_ERROR_NULL_POINTER;
-    }
-    status = rc532_exact_validate_analysis_request(schedule,
-                                                    active_input_word,
-                                                    output_word,
-                                                    histogram_length);
-    if (status != FWHT_SUCCESS) {
-        return status;
-    }
+    const uint64_t domain_size = (uint64_t)histogram_length;
+    long long pair_index;
+    if (histogram == NULL) return FWHT_ERROR_NULL_POINTER;
+    status = validate_analysis(schedule, histogram_length);
+    if (status != FWHT_SUCCESS) return status;
     memset(histogram, 0, histogram_length * sizeof(*histogram));
     if (input_difference == 0u) {
-        histogram[0] = (double)domain_length;
+        histogram[0] = (double)domain_size;
         return FWHT_SUCCESS;
     }
-
     {
-        const unsigned int split_bit = rc532_exact_lowest_set_bit_index(input_difference);
-        const long long pair_count = (long long)(domain_length >> 1u);
-        long long pair_index;
-
+        const unsigned int split_bit = lowest_set_bit(input_difference);
+        const long long pair_count = (long long)(domain_size >> 1u);
 #ifdef _OPENMP
         #pragma omp parallel for schedule(static) if (pair_count >= (long long)(1u << 20))
 #endif
         for (pair_index = 0; pair_index < pair_count; ++pair_index) {
-            const uint64_t input = rc532_exact_expand_zero_bit((uint64_t)pair_index, split_bit);
-            const uint64_t paired_input = input ^ (uint64_t)input_difference;
-            const uint32_t left = codebook != NULL
-                ? codebook[(size_t)input]
-                : rc532_exact_encrypt_word_slice(schedule,
-                                                  (uint32_t)input,
-                                                  fixed_input,
-                                                  active_input_word,
-                                                  output_word);
-            const uint32_t right = codebook != NULL
-                ? codebook[(size_t)paired_input]
-                : rc532_exact_encrypt_word_slice(schedule,
-                                                  (uint32_t)paired_input,
-                                                  fixed_input,
-                                                  active_input_word,
-                                                  output_word);
-
+            const uint64_t input = expand_zero_bit((uint64_t)pair_index, split_bit);
+            const uint64_t paired = input ^ input_difference;
+            const uint32_t left = codebook == NULL ? rc532_exact_encrypt_block(schedule, (uint32_t)input)
+                                                    : codebook[(size_t)input];
+            const uint32_t right = codebook == NULL ? rc532_exact_encrypt_block(schedule, (uint32_t)paired)
+                                                     : codebook[(size_t)paired];
 #ifdef _OPENMP
             #pragma omp atomic update
 #endif
@@ -508,271 +344,56 @@ fwht_status_t rc532_exact_fill_dl_output_histogram(
     return FWHT_SUCCESS;
 }
 
-fwht_status_t rc532_exact_dl_output_spectrum_from_input_difference(
-    const rc532_exact_key_t* schedule,
-    uint32_t input_difference,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    const uint32_t* codebook,
-    fwht_context_t* ctx,
-    double* spectrum,
-    size_t spectrum_length) {
-    fwht_status_t status = rc532_exact_fill_dl_output_histogram(schedule,
-                                                                 input_difference,
-                                                                 fixed_input,
-                                                                 active_input_word,
-                                                                 output_word,
-                                                                 codebook,
-                                                                 spectrum,
-                                                                 spectrum_length);
-
-    return status == FWHT_SUCCESS
-        ? rc532_exact_transform_and_normalize(ctx, spectrum, spectrum_length)
-        : status;
+fwht_status_t rc532_exact_dl_output_spectrum_from_input_difference(const rc532_exact_key_t* schedule,
+                                                                    uint32_t input_difference,
+                                                                    const uint32_t* codebook,
+                                                                    fwht_context_t* ctx,
+                                                                    double* spectrum,
+                                                                    size_t spectrum_length) {
+    fwht_status_t status = rc532_exact_fill_dl_output_histogram(schedule, input_difference, codebook,
+                                                                 spectrum, spectrum_length);
+    return status == FWHT_SUCCESS ? transform_normalize(ctx, spectrum, spectrum_length) : status;
 }
 
-#ifdef USE_CUDA
-extern fwht_status_t fwht_rc532_gpu_linear_input_spectrum_from_output_mask(
-    const rc532_exact_key_t* schedule,
-    uint32_t output_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    double* spectrum,
-    size_t spectrum_length,
-    int gpu_device);
-extern fwht_status_t fwht_rc532_gpu_linear_output_spectrum_from_input_mask(
-    const rc532_exact_key_t* schedule,
-    uint32_t input_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    double* spectrum,
-    size_t spectrum_length,
-    int gpu_device);
-extern fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
-    const rc532_exact_key_t* schedule,
-    uint32_t input_difference,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    double* spectrum,
-    size_t spectrum_length,
-    int gpu_device);
-extern fwht_status_t fwht_rc532_gpu_word_slice_cube_output_xor(
-    const rc532_exact_key_t* schedule,
-    uint32_t cube_base,
-    uint32_t cube_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    uint32_t* out_output_xor,
-    int gpu_device);
-extern fwht_status_t fwht_rc532_gpu_word_slice_cube_output_walsh(
-    const rc532_exact_key_t* schedule,
-    uint32_t cube_base,
-    uint32_t cube_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    double* out_walsh,
-    size_t walsh_length,
-    int gpu_device);
-#endif
-
-fwht_status_t rc532_exact_gpu_linear_input_spectrum_from_output_mask(
-    const rc532_exact_key_t* schedule,
-    uint32_t output_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    double* spectrum,
-    size_t spectrum_length,
-    int gpu_device) {
-#ifdef USE_CUDA
-    return fwht_rc532_gpu_linear_input_spectrum_from_output_mask(schedule,
-                                                                  output_mask,
-                                                                  fixed_input,
-                                                                  active_input_word,
-                                                                  output_word,
-                                                                  spectrum,
-                                                                  spectrum_length,
-                                                                  gpu_device);
-#else
-    (void)schedule;
-    (void)output_mask;
-    (void)fixed_input;
-    (void)active_input_word;
-    (void)output_word;
-    (void)spectrum;
-    (void)spectrum_length;
-    (void)gpu_device;
-    return FWHT_ERROR_BACKEND_UNAVAILABLE;
-#endif
-}
-
-fwht_status_t rc532_exact_gpu_linear_output_spectrum_from_input_mask(
-    const rc532_exact_key_t* schedule,
-    uint32_t input_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    double* spectrum,
-    size_t spectrum_length,
-    int gpu_device) {
-#ifdef USE_CUDA
-    return fwht_rc532_gpu_linear_output_spectrum_from_input_mask(schedule,
-                                                                  input_mask,
-                                                                  fixed_input,
-                                                                  active_input_word,
-                                                                  output_word,
-                                                                  spectrum,
-                                                                  spectrum_length,
-                                                                  gpu_device);
-#else
-    (void)schedule;
-    (void)input_mask;
-    (void)fixed_input;
-    (void)active_input_word;
-    (void)output_word;
-    (void)spectrum;
-    (void)spectrum_length;
-    (void)gpu_device;
-    return FWHT_ERROR_BACKEND_UNAVAILABLE;
-#endif
-}
-
-fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(
-    const rc532_exact_key_t* schedule,
-    uint32_t input_difference,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    double* spectrum,
-    size_t spectrum_length,
-    int gpu_device) {
-#ifdef USE_CUDA
-    return fwht_rc532_gpu_dl_output_spectrum_from_input_difference(schedule,
-                                                                    input_difference,
-                                                                    fixed_input,
-                                                                    active_input_word,
-                                                                    output_word,
-                                                                    spectrum,
-                                                                    spectrum_length,
-                                                                    gpu_device);
-#else
-    (void)schedule;
-    (void)input_difference;
-    (void)fixed_input;
-    (void)active_input_word;
-    (void)output_word;
-    (void)spectrum;
-    (void)spectrum_length;
-    (void)gpu_device;
-    return FWHT_ERROR_BACKEND_UNAVAILABLE;
-#endif
-}
-
-fwht_status_t rc532_exact_word_slice_cube_output_xor(
-    const rc532_exact_key_t* schedule,
-    uint32_t cube_base,
-    uint32_t cube_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    uint32_t* out_output_xor) {
-    const unsigned int cube_dimension = rc532_exact_hamming_weight(cube_mask);
-    const uint64_t cube_size = UINT64_C(1) << cube_dimension;
+fwht_status_t rc532_exact_cube_output_xor(const rc532_exact_key_t* schedule,
+                                           uint32_t cube_base,
+                                           uint32_t cube_mask,
+                                           uint32_t* out_output_xor) {
+    const uint64_t cube_size = UINT64_C(1) << rc532_exact_hamming_weight(cube_mask);
     uint32_t output_xor = 0u;
     long long cube_index;
-
-    if (out_output_xor == NULL) {
-        return FWHT_ERROR_NULL_POINTER;
-    }
-    if (!rc532_exact_schedule_valid(schedule) ||
-        !rc532_exact_word_index_supported(active_input_word) ||
-        !rc532_exact_word_index_supported(output_word) ||
-        (cube_base & cube_mask) != 0u) {
-        return FWHT_ERROR_INVALID_ARGUMENT;
-    }
-
+    if (out_output_xor == NULL) return FWHT_ERROR_NULL_POINTER;
+    if (!schedule_valid(schedule) || (cube_base & cube_mask) != 0u) return FWHT_ERROR_INVALID_ARGUMENT;
 #ifdef _OPENMP
     #pragma omp parallel for reduction(^:output_xor) schedule(static) if (cube_size >= (UINT64_C(1) << 16u))
 #endif
     for (cube_index = 0; cube_index < (long long)cube_size; ++cube_index) {
-        uint64_t compressed_index = (uint64_t)cube_index;
-        uint32_t remaining_mask = cube_mask;
-        uint32_t active_input = cube_base;
-
-        while (remaining_mask != 0u) {
-            const uint32_t free_bit = remaining_mask & (~remaining_mask + 1u);
-
-            if ((compressed_index & UINT64_C(1)) != 0u) {
-                active_input |= free_bit;
-            }
-            compressed_index >>= 1u;
-            remaining_mask &= remaining_mask - 1u;
-        }
-        output_xor ^= rc532_exact_encrypt_word_slice(schedule,
-                                                      active_input,
-                                                      fixed_input,
-                                                      active_input_word,
-                                                      output_word);
+        output_xor ^= rc532_exact_encrypt_block(schedule,
+                                                 cube_input((uint64_t)cube_index, cube_base, cube_mask));
     }
-
     *out_output_xor = output_xor;
     return FWHT_SUCCESS;
 }
 
-fwht_status_t rc532_exact_word_slice_cube_output_histogram(
-    const rc532_exact_key_t* schedule,
-    uint32_t cube_base,
-    uint32_t cube_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    double* out_histogram,
-    size_t histogram_length) {
-    const unsigned int cube_dimension = rc532_exact_hamming_weight(cube_mask);
-    const uint64_t cube_size = UINT64_C(1) << cube_dimension;
+fwht_status_t rc532_exact_cube_output_histogram(const rc532_exact_key_t* schedule,
+                                                 uint32_t cube_base,
+                                                 uint32_t cube_mask,
+                                                 double* out_histogram,
+                                                 size_t histogram_length) {
+    const uint64_t cube_size = UINT64_C(1) << rc532_exact_hamming_weight(cube_mask);
     fwht_status_t status;
     long long cube_index;
-
-    if (out_histogram == NULL) {
-        return FWHT_ERROR_NULL_POINTER;
-    }
-    status = rc532_exact_validate_analysis_request(schedule,
-                                                    active_input_word,
-                                                    output_word,
-                                                    histogram_length);
-    if (status != FWHT_SUCCESS || (cube_base & cube_mask) != 0u) {
-        return status == FWHT_SUCCESS ? FWHT_ERROR_INVALID_ARGUMENT : status;
-    }
+    if (out_histogram == NULL) return FWHT_ERROR_NULL_POINTER;
+    status = validate_analysis(schedule, histogram_length);
+    if (status != FWHT_SUCCESS) return status;
+    if ((cube_base & cube_mask) != 0u) return FWHT_ERROR_INVALID_ARGUMENT;
     memset(out_histogram, 0, histogram_length * sizeof(*out_histogram));
 #ifdef _OPENMP
     #pragma omp parallel for schedule(static) if (cube_size >= (UINT64_C(1) << 16u))
 #endif
     for (cube_index = 0; cube_index < (long long)cube_size; ++cube_index) {
-        uint64_t compressed_index = (uint64_t)cube_index;
-        uint32_t remaining_mask = cube_mask;
-        uint32_t active_input = cube_base;
-        uint32_t output;
-
-        while (remaining_mask != 0u) {
-            const uint32_t free_bit = remaining_mask & (~remaining_mask + 1u);
-
-            if ((compressed_index & UINT64_C(1)) != 0u) {
-                active_input |= free_bit;
-            }
-            compressed_index >>= 1u;
-            remaining_mask &= remaining_mask - 1u;
-        }
-        output = rc532_exact_encrypt_word_slice(schedule,
-                                                 active_input,
-                                                 fixed_input,
-                                                 active_input_word,
-                                                 output_word);
+        const uint32_t output = rc532_exact_encrypt_block(
+            schedule, cube_input((uint64_t)cube_index, cube_base, cube_mask));
 #ifdef _OPENMP
         #pragma omp atomic update
 #endif
@@ -781,67 +402,106 @@ fwht_status_t rc532_exact_word_slice_cube_output_histogram(
     return FWHT_SUCCESS;
 }
 
-fwht_status_t rc532_exact_gpu_word_slice_cube_output_xor(
-    const rc532_exact_key_t* schedule,
-    uint32_t cube_base,
-    uint32_t cube_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    uint32_t* out_output_xor,
-    int gpu_device) {
-#ifdef USE_CUDA
-    return fwht_rc532_gpu_word_slice_cube_output_xor(schedule,
-                                                      cube_base,
-                                                      cube_mask,
-                                                      fixed_input,
-                                                      active_input_word,
-                                                      output_word,
-                                                      out_output_xor,
-                                                      gpu_device);
-#else
-    (void)schedule;
-    (void)cube_base;
-    (void)cube_mask;
-    (void)fixed_input;
-    (void)active_input_word;
-    (void)output_word;
-    (void)out_output_xor;
-    (void)gpu_device;
+#ifndef USE_CUDA
+fwht_status_t rc532_exact_gpu_linear_input_spectrum_from_output_mask(const rc532_exact_key_t* schedule,
+                                                                      uint32_t output_mask,
+                                                                      double* spectrum,
+                                                                      size_t spectrum_length,
+                                                                      int gpu_device) {
+    (void)schedule; (void)output_mask; (void)spectrum; (void)spectrum_length; (void)gpu_device;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
-#endif
 }
 
-fwht_status_t rc532_exact_gpu_word_slice_cube_output_walsh(
-    const rc532_exact_key_t* schedule,
-    uint32_t cube_base,
-    uint32_t cube_mask,
-    uint32_t fixed_input,
-    unsigned int active_input_word,
-    unsigned int output_word,
-    double* out_walsh,
-    size_t walsh_length,
-    int gpu_device) {
-#ifdef USE_CUDA
-    return fwht_rc532_gpu_word_slice_cube_output_walsh(schedule,
-                                                        cube_base,
-                                                        cube_mask,
-                                                        fixed_input,
-                                                        active_input_word,
-                                                        output_word,
-                                                        out_walsh,
-                                                        walsh_length,
-                                                        gpu_device);
-#else
-    (void)schedule;
-    (void)cube_base;
-    (void)cube_mask;
-    (void)fixed_input;
-    (void)active_input_word;
-    (void)output_word;
-    (void)out_walsh;
-    (void)walsh_length;
-    (void)gpu_device;
+fwht_status_t rc532_exact_gpu_linear_output_spectrum_from_input_mask(const rc532_exact_key_t* schedule,
+                                                                      uint32_t input_mask,
+                                                                      double* spectrum,
+                                                                      size_t spectrum_length,
+                                                                      int gpu_device) {
+    (void)schedule; (void)input_mask; (void)spectrum; (void)spectrum_length; (void)gpu_device;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
-#endif
 }
+
+fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(const rc532_exact_key_t* schedule,
+                                                                        uint32_t input_difference,
+                                                                        double* spectrum,
+                                                                        size_t spectrum_length,
+                                                                        int gpu_device) {
+    (void)schedule; (void)input_difference; (void)spectrum; (void)spectrum_length; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t rc532_exact_gpu_cube_output_xor(const rc532_exact_key_t* schedule,
+                                               uint32_t cube_base,
+                                               uint32_t cube_mask,
+                                               uint32_t* out_output_xor,
+                                               int gpu_device) {
+    (void)schedule; (void)cube_base; (void)cube_mask; (void)out_output_xor; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t rc532_exact_gpu_cube_output_walsh(const rc532_exact_key_t* schedule,
+                                                 uint32_t cube_base,
+                                                 uint32_t cube_mask,
+                                                 double* out_walsh,
+                                                 size_t walsh_length,
+                                                 int gpu_device) {
+    (void)schedule; (void)cube_base; (void)cube_mask; (void)out_walsh; (void)walsh_length; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+#else
+extern fwht_status_t fwht_rc532_gpu_linear_input_spectrum_from_output_mask(
+    const rc532_exact_key_t*, uint32_t, double*, size_t, int);
+extern fwht_status_t fwht_rc532_gpu_linear_output_spectrum_from_input_mask(
+    const rc532_exact_key_t*, uint32_t, double*, size_t, int);
+extern fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
+    const rc532_exact_key_t*, uint32_t, double*, size_t, int);
+extern fwht_status_t fwht_rc532_gpu_cube_output_xor(
+    const rc532_exact_key_t*, uint32_t, uint32_t, uint32_t*, int);
+extern fwht_status_t fwht_rc532_gpu_cube_output_walsh(
+    const rc532_exact_key_t*, uint32_t, uint32_t, double*, size_t, int);
+
+fwht_status_t rc532_exact_gpu_linear_input_spectrum_from_output_mask(const rc532_exact_key_t* schedule,
+                                                                      uint32_t output_mask,
+                                                                      double* spectrum,
+                                                                      size_t spectrum_length,
+                                                                      int gpu_device) {
+    return fwht_rc532_gpu_linear_input_spectrum_from_output_mask(schedule, output_mask, spectrum,
+                                                                  spectrum_length, gpu_device);
+}
+
+fwht_status_t rc532_exact_gpu_linear_output_spectrum_from_input_mask(const rc532_exact_key_t* schedule,
+                                                                      uint32_t input_mask,
+                                                                      double* spectrum,
+                                                                      size_t spectrum_length,
+                                                                      int gpu_device) {
+    return fwht_rc532_gpu_linear_output_spectrum_from_input_mask(schedule, input_mask, spectrum,
+                                                                  spectrum_length, gpu_device);
+}
+
+fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(const rc532_exact_key_t* schedule,
+                                                                        uint32_t input_difference,
+                                                                        double* spectrum,
+                                                                        size_t spectrum_length,
+                                                                        int gpu_device) {
+    return fwht_rc532_gpu_dl_output_spectrum_from_input_difference(schedule, input_difference, spectrum,
+                                                                    spectrum_length, gpu_device);
+}
+
+fwht_status_t rc532_exact_gpu_cube_output_xor(const rc532_exact_key_t* schedule,
+                                               uint32_t cube_base,
+                                               uint32_t cube_mask,
+                                               uint32_t* out_output_xor,
+                                               int gpu_device) {
+    return fwht_rc532_gpu_cube_output_xor(schedule, cube_base, cube_mask, out_output_xor, gpu_device);
+}
+
+fwht_status_t rc532_exact_gpu_cube_output_walsh(const rc532_exact_key_t* schedule,
+                                                 uint32_t cube_base,
+                                                 uint32_t cube_mask,
+                                                 double* out_walsh,
+                                                 size_t walsh_length,
+                                                 int gpu_device) {
+    return fwht_rc532_gpu_cube_output_walsh(schedule, cube_base, cube_mask, out_walsh,
+                                             walsh_length, gpu_device);
+}
+#endif

@@ -43,10 +43,10 @@ int main(void) {
             fputs("RC5 cube-mask sweep accepted an incompatible fixed cube configuration\n", stderr);
             return 1;
         }
-        for (inactive_bit = 0u; inactive_bit < RC532_EXACT_WORD_BITS; ++inactive_bit) {
+        for (inactive_bit = 0u; inactive_bit < RC532_EXACT_BLOCK_BITS; ++inactive_bit) {
             const uint32_t cube_mask = rc532_integral_sweep_cube_mask(inactive_bit);
 
-            if (rc532_exact_hamming_weight(cube_mask) != RC532_EXACT_WORD_BITS - 1u ||
+            if (rc532_exact_hamming_weight(cube_mask) != RC532_EXACT_BLOCK_BITS - 1u ||
                 cube_mask != (UINT32_MAX ^ (UINT32_C(1) << inactive_bit))) {
                 fputs("RC5 cube-mask sweep did not enumerate the 32 one-inactive-bit masks\n", stderr);
                 return 1;
@@ -64,7 +64,6 @@ int main(void) {
         char* argv[] = {
             "rc532_integral", "--total-rounds", "12", "--offset", "4", "--rounds", "3",
             "--num-keys", "2", "--seed", "0x1234", "--cube-mask", "0xf",
-            "--fixed-input", "0x89abcdef", "--active-input-word", "1", "--output-word", "0",
             "--backend", "cpu", "--report-output", "report.txt"
         };
 
@@ -72,8 +71,7 @@ int main(void) {
             options.total_rounds != 12u || options.offset != 4u || options.rounds != 3u ||
             !options.key_count_is_set || options.key_count != 2u ||
             options.seed != UINT64_C(0x1234) || options.cube_mask != UINT32_C(0xf) ||
-            options.fixed_input != UINT32_C(0x89abcdef) || options.active_input_word != 1u ||
-            options.output_word != 0u || options.backend != FWHT_BACKEND_CPU ||
+            options.backend != FWHT_BACKEND_CPU ||
             !rc532_exact_init_key(&schedule, options.key, options.total_rounds) ||
             !rc532_exact_set_round_window(&schedule, options.offset, options.rounds)) {
             fputs("RC5 integral option parsing mismatch\n", stderr);
@@ -97,6 +95,6 @@ int main(void) {
             return 1;
         }
     }
-    puts("RC5-32 integral adapter self-test passed.");
+    puts("RC5-16 integral adapter self-test passed.");
     return 0;
 }

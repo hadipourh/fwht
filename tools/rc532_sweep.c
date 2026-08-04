@@ -23,9 +23,6 @@ typedef struct {
     unsigned int total_rounds;
     unsigned int offset;
     unsigned int rounds;
-    uint32_t fixed_input;
-    unsigned int active_input_word;
-    unsigned int output_word;
     size_t key_count;
     size_t top_k;
     size_t v2_top_k;
@@ -158,14 +155,6 @@ static int rc532_sweep_parse_options(int argc,
         } else if (strcmp(argument, "--seed") == 0) {
             if (!speck32_sweep_parse_u64_hex(argv[index], &options->seed)) return -1;
             options->seed_is_set = true;
-        } else if (strcmp(argument, "--fixed-input") == 0) {
-            if (!rc532_sweep_parse_u32(argv[index], &options->fixed_input)) return -1;
-        } else if (strcmp(argument, "--active-input-word") == 0) {
-            if (!rc532_sweep_parse_rounds(argv[index], &options->active_input_word) ||
-                !rc532_exact_word_index_supported(options->active_input_word)) return -1;
-        } else if (strcmp(argument, "--output-word") == 0) {
-            if (!rc532_sweep_parse_rounds(argv[index], &options->output_word) ||
-                !rc532_exact_word_index_supported(options->output_word)) return -1;
         } else if (strcmp(argument, "--fixed-side") == 0 && kind == RC532_SWEEP_LINEAR) {
             if (strcmp(argv[index], "input") == 0) options->fixed_input_side = true;
             else if (strcmp(argv[index], "output") == 0) options->fixed_input_side = false;
@@ -234,11 +223,11 @@ static int rc532_sweep_parse_options(int argc,
 
 static void rc532_sweep_print_usage(const char* program, rc532_sweep_kind_t kind) {
     fprintf(stderr,
-            "Usage: %s [--total-rounds <n>] [--offset <n>] [--rounds <n>] \\\n+"
-            "       (--key <hex128> | --num-keys <n> [--seed <u64>]) \\\n+"
+            "Usage: %s [--total-rounds <n>] [--offset <n>] [--rounds <n>] \\\n"
+            "       (--key <hex128> | --num-keys <n> [--seed <u64>]) \\\n"
             "       [--csv-output <path> | --zc-csv-output <path> | --v2-csv-output <path>] [options]\n"
             "\n"
-            "Exact RC5-32 word-slice %s selector discovery.\n"
+            "Exact RC5-16/r/16 32-bit-block %s selector discovery.\n"
             "\n"
             "Options:\n"
             "  --total-rounds <n>     Expanded RC5 round count (default: 12).\n"
@@ -247,9 +236,6 @@ static void rc532_sweep_print_usage(const char* program, rc532_sweep_kind_t kind
             "  --key <hex128>         One 128-bit RC5 key, in byte order as written.\n"
             "  --num-keys <n>         Deterministically sample n master keys.\n"
             "  --seed <u64>           Seed for sampled keys; random when omitted.\n"
-            "  --fixed-input <hex32>  Inactive plaintext-word value (default: 0).\n"
-            "  --active-input-word 0|1  Vary this plaintext word (default: 0).\n"
-            "  --output-word 0|1      Analyze this ciphertext word (default: 0).\n"
             "  --fixed-side <side>    input or output (linear only).\n"
             "  --selector-weight <w>  1 or 1-2 (default: 1-2).\n"
             "  --csv-output <path>    Write ranking CSV.\n"
@@ -262,7 +248,7 @@ static void rc532_sweep_print_usage(const char* program, rc532_sweep_kind_t kind
             "  --threads <n>          OpenMP worker count (default: runtime).\n"
             "  --gpu-device <n>       CUDA device index (default: 0).\n"
             "  --discovery-mode <m>   rms or stable (default: rms).\n"
-            "  --codebook             Materialize a 16 GiB RC5 word-slice codebook per key.\n"
+            "  --codebook             Materialize a 16 GiB full-block codebook per key.\n"
             "  --force                Required to execute the 2^32 spectra.\n"
             "  --unsafe-memory        Override detected-RAM guard.\n"
             "  --dry-run              Print the plan without allocating spectra.\n"
@@ -308,14 +294,14 @@ static size_t rc532_sweep_enumerate_selectors(unsigned int max_weight,
     size_t count = 0u;
     unsigned int bit;
 
-    for (bit = 0u; bit < RC532_EXACT_WORD_BITS; ++bit) {
+    for (bit = 0u; bit < RC532_EXACT_BLOCK_BITS; ++bit) {
         out_values[count++] = UINT32_C(1) << bit;
     }
     if (max_weight == 1u) return count;
-    for (bit = 0u; bit < RC532_EXACT_WORD_BITS; ++bit) {
+    for (bit = 0u; bit < RC532_EXACT_BLOCK_BITS; ++bit) {
         unsigned int paired_bit;
 
-        for (paired_bit = bit + 1u; paired_bit < RC532_EXACT_WORD_BITS; ++paired_bit) {
+        for (paired_bit = bit + 1u; paired_bit < RC532_EXACT_BLOCK_BITS; ++paired_bit) {
             out_values[count++] = (UINT32_C(1) << bit) | (UINT32_C(1) << paired_bit);
         }
     }
@@ -325,7 +311,7 @@ static size_t rc532_sweep_enumerate_selectors(unsigned int max_weight,
 static void rc532_sweep_write_header(FILE* output,
                                      rc532_sweep_kind_t kind,
                                      bool stable) {
-    fputs("total_rounds,offset,rounds,key_mode,key_hex,num_keys,seed_hex,active_input_word,fixed_input_hex,output_word,",
+    fputs("total_rounds,offset,rounds,key_mode,key_hex,num_keys,seed_hex,",
           output);
     if (stable) fputs("discovery_mode,discovery_key_count,", output);
     if (kind == RC532_SWEEP_LINEAR) {
@@ -352,18 +338,15 @@ static void rc532_sweep_write_metadata_prefix(FILE* output,
         snprintf(key_count, sizeof(key_count), "%zu", options->key_count);
         snprintf(seed_hex, sizeof(seed_hex), "0x%016" PRIx64, options->seed);
     }
-    fprintf(output,
-            "%u,%u,%u,%s,%s,%s,%s,%u,0x%08" PRIx32 ",%u,",
+        fprintf(output,
+            "%u,%u,%u,%s,%s,%s,%s,",
             options->total_rounds,
             options->offset,
             options->rounds,
             options->key_count_is_set ? "random_keys" : "single_key",
             key_hex,
             key_count,
-            seed_hex,
-            options->active_input_word,
-            options->fixed_input,
-            options->output_word);
+            seed_hex);
     if (stable) fprintf(output, "stable,%zu,", options->key_count);
 }
 
@@ -436,7 +419,7 @@ static void rc532_sweep_write_aux_header(FILE* output,
                                          rc532_sweep_kind_t kind,
                                          bool stable,
                                          bool v2) {
-    fputs("total_rounds,offset,rounds,key_mode,key_hex,num_keys,seed_hex,active_input_word,fixed_input_hex,output_word,",
+    fputs("total_rounds,offset,rounds,key_mode,key_hex,num_keys,seed_hex,",
           output);
     if (stable) fputs("discovery_mode,discovery_key_count,", output);
     if (kind == RC532_SWEEP_LINEAR) {
@@ -592,16 +575,10 @@ static void rc532_sweep_accumulate_stable(float* mean_abs,
     }
 }
 
-static fwht_status_t rc532_sweep_build_codebook(const rc532_sweep_options_t* options,
-                                                 const rc532_exact_key_t* schedule,
+static fwht_status_t rc532_sweep_build_codebook(const rc532_exact_key_t* schedule,
                                                  uint32_t* codebook,
                                                  size_t codebook_length) {
-    return rc532_exact_build_word_slice_codebook(schedule,
-                                                  options->fixed_input,
-                                                  options->active_input_word,
-                                                  options->output_word,
-                                                  codebook,
-                                                  codebook_length);
+    return rc532_exact_build_codebook(schedule, codebook, codebook_length);
 }
 
 static fwht_status_t rc532_sweep_fill_spectrum(const rc532_sweep_options_t* options,
@@ -616,28 +593,22 @@ static fwht_status_t rc532_sweep_fill_spectrum(const rc532_sweep_options_t* opti
         if (kind == RC532_SWEEP_LINEAR) {
             return options->fixed_input_side
                 ? rc532_exact_gpu_linear_output_spectrum_from_input_mask(
-                    schedule, selector, options->fixed_input, options->active_input_word,
-                    options->output_word, spectrum, spectrum_length, options->gpu_device)
+                    schedule, selector, spectrum, spectrum_length, options->gpu_device)
                 : rc532_exact_gpu_linear_input_spectrum_from_output_mask(
-                    schedule, selector, options->fixed_input, options->active_input_word,
-                    options->output_word, spectrum, spectrum_length, options->gpu_device);
+                    schedule, selector, spectrum, spectrum_length, options->gpu_device);
         }
         return rc532_exact_gpu_dl_output_spectrum_from_input_difference(
-            schedule, selector, options->fixed_input, options->active_input_word,
-            options->output_word, spectrum, spectrum_length, options->gpu_device);
+            schedule, selector, spectrum, spectrum_length, options->gpu_device);
     }
     if (kind == RC532_SWEEP_LINEAR) {
         return options->fixed_input_side
             ? rc532_exact_linear_output_spectrum_from_input_mask(
-                schedule, selector, options->fixed_input, options->active_input_word,
-                options->output_word, codebook, context, spectrum, spectrum_length)
+                schedule, selector, codebook, context, spectrum, spectrum_length)
             : rc532_exact_linear_input_spectrum_from_output_mask(
-                schedule, selector, options->fixed_input, options->active_input_word,
-                options->output_word, codebook, context, spectrum, spectrum_length);
+                schedule, selector, codebook, context, spectrum, spectrum_length);
     }
     return rc532_exact_dl_output_spectrum_from_input_difference(
-        schedule, selector, options->fixed_input, options->active_input_word,
-        options->output_word, codebook, context, spectrum, spectrum_length);
+        schedule, selector, codebook, context, spectrum, spectrum_length);
 }
 
 static int rc532_sweep_size_multiply(size_t left, size_t right, size_t* out_value) {
@@ -652,12 +623,10 @@ static void rc532_sweep_print_plan(const rc532_sweep_options_t* options,
                                    size_t total_bytes,
                                    size_t selector_bytes,
                                    size_t codebook_bytes) {
-    printf("RC5-32 exact word-slice %s sweep\n",
+    printf("RC5-16/r/16 exact 32-bit-block %s sweep\n",
            kind == RC532_SWEEP_LINEAR ? "linear" : "differential-linear");
     printf("  total rounds: %u\n  offset/window: %u/%u\n",
            options->total_rounds, options->offset, options->rounds);
-    printf("  active input/output word: %u/%u\n  fixed input: 0x%08" PRIx32 "\n",
-           options->active_input_word, options->output_word, options->fixed_input);
     if (kind == RC532_SWEEP_LINEAR) {
         printf("  fixed side: %s\n", options->fixed_input_side ? "input" : "output");
     }
@@ -875,7 +844,7 @@ int main(int argc, char** argv) {
                 goto cleanup;
             }
             if (options.use_codebook &&
-                rc532_sweep_build_codebook(&options, &schedule, codebook, spectrum_length) != FWHT_SUCCESS) {
+                rc532_sweep_build_codebook(&schedule, codebook, spectrum_length) != FWHT_SUCCESS) {
                 fputs("RC5-32 codebook construction failed.\n", stderr);
                 goto cleanup;
             }

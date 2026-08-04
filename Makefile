@@ -664,47 +664,47 @@ test-katan32-integral: directories lib
 	@$(KATAN32_INTEGRAL_TEST_BIN)
 
 test-rc532: directories lib
-	@echo "Building RC5-32 exact self-test..."
+	@echo "Building RC5-16 (32-bit block) exact self-test..."
 	$(CC) $(CFLAGS) $(RC532_TEST_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
-	@echo "Running RC5-32 exact self-test..."
+	@echo "Running RC5-16 (32-bit block) exact self-test..."
 	@$(RC532_TEST_BIN)
 
 test-rc532-sweep-csv: directories lib
-	@echo "Building RC5-32 sweep CSV self-test..."
+	@echo "Building RC5-16 (32-bit block) sweep CSV self-test..."
 	$(CC) $(CFLAGS) -Wno-unused-function $(RC532_SWEEP_CSV_TEST_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
-	@echo "Running RC5-32 sweep CSV self-test..."
+	@echo "Running RC5-16 (32-bit block) sweep CSV self-test..."
 	@$(RC532_SWEEP_CSV_TEST_BIN)
 
 test-rc532-integral: directories lib
-	@echo "Building RC5-32 integral adapter self-test..."
+	@echo "Building RC5-16 (32-bit block) integral adapter self-test..."
 	$(CC) $(CFLAGS) -Wno-unused-function $(RC532_INTEGRAL_TEST_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_INTEGRAL_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
-	@echo "Running RC5-32 integral adapter self-test..."
+	@echo "Running RC5-16 (32-bit block) integral adapter self-test..."
 	@$(RC532_INTEGRAL_TEST_BIN)
 
 rc532-linear: directories lib
-	@echo "Building RC5-32 exact linear-analysis tool..."
+	@echo "Building RC5-16 (32-bit block) exact linear-analysis tool..."
 	$(CC) $(CFLAGS) $(RC532_LINEAR_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(RC532_LINEAR_BIN) --help"
 	@$(MAKE) rc532-linear-sweep NO_CUDA=$(NO_CUDA)
 
 rc532-linear-sweep: directories lib
-	@echo "Building RC5-32 linear sweep backend..."
+	@echo "Building RC5-16 (32-bit block) linear sweep backend..."
 	$(CC) $(CFLAGS) -Wno-unused-function $(RC532_SWEEP_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(RC532_LINEAR_SWEEP_BIN) --help"
 
 rc532-dl: directories lib
-	@echo "Building RC5-32 exact differential-linear tool..."
+	@echo "Building RC5-16 (32-bit block) exact differential-linear tool..."
 	$(CC) $(CFLAGS) $(RC532_DL_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(RC532_DL_BIN) --help"
 	@$(MAKE) rc532-dl-sweep NO_CUDA=$(NO_CUDA)
 
 rc532-dl-sweep: directories lib
-	@echo "Building RC5-32 differential-linear sweep backend..."
+	@echo "Building RC5-16 (32-bit block) differential-linear sweep backend..."
 	$(CC) $(CFLAGS) -Wno-unused-function $(RC532_SWEEP_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(RC532_DL_SWEEP_BIN) --help"
 
 rc532-integral: directories lib
-	@echo "Building RC5-32 exact integral-analysis tool..."
+	@echo "Building RC5-16 (32-bit block) exact integral-analysis tool..."
 	$(CC) $(CFLAGS) $(RC532_INTEGRAL_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(RC532_INTEGRAL_BIN) --help"
 
@@ -1127,14 +1127,14 @@ help:
 	@echo "  katan32-linear-sweep - Build the KATAN32 shared-process linear sweep backend"
 	@echo "  katan32-dl-sweep - Build the KATAN32 shared-process differential-linear sweep backend"
 	@echo "  katan32-integral - Build the KATAN32 exact cube/integral tool"
-	@echo "  test-rc532 - Build and run the RC5-32 exact self-test"
-	@echo "  test-rc532-sweep-csv - Build and run the RC5-32 sweep CSV self-test"
-	@echo "  test-rc532-integral - Build and run the RC5-32 integral adapter self-test"
-	@echo "  rc532-linear - Build the RC5-32 exact word-slice linear-analysis tool"
-	@echo "  rc532-linear-sweep - Build the RC5-32 word-slice linear selector sweep"
-	@echo "  rc532-dl - Build the RC5-32 exact word-slice differential-linear tool"
-	@echo "  rc532-dl-sweep - Build the RC5-32 word-slice differential-linear selector sweep"
-	@echo "  rc532-integral - Build the RC5-32 exact word-slice integral-analysis tool"
+	@echo "  test-rc532 - Build and run the RC5-16 (32-bit block) exact self-test"
+	@echo "  test-rc532-sweep-csv - Build and run the RC5-16 (32-bit block) sweep CSV self-test"
+	@echo "  test-rc532-integral - Build and run the RC5-16 (32-bit block) integral adapter self-test"
+	@echo "  rc532-linear - Build the RC5-16 (32-bit block) exact linear-analysis tool"
+	@echo "  rc532-linear-sweep - Build the RC5-16 (32-bit block) linear selector sweep"
+	@echo "  rc532-dl - Build the RC5-16 (32-bit block) exact differential-linear tool"
+	@echo "  rc532-dl-sweep - Build the RC5-16 (32-bit block) differential-linear selector sweep"
+	@echo "  rc532-integral - Build the RC5-16 (32-bit block) exact integral-analysis tool"
 	@echo "  test-simon32 - Build and run the Simon32 exact self-test"
 	@echo "  test-simon32-boomerang-linear-sweep - Build and run the Simon32 boomerang-linear sweep self-test"
 	@echo "  simon32-linear - Build the Simon32 exact linear-analysis tool"

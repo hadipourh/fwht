@@ -14,10 +14,9 @@ Each target README remains the authority for its block layout, key encoding, rou
 - [KATAN32](katan/README.md): linear, differential-linear, pinned-pair, and integral tools.
 - [KeeLoq](keeloq/README.md): linear, differential-linear, and integral tools.
 - [BEANIE](beanie/README.md): linear, differential-linear, and integral tools.
-- [RC5-32](rc5/README.md): exact 32-bit word-slice analysis of the 64-bit cipher.
+- [RC5-16](rc5/README.md): exact full-block analysis of RC5 with 16-bit words and 32-bit blocks.
 
-The RC5-32 tools analyze one active 32-bit plaintext and ciphertext word while fixing the companion word.
-Their results do not claim a full 64-bit block-codebook analysis.
+The legacy `rc532_*` command names implement RC5-16/r/16: both 16-bit words are packed into a complete 32-bit block, so its linear, differential-linear, and integral results cover the full block-codebook domain.
 
 ## Analysis Contract
 

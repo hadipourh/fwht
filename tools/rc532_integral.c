@@ -18,9 +18,6 @@ typedef struct {
     unsigned int rounds;
     uint32_t cube_base;
     uint32_t cube_mask;
-    uint32_t fixed_input;
-    unsigned int active_input_word;
-    unsigned int output_word;
     size_t key_count;
     size_t v2_top_k;
     const char* v2_csv_output_path;
@@ -48,7 +45,7 @@ typedef struct {
 typedef struct {
     uint32_t expected_output_xor;
     uint32_t first_different_output_xor;
-    uint32_t difference_pivots[RC532_EXACT_WORD_BITS];
+    uint32_t difference_pivots[RC532_EXACT_BLOCK_BITS];
     size_t first_different_key_index;
     size_t difference_rank;
     bool has_expected_output_xor;
@@ -60,22 +57,18 @@ static void print_usage(const char* program) {
             "Usage: %s (--key <hex128> | --num-keys <n> --seed <u64>) \\\n"
             "            (--cube-mask <hex32> | --cube-mask-sweep) [options]\n"
             "\n"
-            "Exact RC5-32 word-slice integral analysis. The selected plaintext word ranges over\n"
-            "cube_base OR subset(cube_mask); the other word is fixed and one output word is used.\n"
+            "Exact RC5-16/r/16 integral analysis over full 32-bit plaintext and ciphertext blocks.\n"
             "\n"
             "Options:\n"
             "  --key <hex128>              16 RC5 key bytes (32 hexadecimal digits, byte order as written).\n"
             "  --num-keys <n>              Evaluate n deterministic sampled 128-bit keys.\n"
             "  --seed <u64>                SplitMix64 seed required with --num-keys.\n"
-            "  --total-rounds <n>          Expanded RC5-32 round count (default: 12).\n"
+            "  --total-rounds <n>          Expanded RC5-16 round count (default: 12).\n"
             "  --offset <n>                First conventional round; zero includes initial whitening (default: 0).\n"
             "  --rounds <n>                Window length; default is through the final expanded round.\n"
-            "  --cube-mask <hex32>         Free coordinates in the active plaintext word.\n"
+            "  --cube-mask <hex32>         Free coordinates in the 32-bit plaintext block.\n"
             "  --cube-mask-sweep           Evaluate 32 cubes with exactly one inactive input bit.\n"
-            "  --cube-base <hex32>         Fixed active-word coordinates (default: 0).\n"
-            "  --fixed-input <hex32>       Value of the inactive plaintext word (default: 0).\n"
-            "  --active-input-word 0|1     Plaintext word containing the cube (default: 0).\n"
-            "  --output-word 0|1           Ciphertext word used for the analysis (default: 0).\n"
+            "  --cube-base <hex32>         Fixed plaintext-block coordinates (default: 0).\n"
             "  --backend <name>            auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>               OpenMP thread count (default: 0 = runtime default).\n"
             "  --gpu-device <n>            CUDA device index (default: 0).\n"
@@ -87,7 +80,7 @@ static void print_usage(const char* program) {
             "  --force                     Required for cubes of dimension >= 27 and all-component v2.\n"
             "  --help                      Show this message.\n"
             "\n"
-            "The basic result is XOR_{x in cube} E(x). For --all-component-v2, W_a is the\n"
+            "The basic result is XOR_{x in cube} E(x) over full 32-bit blocks. For --all-component-v2, W_a is the\n"
             "histogram Walsh coefficient and ones(a) = (|cube|-W_a)/2; zero one-counts are\n"
             "shown as v2=infinity. Multi-key mode reports whether the output XOR is constant\n"
             "across the sampled keys. For offset > 0, the cube states enter immediately before\n"
@@ -309,22 +302,9 @@ static int parse_options(int argc, char** argv, rc532_integral_options_t* option
             options->cube_mask_sweep = true;
             continue;
         }
-        if (strcmp(argument, "--cube-base") == 0 || strcmp(argument, "--fixed-input") == 0) {
-            uint32_t* value = strcmp(argument, "--cube-base") == 0
-                ? &options->cube_base : &options->fixed_input;
-
-            if (++index >= argc || !parse_u32(argv[index], value)) {
+        if (strcmp(argument, "--cube-base") == 0) {
+            if (++index >= argc || !parse_u32(argv[index], &options->cube_base)) {
                 fprintf(stderr, "Error: %s expects a 32-bit hexadecimal value.\n", argument);
-                return -1;
-            }
-            continue;
-        }
-        if (strcmp(argument, "--active-input-word") == 0 || strcmp(argument, "--output-word") == 0) {
-            unsigned int* word = strcmp(argument, "--active-input-word") == 0
-                ? &options->active_input_word : &options->output_word;
-
-            if (++index >= argc || !parse_unsigned(argv[index], word) || !rc532_exact_word_index_supported(*word)) {
-                fputs("Error: word indices must be 0 or 1.\n", stderr);
                 return -1;
             }
             continue;
@@ -458,16 +438,13 @@ static void print_plan(const rc532_integral_options_t* options) {
     const unsigned int cube_dimension = rc532_exact_hamming_weight(options->cube_mask);
     const uint64_t cube_size = UINT64_C(1) << cube_dimension;
 
-    printf("RC5-32 exact word-slice integral analysis\n");
+    printf("RC5-16/r/16 exact 32-bit-block integral analysis\n");
     printf("  total rounds: %u\n", options->total_rounds);
     printf("  offset/window: %u/%u\n", options->offset, options->rounds);
-    printf("  active input word: %u\n", options->active_input_word);
-    printf("  fixed input: 0x%08" PRIx32 "\n", options->fixed_input);
     printf("  cube base/mask: 0x%08" PRIx32 "/0x%08" PRIx32 "\n",
            options->cube_base,
            options->cube_mask);
     printf("  cube dimension/size: %u/%" PRIu64 "\n", cube_dimension, cube_size);
-    printf("  output word: %u\n", options->output_word);
     printf("  backend: %s\n", fwht_backend_name(options->backend));
     if (options->key_is_set) {
         puts("  keys: one explicit key");
@@ -495,12 +472,12 @@ static unsigned int parity_u32(uint32_t value) {
 #endif
 }
 
-static void insert_difference_row(uint32_t pivots[RC532_EXACT_WORD_BITS],
+static void insert_difference_row(uint32_t pivots[RC532_EXACT_BLOCK_BITS],
                                   size_t* rank,
                                   uint32_t row) {
     unsigned int column;
 
-    for (column = RC532_EXACT_WORD_BITS; column > 0u && row != 0u; --column) {
+    for (column = RC532_EXACT_BLOCK_BITS; column > 0u && row != 0u; --column) {
         const unsigned int pivot_column = column - 1u;
 
         if ((row & (UINT32_C(1) << pivot_column)) == 0u) {
@@ -517,12 +494,12 @@ static void insert_difference_row(uint32_t pivots[RC532_EXACT_WORD_BITS],
 }
 
 static size_t constant_parity_kernel_basis(
-    const uint32_t pivots[RC532_EXACT_WORD_BITS],
-    uint32_t basis[RC532_EXACT_WORD_BITS]) {
+    const uint32_t pivots[RC532_EXACT_BLOCK_BITS],
+    uint32_t basis[RC532_EXACT_BLOCK_BITS]) {
     size_t basis_count = 0u;
     unsigned int column;
 
-    for (column = 0u; column < RC532_EXACT_WORD_BITS; ++column) {
+    for (column = 0u; column < RC532_EXACT_BLOCK_BITS; ++column) {
         uint32_t vector;
         unsigned int pivot_column;
 
@@ -530,7 +507,7 @@ static size_t constant_parity_kernel_basis(
             continue;
         }
         vector = UINT32_C(1) << column;
-        for (pivot_column = 0u; pivot_column < RC532_EXACT_WORD_BITS; ++pivot_column) {
+        for (pivot_column = 0u; pivot_column < RC532_EXACT_BLOCK_BITS; ++pivot_column) {
             if (pivots[pivot_column] != 0u &&
                 parity_u32(pivots[pivot_column] & vector) != 0u) {
                 vector |= UINT32_C(1) << pivot_column;
@@ -569,7 +546,7 @@ static void write_constant_sum_results(
     const uint32_t* output_xors,
     size_t key_count,
     const rc532_integral_constant_sum_t* constant_sum,
-    const uint32_t constant_parity_basis[RC532_EXACT_WORD_BITS],
+    const uint32_t constant_parity_basis[RC532_EXACT_BLOCK_BITS],
     size_t constant_parity_basis_count) {
     size_t key_index;
 
@@ -614,23 +591,20 @@ static int write_report(const char* output_path,
                         const uint32_t* output_xors,
                         size_t key_count,
                         const rc532_integral_constant_sum_t* constant_sum,
-                        const uint32_t constant_parity_basis[RC532_EXACT_WORD_BITS],
+                        const uint32_t constant_parity_basis[RC532_EXACT_BLOCK_BITS],
                         size_t constant_parity_basis_count) {
     FILE* output = fopen(output_path, "w");
 
     if (output == NULL) {
         return 0;
     }
-    fputs("RC5-32 exact word-slice integral results\n", output);
+    fputs("RC5-16/r/16 exact 32-bit-block integral results\n", output);
     fprintf(output, "total rounds: %u\n", options->total_rounds);
     fprintf(output, "offset/window: %u/%u\n", options->offset, options->rounds);
     fprintf(output, "cube base/mask: 0x%08" PRIx32 "/0x%08" PRIx32 "\n",
             options->cube_base,
             options->cube_mask);
     fprintf(output, "cube dimension: %u\n", cube_dimension);
-    fprintf(output, "active input/output word: %u/%u\n",
-            options->active_input_word,
-            options->output_word);
     if (options->key_is_set) {
         fputs("keys: one explicit key\n", output);
     } else {
@@ -778,7 +752,7 @@ int main(int argc, char** argv);
 static int rc532_integral_run_cube_mask_sweep(int argc, char** argv) {
     unsigned int inactive_bit;
 
-    for (inactive_bit = 0u; inactive_bit < RC532_EXACT_WORD_BITS; ++inactive_bit) {
+    for (inactive_bit = 0u; inactive_bit < RC532_EXACT_BLOCK_BITS; ++inactive_bit) {
         char cube_mask_text[11];
         char** sweep_argv = (char**)malloc(((size_t)argc + 2u) * sizeof(*sweep_argv));
         char** output_paths = (char**)calloc((size_t)argc, sizeof(*output_paths));
@@ -859,7 +833,7 @@ int main(int argc, char** argv) {
     uint64_t random_state;
     uint32_t output_xor;
     uint32_t* output_xors = NULL;
-    uint32_t constant_parity_basis[RC532_EXACT_WORD_BITS];
+    uint32_t constant_parity_basis[RC532_EXACT_BLOCK_BITS];
     rc532_integral_constant_sum_t constant_sum;
     size_t key_count;
     size_t key_index;
@@ -909,21 +883,15 @@ int main(int argc, char** argv) {
             return EXIT_FAILURE;
         }
         status = options.backend == FWHT_BACKEND_GPU
-            ? rc532_exact_gpu_word_slice_cube_output_xor(&schedule,
-                                                          options.cube_base,
-                                                          options.cube_mask,
-                                                          options.fixed_input,
-                                                          options.active_input_word,
-                                                          options.output_word,
-                                                          &output_xor,
-                                                          options.gpu_device)
-            : rc532_exact_word_slice_cube_output_xor(&schedule,
-                                                      options.cube_base,
-                                                      options.cube_mask,
-                                                      options.fixed_input,
-                                                      options.active_input_word,
-                                                      options.output_word,
-                                                      &output_xor);
+            ? rc532_exact_gpu_cube_output_xor(&schedule,
+                                               options.cube_base,
+                                               options.cube_mask,
+                                               &output_xor,
+                                               options.gpu_device)
+            : rc532_exact_cube_output_xor(&schedule,
+                                           options.cube_base,
+                                           options.cube_mask,
+                                           &output_xor);
         if (status != FWHT_SUCCESS) {
             fprintf(stderr, "Error: RC5-32 cube output XOR failed: %s.\n", fwht_error_string(status));
             free(output_xors);
@@ -965,15 +933,12 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
     if (options.backend == FWHT_BACKEND_GPU) {
-        status = rc532_exact_gpu_word_slice_cube_output_walsh(&schedule,
-                                                               options.cube_base,
-                                                               options.cube_mask,
-                                                               options.fixed_input,
-                                                               options.active_input_word,
-                                                               options.output_word,
-                                                               walsh,
-                                                               domain_size,
-                                                               options.gpu_device);
+        status = rc532_exact_gpu_cube_output_walsh(&schedule,
+                                options.cube_base,
+                                options.cube_mask,
+                                walsh,
+                                domain_size,
+                                options.gpu_device);
     } else {
         config = fwht_default_config();
         config.backend = options.backend;
@@ -985,14 +950,11 @@ int main(int argc, char** argv) {
             free(output_xors);
             return EXIT_FAILURE;
         }
-        status = rc532_exact_word_slice_cube_output_histogram(&schedule,
-                                                               options.cube_base,
-                                                               options.cube_mask,
-                                                               options.fixed_input,
-                                                               options.active_input_word,
-                                                               options.output_word,
-                                                               walsh,
-                                                               domain_size);
+        status = rc532_exact_cube_output_histogram(&schedule,
+                                options.cube_base,
+                                options.cube_mask,
+                                walsh,
+                                domain_size);
         if (status == FWHT_SUCCESS) {
             status = fwht_transform_f64(context, walsh, domain_size);
         }

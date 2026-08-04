@@ -32,7 +32,6 @@ int main(void) {
         char* argv[] = {
             "rc532_linear_sweep", "--total-rounds", "12", "--offset", "4", "--rounds", "3",
             "--key", "000102030405060708090a0b0c0d0e0f", "--fixed-side", "output",
-            "--active-input-word", "1", "--output-word", "0", "--fixed-input", "0x89abcdef",
             "--selector-weight", "1", "--csv-output", "linear.csv", "--zc-csv-output", "zc.csv",
             "--v2-csv-output", "v2.csv", "--v2-top", "4"
         };
@@ -42,11 +41,10 @@ int main(void) {
                                       RC532_SWEEP_LINEAR,
                                       &options) != 0 ||
             options.total_rounds != 12u || options.offset != 4u || options.rounds != 3u ||
-            options.fixed_input_side || options.active_input_word != 1u ||
-            options.output_word != 0u || options.fixed_input != UINT32_C(0x89abcdef) ||
+            options.fixed_input_side ||
             options.v2_top_k != 4u ||
             rc532_sweep_enumerate_selectors(options.selector_max_weight,
-                                             selectors) != RC532_EXACT_WORD_BITS ||
+                                             selectors) != RC532_EXACT_BLOCK_BITS ||
             selectors[0] != UINT32_C(1) || selectors[31] != UINT32_C(0x80000000)) {
             fputs("RC5 linear sweep option parsing mismatch\n", stderr);
             fclose(output);
@@ -93,9 +91,6 @@ int main(void) {
     options.rounds = 3u;
     options.key_is_set = true;
     options.fixed_input_side = true;
-    options.fixed_input = UINT32_C(0x89abcdef);
-    options.active_input_word = 1u;
-    options.output_word = 0u;
     entries[0].mask = UINT32_C(0x00000002);
     entries[0].value = 0.25;
     entries[0].score = 0.25;
@@ -115,9 +110,9 @@ int main(void) {
                            false,
                            false);
     if (!read_stream(output, buffer, sizeof(buffer)) ||
-        !expect_contains("linear header", buffer, "total_rounds,offset,rounds,key_mode,key_hex") ||
+        !expect_contains("linear header", buffer, "total_rounds,offset,rounds,key_mode,key_hex,num_keys,seed_hex,fixed_side") ||
         !expect_contains("linear row", buffer,
-                         "12,4,3,single_key,0x000102030405060708090a0b0c0d0e0f,,,1,0x89abcdef,0,input,0x00000001,1,1,0x00000002,correlation,+2^(-2.0000),2^(-2.0000)")) {
+                 "12,4,3,single_key,0x000102030405060708090a0b0c0d0e0f,,,input,0x00000001,1,1,0x00000002,correlation,+2^(-2.0000),2^(-2.0000)")) {
         fclose(output);
         return 1;
     }
@@ -154,6 +149,6 @@ int main(void) {
         return 1;
     }
     fclose(output);
-    puts("RC5-32 sweep CSV self-test passed.");
+    puts("RC5-16 sweep CSV self-test passed.");
     return 0;
 }
