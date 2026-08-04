@@ -157,7 +157,8 @@ static int katan32_integral_parse_start_round(const char* text, unsigned int* ou
 static void katan32_integral_print_usage(const char* program) {
     fprintf(stderr,
             "Usage: %s --start-round <n> --rounds <n> \\\n"
-            "            (--key <hex80> | --num-keys <n> --seed <u64>) --cube-mask <hex32> [options]\n"
+            "            (--key <hex80> | --num-keys <n> --seed <u64>) \\\n"
+            "            (--cube-mask <hex32> | --cube-mask-sweep) [options]\n"
             "\n"
             "Evaluates a KATAN32 round window [start-round, start-round + rounds) over\n"
             "one cube per key. Component parity, zero counts, and finite v2 candidates\n"
@@ -170,6 +171,7 @@ static void katan32_integral_print_usage(const char* program) {
             "  --num-keys <n>       Deterministic sampled 80-bit master keys.\n"
             "  --seed <u64>         Required seed for sampled keys.\n"
             "  --cube-mask <hex32>  Free input coordinates of the cube.\n"
+            "  --cube-mask-sweep    Evaluate 32 cubes with exactly one inactive input bit.\n"
             "  --cube-base <hex32>  Fixed input coordinates (default: 0).\n"
             "  --v2-csv-output <p>  Finite component-count divisibility CSV.\n"
             "  --v2-top <n>         Candidates in the divisibility CSV (default: 256).\n"
@@ -179,7 +181,10 @@ static void katan32_integral_print_usage(const char* program) {
             "  --gpu-device <n>     CUDA device for --backend gpu (default: 0).\n"
             "  --threads <n>        OpenMP thread count.\n"
             "  --dry-run            Print the cube plan without evaluating it.\n"
-            "  --force              Required for all-output count analysis.\n",
+            "  --force              Required for all-output count analysis and the 2^31-point sweep cubes.\n"
+            "\n"
+            "The sweep fixes cube_base to zero and adds .inactive-bit-00 through\n"
+            ".inactive-bit-31 to optional output paths.\n",
             program);
 }
 

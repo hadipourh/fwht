@@ -12,6 +12,55 @@ int main(void) {
     uint64_t first_state = UINT64_C(0x1234);
     uint64_t repeated_state = UINT64_C(0x1234);
     {
+        char* valid_argv[] = {
+            "rc532_integral", "--key", "000102030405060708090a0b0c0d0e0f",
+            "--cube-mask-sweep", "--cube-base", "0"
+        };
+        char* conflicting_argv[] = {
+            "rc532_integral", "--key", "000102030405060708090a0b0c0d0e0f",
+            "--cube-mask", "0x1", "--cube-mask-sweep"
+        };
+        char* nonzero_base_argv[] = {
+            "rc532_integral", "--key", "000102030405060708090a0b0c0d0e0f",
+            "--cube-mask-sweep", "--cube-base", "0x1"
+        };
+        char* output_path;
+        unsigned int inactive_bit;
+
+        if (parse_options((int)(sizeof(valid_argv) / sizeof(valid_argv[0])),
+                          valid_argv,
+                          &options) != 0 ||
+            !options.cube_mask_sweep || options.cube_mask_is_set || options.cube_base != 0u) {
+            fputs("RC5 cube-mask sweep options were not parsed correctly\n", stderr);
+            return 1;
+        }
+        if (parse_options((int)(sizeof(conflicting_argv) / sizeof(conflicting_argv[0])),
+                          conflicting_argv,
+                          &options) == 0 ||
+            parse_options((int)(sizeof(nonzero_base_argv) / sizeof(nonzero_base_argv[0])),
+                          nonzero_base_argv,
+                          &options) == 0) {
+            fputs("RC5 cube-mask sweep accepted an incompatible fixed cube configuration\n", stderr);
+            return 1;
+        }
+        for (inactive_bit = 0u; inactive_bit < RC532_EXACT_WORD_BITS; ++inactive_bit) {
+            const uint32_t cube_mask = rc532_integral_sweep_cube_mask(inactive_bit);
+
+            if (rc532_exact_hamming_weight(cube_mask) != RC532_EXACT_WORD_BITS - 1u ||
+                cube_mask != (UINT32_MAX ^ (UINT32_C(1) << inactive_bit))) {
+                fputs("RC5 cube-mask sweep did not enumerate the 32 one-inactive-bit masks\n", stderr);
+                return 1;
+            }
+        }
+        output_path = rc532_integral_sweep_output_path("integral.txt", 31u);
+        if (output_path == NULL || strcmp(output_path, "integral.txt.inactive-bit-31") != 0) {
+            fputs("RC5 cube-mask sweep output path is not unique per inactive bit\n", stderr);
+            free(output_path);
+            return 1;
+        }
+        free(output_path);
+    }
+    {
         char* argv[] = {
             "rc532_integral", "--total-rounds", "12", "--offset", "4", "--rounds", "3",
             "--num-keys", "2", "--seed", "0x1234", "--cube-mask", "0xf",

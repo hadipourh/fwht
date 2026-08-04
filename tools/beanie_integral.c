@@ -101,7 +101,7 @@ static int beanie_integral_parse_rounds(const char* text, unsigned int* out_roun
 static void beanie_integral_print_usage(const char* program) {
     fprintf(stderr,
             "Usage: %s --rounds-r1 <n> --rounds-r2 <n> --num-keys <n> --seed <u64> \\\n"
-            "            --cube-mask <hex32> [options]\n"
+            "            (--cube-mask <hex32> | --cube-mask-sweep) [options]\n"
             "\n"
             "Evaluates U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)) over one cube per sampled\n"
             "key tuple. Constant output-XOR parity, zero component counts, and finite\n"
@@ -113,6 +113,7 @@ static void beanie_integral_print_usage(const char* program) {
             "  --num-keys <n>        Deterministic sampled (K,T1,T2) tuples.\n"
             "  --seed <u64>          Required seed for sampled tuples.\n"
             "  --cube-mask <hex32>   Free input coordinates of the cube.\n"
+            "  --cube-mask-sweep     Evaluate 32 cubes with exactly one inactive input bit.\n"
             "  --cube-base <hex32>   Fixed input coordinates (default: 0).\n"
             "  --v2-csv-output <p>   Finite component-count divisibility CSV.\n"
             "  --v2-top <n>          Candidates in the divisibility CSV (default: 256).\n"
@@ -122,7 +123,10 @@ static void beanie_integral_print_usage(const char* program) {
             "  --threads <n>         OpenMP thread count.\n"
             "  --gpu-device <n>      CUDA device index (default: 0).\n"
             "  --dry-run             Print the cube plan without evaluating it.\n"
-            "  --force               Required for all-output count analysis.\n",
+            "  --force               Required for all-output count analysis and the 2^31-point sweep cubes.\n"
+            "\n"
+            "The sweep fixes cube_base to zero and adds .inactive-bit-00 through\n"
+            ".inactive-bit-31 to optional output paths.\n",
             program);
 }
 

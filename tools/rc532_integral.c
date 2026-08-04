@@ -33,6 +33,7 @@ typedef struct {
     bool seed_is_set;
     bool rounds_is_set;
     bool cube_mask_is_set;
+    bool cube_mask_sweep;
     bool all_component_v2;
     bool force;
     bool dry_run;
@@ -56,7 +57,8 @@ typedef struct {
 
 static void print_usage(const char* program) {
     fprintf(stderr,
-            "Usage: %s (--key <hex128> | --num-keys <n> --seed <u64>) --cube-mask <hex32> [options]\n"
+            "Usage: %s (--key <hex128> | --num-keys <n> --seed <u64>) \\\n"
+            "            (--cube-mask <hex32> | --cube-mask-sweep) [options]\n"
             "\n"
             "Exact RC5-32 word-slice integral analysis. The selected plaintext word ranges over\n"
             "cube_base OR subset(cube_mask); the other word is fixed and one output word is used.\n"
@@ -69,6 +71,7 @@ static void print_usage(const char* program) {
             "  --offset <n>                First conventional round; zero includes initial whitening (default: 0).\n"
             "  --rounds <n>                Window length; default is through the final expanded round.\n"
             "  --cube-mask <hex32>         Free coordinates in the active plaintext word.\n"
+            "  --cube-mask-sweep           Evaluate 32 cubes with exactly one inactive input bit.\n"
             "  --cube-base <hex32>         Fixed active-word coordinates (default: 0).\n"
             "  --fixed-input <hex32>       Value of the inactive plaintext word (default: 0).\n"
             "  --active-input-word 0|1     Plaintext word containing the cube (default: 0).\n"
@@ -88,7 +91,9 @@ static void print_usage(const char* program) {
             "histogram Walsh coefficient and ones(a) = (|cube|-W_a)/2; zero one-counts are\n"
             "shown as v2=infinity. Multi-key mode reports whether the output XOR is constant\n"
             "across the sampled keys. For offset > 0, the cube states enter immediately before\n"
-            "conventional round offset and do not receive initial whitening.\n",
+            "conventional round offset and do not receive initial whitening. --cube-mask-sweep\n"
+            "fixes cube_base to zero, clears each input bit in turn from UINT32_MAX, and adds\n"
+            ".inactive-bit-00 through .inactive-bit-31 to optional output paths.\n",
             program);
 }
 
@@ -300,6 +305,10 @@ static int parse_options(int argc, char** argv, rc532_integral_options_t* option
             options->cube_mask_is_set = true;
             continue;
         }
+        if (strcmp(argument, "--cube-mask-sweep") == 0) {
+            options->cube_mask_sweep = true;
+            continue;
+        }
         if (strcmp(argument, "--cube-base") == 0 || strcmp(argument, "--fixed-input") == 0) {
             uint32_t* value = strcmp(argument, "--cube-base") == 0
                 ? &options->cube_base : &options->fixed_input;
@@ -380,8 +389,10 @@ static int parse_options(int argc, char** argv, rc532_integral_options_t* option
         return -1;
     }
 
-    if (options->key_is_set == options->key_count_is_set || !options->cube_mask_is_set) {
-        fputs("Error: choose exactly one of --key or --num-keys, and provide --cube-mask.\n", stderr);
+    if (options->key_is_set == options->key_count_is_set ||
+        options->cube_mask_is_set == options->cube_mask_sweep) {
+        fputs("Error: choose exactly one of --key or --num-keys, and exactly one of --cube-mask or --cube-mask-sweep.\n",
+              stderr);
         return -1;
     }
     if (options->key_count_is_set != options->seed_is_set) {
@@ -401,7 +412,11 @@ static int parse_options(int argc, char** argv, rc532_integral_options_t* option
         fputs("Error: invalid --offset/--rounds window for --total-rounds.\n", stderr);
         return -1;
     }
-    if ((options->cube_base & options->cube_mask) != 0u) {
+    if (options->cube_mask_sweep && options->cube_base != 0u) {
+        fputs("Error: --cube-mask-sweep requires --cube-base 0.\n", stderr);
+        return -1;
+    }
+    if (!options->cube_mask_sweep && (options->cube_base & options->cube_mask) != 0u) {
         fputs("Error: --cube-base must not set a free bit selected by --cube-mask.\n", stderr);
         return -1;
     }
@@ -732,7 +747,106 @@ static int report_component_v2(const double* walsh,
     return 1;
 }
 
+static uint32_t rc532_integral_sweep_cube_mask(unsigned int inactive_bit) {
+    return UINT32_MAX ^ (UINT32_C(1) << inactive_bit);
+}
+
+static char* rc532_integral_sweep_output_path(const char* output_path,
+                                               unsigned int inactive_bit) {
+    const size_t output_length = strlen(output_path);
+    const size_t suffix_length = sizeof(".inactive-bit-31");
+    char* suffixed_path = (char*)malloc(output_length + suffix_length);
+
+    if (suffixed_path != NULL) {
+        snprintf(suffixed_path,
+                 output_length + suffix_length,
+                 "%s.inactive-bit-%02u",
+                 output_path,
+                 inactive_bit);
+    }
+    return suffixed_path;
+}
+
 #ifndef RC532_INTEGRAL_NO_ENTRYPOINT
+static int rc532_integral_is_sweep_output_option(const char* argument) {
+    return strcmp(argument, "--v2-csv-output") == 0 ||
+           strcmp(argument, "--report-output") == 0;
+}
+
+int main(int argc, char** argv);
+
+static int rc532_integral_run_cube_mask_sweep(int argc, char** argv) {
+    unsigned int inactive_bit;
+
+    for (inactive_bit = 0u; inactive_bit < RC532_EXACT_WORD_BITS; ++inactive_bit) {
+        char cube_mask_text[11];
+        char** sweep_argv = (char**)malloc(((size_t)argc + 2u) * sizeof(*sweep_argv));
+        char** output_paths = (char**)calloc((size_t)argc, sizeof(*output_paths));
+        int sweep_argc = 0;
+        size_t output_path_count = 0u;
+        int index;
+        int exit_code;
+
+        if (sweep_argv == NULL || output_paths == NULL) {
+            fputs("Error: unable to allocate cube-mask sweep arguments.\n", stderr);
+            free(output_paths);
+            free(sweep_argv);
+            return 1;
+        }
+        snprintf(cube_mask_text,
+                 sizeof(cube_mask_text),
+                 "0x%08" PRIx32,
+                 rc532_integral_sweep_cube_mask(inactive_bit));
+        sweep_argv[sweep_argc++] = argv[0];
+        for (index = 1; index < argc; ++index) {
+            if (strcmp(argv[index], "--cube-mask-sweep") == 0) {
+                sweep_argv[sweep_argc++] = "--cube-mask";
+                sweep_argv[sweep_argc++] = cube_mask_text;
+                continue;
+            }
+            if (rc532_integral_is_sweep_output_option(argv[index])) {
+                char* output_path;
+
+                if (++index >= argc) {
+                    fputs("Error: malformed cube-mask sweep output option.\n", stderr);
+                    free(output_paths);
+                    free(sweep_argv);
+                    return 1;
+                }
+                output_path = rc532_integral_sweep_output_path(argv[index], inactive_bit);
+                if (output_path == NULL) {
+                    fputs("Error: unable to allocate cube-mask sweep output path.\n", stderr);
+                    while (output_path_count > 0u) {
+                        free(output_paths[--output_path_count]);
+                    }
+                    free(output_paths);
+                    free(sweep_argv);
+                    return 1;
+                }
+                output_paths[output_path_count++] = output_path;
+                sweep_argv[sweep_argc++] = argv[index - 1];
+                sweep_argv[sweep_argc++] = output_path;
+                continue;
+            }
+            sweep_argv[sweep_argc++] = argv[index];
+        }
+
+        printf("Cube-mask sweep: inactive input bit %u, free mask %s\n",
+               inactive_bit,
+               cube_mask_text);
+        exit_code = main(sweep_argc, sweep_argv);
+        while (output_path_count > 0u) {
+            free(output_paths[--output_path_count]);
+        }
+        free(output_paths);
+        free(sweep_argv);
+        if (exit_code != 0) {
+            return exit_code;
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     rc532_integral_options_t options;
     rc532_exact_key_t schedule;
@@ -755,6 +869,9 @@ int main(int argc, char** argv) {
 
     if (parse_result != 0) {
         return parse_result < 0 ? EXIT_FAILURE : EXIT_SUCCESS;
+    }
+    if (options.cube_mask_sweep) {
+        return rc532_integral_run_cube_mask_sweep(argc, argv);
     }
     cube_dimension = rc532_exact_hamming_weight(options.cube_mask);
     cube_size = UINT64_C(1) << cube_dimension;

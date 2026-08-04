@@ -1,5 +1,7 @@
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define main simon32_integral_program_main
 #include "../tools/simon32_integral.c"
@@ -23,6 +25,57 @@ int main(void) {
     size_t basis_count;
     size_t basis_index;
     size_t sample_index;
+
+    {
+        simon32_integral_options_t options;
+        char* valid_argv[] = {
+            "simon32_integral", "--rounds", "8", "--key", "0x1918111009080100",
+            "--cube-mask-sweep", "--cube-base", "0"
+        };
+        char* conflicting_argv[] = {
+            "simon32_integral", "--rounds", "8", "--key", "0x1918111009080100",
+            "--cube-mask", "0x1", "--cube-mask-sweep"
+        };
+        char* nonzero_base_argv[] = {
+            "simon32_integral", "--rounds", "8", "--key", "0x1918111009080100",
+            "--cube-mask-sweep", "--cube-base", "0x1"
+        };
+        char* output_path;
+
+        if (simon32_integral_parse_options(
+                (int)(sizeof(valid_argv) / sizeof(valid_argv[0])), valid_argv, &options) != 0 ||
+            !options.cube_mask_sweep || options.cube_mask_is_set || options.cube_base != 0u) {
+            fputs("cube-mask sweep options were not parsed correctly\n", stderr);
+            return 1;
+        }
+        if (simon32_integral_parse_options(
+                (int)(sizeof(conflicting_argv) / sizeof(conflicting_argv[0])),
+                conflicting_argv,
+                &options) == 0 ||
+            simon32_integral_parse_options(
+                (int)(sizeof(nonzero_base_argv) / sizeof(nonzero_base_argv[0])),
+                nonzero_base_argv,
+                &options) == 0) {
+            fputs("cube-mask sweep accepted an incompatible fixed cube configuration\n", stderr);
+            return 1;
+        }
+        for (basis_index = 0u; basis_index < SIMON32_EXACT_BLOCK_BITS; ++basis_index) {
+            const uint32_t cube_mask = simon32_integral_sweep_cube_mask((unsigned int)basis_index);
+
+            if (simon32_exact_hamming_weight(cube_mask) != SIMON32_EXACT_BLOCK_BITS - 1u ||
+                cube_mask != (UINT32_MAX ^ (UINT32_C(1) << basis_index))) {
+                fputs("cube-mask sweep did not enumerate the 32 one-inactive-bit masks\n", stderr);
+                return 1;
+            }
+        }
+        output_path = simon32_integral_sweep_output_path("integral.csv", 7u);
+        if (output_path == NULL || strcmp(output_path, "integral.csv.inactive-bit-07") != 0) {
+            fputs("cube-mask sweep output path is not unique per inactive bit\n", stderr);
+            free(output_path);
+            return 1;
+        }
+        free(output_path);
+    }
 
     simon32_integral_initialize_constant_sum(&constant_sum);
     for (sample_index = 0u;
