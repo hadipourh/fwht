@@ -1,220 +1,231 @@
-# Cipher Guideline
+# Cipher Analysis Guide
 
-This folder is for small-block ciphers that use libfwht.
+This directory contains exact reduced-round analysis tools built on LibFWHT.
+The shared workflows cover linear, differential-linear, and integral analysis.
+Some targets also provide boomerang-linear discovery.
 
-Supported tasks:
+This guide defines the common analysis contract.
+Each target README remains the authority for its block layout, key encoding, round window, command-line options, and backend support.
 
-- Linear analysis
-- Differential-linear analysis
+## Target Documentation
 
-Target ciphers are small-block designs such as SIMON32, SPECK32, KATAN32, and
-KeeLoq. KeeLoq's native CUDA analysis backend is documented in
-[`keeloq/README.md`](keeloq/README.md).
+- [SIMON-32](simon/README.md): linear, differential-linear, boomerang-linear, and integral tools.
+- [SPECK-32](speck/README.md): linear, differential-linear, boomerang-linear, and integral tools.
+- [KATAN32](katan/README.md): linear, differential-linear, pinned-pair, and integral tools.
+- [KeeLoq](keeloq/README.md): linear, differential-linear, and integral tools.
+- [BEANIE](beanie/README.md): linear, differential-linear, and integral tools.
+- [RC5-32](rc5/README.md): exact 32-bit word-slice analysis of the 64-bit cipher.
 
-## General Rules
+The RC5-32 tools analyze one active 32-bit plaintext and ciphertext word while fixing the companion word.
+Their results do not claim a full 64-bit block-codebook analysis.
 
-- `r` rounds means `r` full rounds of the cipher.
-- Keep encryption and decryption oracles separate.
-- Keep the round count explicit in every API.
-- Work with full masks or full differences over the whole block.
-- Output vectors must use the natural integer order of masks.
-- For many keys, report RMS strength, not the signed mean.
-- In linear analysis, the fixed input mask or fixed output mask should be limited to Hamming weight 1 or 2.
-- In differential-linear analysis, the fixed input difference or fixed output difference should be limited to Hamming weight 1 or 2.
+## Analysis Contract
 
-## Cipher Interface
+For a cipher permutation \(E_k : \mathbb{F}_2^n \to \mathbb{F}_2^n\), every exact full-codebook result evaluates all \(2^n\) inputs for the stated key and round window.
+The tools report normalized Walsh coefficients as correlations.
+Do not call a reported correlation a bias unless it is explicitly divided by two.
 
-Each cipher module should provide:
+Every cipher integration must define the following items explicitly:
 
-- block size
-- key size
-- encryption oracle for `r` rounds
-- decryption oracle for `r` rounds
-- linear oracle interface
-- differential-linear oracle interface
-- helper to enumerate fixed Hamming weight 1 and Hamming weight 2 masks
-- helper to enumerate fixed Hamming weight 1 and Hamming weight 2 differences
+- block width, word layout, bit numbering, and natural unsigned-integer mask order;
+- key or configuration encoding and deterministic sampled-key generation;
+- round-window convention, including the meaning of any start-round or offset parameter;
+- forward encryption and inverse decryption oracles for that exact convention;
+- supported analysis directions and whether the backend is CPU, OpenMP, CUDA, or a fallback;
+- known-answer, inverse, and reduced-round tests.
 
-The round-reduced oracle must not guess hidden round conventions.
+Never infer an omitted round convention from a target's name or default number of rounds.
+Do not silently truncate masks, differences, keys, or output words.
 
-## Many Keys And RMS
+## Full-Codebook Linear Analysis
 
-- For one key, keep the signed correlation or signed bias.
-- Across many keys, do not average the signed value.
-- Use RMS over keys.
+For nonzero masks \(\alpha,\beta \in \mathbb{F}_2^n\), the linear correlation is
 
 $$
-\mathrm{RMS} = \sqrt{\frac{1}{K}\sum_{k=1}^{K} c_k^2}
+\operatorname{Cr}^{\mathrm{Lin}}_k(\alpha,\beta)
+= 2^{-n}
+  \sum_{x \in \mathbb{F}_2^n}
+  (-1)^{\langle \alpha,x \rangle + \langle \beta,E_k(x) \rangle}.
 $$
 
-- The same rule is used for differential-linear bias.
-- Keep one running `sum_squared[mask]` array.
-- Do not keep a full `key_count x mask_count` table unless it is needed for debug output.
-
-## Linear Analysis
-
-Fixed-side rule:
-
-- enumerate only fixed masks of Hamming weight 1 or 2
-- do not iterate over all `2^n` fixed masks by default
-
-For the forward side:
-
-- fix one input mask
-- for one query, stream over all outputs and call the decryption oracle
-- if many queries use the same fixed key and memory is enough, build the inverse codebook once
-- index the table by output value
-- build the truth table `(-1)^(<input_mask, inverse_output>)`
-- call libfwht once
-- read all output-mask correlations from the FWHT output
-
-For the backward side:
-
-- fix one output mask
-- for one query, stream over all inputs and call the encryption oracle
-- if many queries use the same fixed key and memory is enough, build the forward codebook once
-- index the table by input value
-- build the truth table `(-1)^(<output_mask, forward_output>)`
-- call libfwht once
-- read all input-mask correlations from the FWHT output
-
-Rule:
-
-- if the free masks live on the output side, use a table indexed by outputs
-- if the free masks live on the input side, use a table indexed by inputs
-
-## Differential-Linear Analysis
-
-Fixed-side rule:
-
-- enumerate only fixed differences of Hamming weight 1 or 2
-- do not iterate over all `2^n` fixed differences by default
-
-For the forward side:
-
-- fix one input difference
-- for one query, stream over all inputs and compute the two encryptions on the fly
-- if many queries use the same fixed key and memory is enough, build the forward codebook once
-- compute `T[x] xor T[x xor diff]`
-- build the histogram of derivative outputs
-- call libfwht once
-- read all output-mask correlations from the FWHT output
-
-For the backward side:
-
-- fix one output difference
-- for one query, stream over all outputs and compute the two decryptions on the fly
-- if many queries use the same fixed key and memory is enough, build the inverse codebook once
-- compute `U[y] xor U[y xor diff]`
-- build the histogram of inverse-derivative outputs
-- call libfwht once
-- read all input-mask correlations from the FWHT output
-
-Rule:
-
-- for fixed differences and all masks, transform the derivative histogram
-- do not transform a raw list of states if a histogram is enough
-- one FWHT gives all masks at once for one fixed difference
-
-GPU implementation note for exact 32-bit mode:
-
-- It is exact to count unordered derivative pairs once in `uint32` bins and multiply by 2 before FWHT.
-- In many-key RMS mode, it is exact to accumulate squared unnormalized FWHT values and apply normalization once at the end.
-
-### KATAN32 On-Device Sweep Path
-
-KATAN32 sweep binaries use a dedicated device-resident path with `--backend gpu` (and with `--backend auto` when CUDA is available). It builds one direction-specific 32-bit permutation codebook on the GPU, synthesizes each linear truth table or DL derivative histogram on the GPU, runs an exact signed-64-bit FWHT, accumulates RMS there when several keys are requested, and copies back only the final top-$k$ entries.
-
-- The `uint32_t` codebook occupies 16 GiB.
-- Each exact `int64_t` spectrum occupies 32 GiB. A 32-bit integer transform is not sufficient because a Walsh coefficient can equal $2^{32}$.
-- One-key sweeps with `--chunk-size 1` require roughly 48 GiB plus CUDA runtime overhead. A 96 GB RTX PRO 6000 can normally use `--chunk-size 2` for one-key jobs, subject to available free VRAM.
-- RMS sweeps require a second 32 GiB `double` accumulator. Use `--chunk-size 1` on a 96 GB card; the working set is about 80 GiB plus runtime overhead.
-- The DL histogram uses 64-bit atomic increments, so every derivative count remains exact. The FWHT and top-$k$ comparison are also integer-exact; only the final normalized values and RMS are represented as `double`.
-- GPU top-$k$ is limited to 64 entries. The GPU path always retains the codebook on device because the 528 fixed HW1/HW2 selectors amortize its construction; `--codebook` is therefore not needed for GPU runs.
-
-### KATAN32 Pinned Key Distributions
-
-The `katan32_linear` and `katan32_dl` commands evaluate one fixed linear or DL pair directly when both selectors are supplied. With `--backend gpu`, the pinned path uploads a batch of key schedules, evaluates one exact coefficient per key on the device, and returns only the per-key values. It does not allocate the 16 GiB codebook or a 32 GiB spectrum.
-
-Use `ciphers/katan/katan32_pinned_distribution.py` to select the largest nontrivial reported magnitude from a KATAN sweep CSV and create the plotting CSV:
-
-```sh
-python3 ciphers/katan/katan32_pinned_distribution.py \
-	--sweep-csv ciphers/katan/results/katan32_sr0_140r_dl_fixed_input_2keys_gpu.csv \
-	--num-keys 10000 \
-	--seed 0x123456789abcdef0 \
-	--backend gpu
-python3 tools/plot_pinned_distribution.py \
-	ciphers/katan/results/katan32_sr0_140r_dl_fixed_input_2keys_gpu_distribution_10000keys_seed_123456789abcdef0.csv
-```
-
-The CSV selector compares `abs_metric_pow2` across all rows and ignores the trivial zero DL output mask. Its source sweep values are rounded for presentation, so inspect close candidates manually when their reported exponents tie. Pinned evaluation is memory-light but still exact full-domain work: each sampled key requires $2^{32}$ KATAN encryptions for linear analysis and $2^{31}$ paired DL inputs, also totaling $2^{32}$ encryptions. Benchmark a small key batch on the target GPU before scheduling 10,000 keys.
-
-Exact formula:
+Fixing one side allows one WHT to compute every coefficient on the other side.
+For a fixed input mask \(\alpha\), construct the output-indexed sign table
 
 $$
-C(a, \beta) = 2^{-n}\sum_{\gamma} N_a(\gamma) (-1)^{\langle \beta, \gamma \rangle}
+t_k(y)=(-1)^{\langle \alpha,E_k^{-1}(y) \rangle}.
 $$
 
-where `N_a(gamma)` is the histogram of `T[x] xor T[x xor a]`.
+Its WHT over \(y\) gives every output-mask correlation.
+For a fixed output mask \(\beta\), construct the input-indexed sign table
 
-Exact cost for block size `n`:
+$$
+u_k(x)=(-1)^{\langle \beta,E_k(x) \rangle}.
+$$
 
-- build the histogram: `Theta(2^n * E_r)` where `E_r` is one `r`-round oracle call
-- one FWHT: `Theta(n 2^n)`
-- total exact time: `Theta(2^n * E_r + n 2^n)`
-- memory without a stored codebook: `Theta(2^n)`
-- memory with one stored codebook: still `Theta(2^n)`, but with a larger constant
+Its WHT over \(x\) gives every input-mask correlation.
+Use the target's forward or inverse codebook only when it can be reused enough to justify its memory cost.
+Otherwise, stream the required oracle evaluations.
 
-## Codebook Or Streaming
+## Full-Codebook Differential-Linear Analysis
 
-- For one query, stream the oracle on demand.
-- For many queries with the same fixed key and rounds, precompute one codebook only if the memory budget allows it.
-- Do not precompute both forward and inverse tables unless both are really needed.
-- For many keys, process one key at a time.
-- Free the per-key codebook before the next key if memory is tight.
-- At 32 bits, a stored codebook is usually a special mode, not the default mode.
+For a nonzero input difference \(\delta\) and output mask \(\beta\), define
 
-## Performance Rules
+$$
+\operatorname{Cr}^{\mathrm{DL}}_k(\delta,\beta)
+= 2^{-n}
+  \sum_{x \in \mathbb{F}_2^n}
+  (-1)^{\langle \beta,E_k(x)+E_k(x+\delta) \rangle}.
+$$
 
-- Reuse `fwht_create_context(...)` when many queries share the same size.
-- Prefer contiguous buffers.
-- Prefer `fwht_batch_i32_contiguous(...)` or `fwht_batch_f64_contiguous(...)` when many vectors share the same length.
-- Avoid repeated allocation inside hot loops.
-- Keep data on the best backend when repeated calls are needed.
-- Use `fwht_boolean_packed_backend(...)` or `fwht_gpu_boolean_context_compute(...)` when the table is Boolean and repeated GPU calls are needed.
-- Use CPU, OpenMP, or CUDA through libfwht instead of custom transform code.
-- Parallelize over keys or over state-space chunks, but not with one huge table per thread.
-- For exact 32-bit mode, use `fwht_f64(...)` rather than `fwht_i32(...)` because the unnormalized coefficients can reach `2^32`.
+Build the output-difference histogram
 
-## Memory Notes
+$$
+N_{k,\delta}(\gamma)
+= \#\{x : E_k(x)+E_k(x+\delta)=\gamma\}.
+$$
 
-- A `2^n` codebook with `uint32_t` outputs costs `4 * 2^n` bytes.
-- At `n = 32`, one forward table is 16 GiB.
-- One inverse table is another 16 GiB.
-- One `int32` FWHT vector of length `2^32` is 16 GiB but it cannot safely hold exact unnormalized coefficients at 32 bits.
-- One `fp64` FWHT vector of length `2^32` is 32 GiB.
-- So exact full-space work at 32 bits is a special high-memory mode.
-- The default path for 32-bit ciphers should use streaming unless a memory check says a stored codebook is safe.
+The normalized WHT of \(N_{k,\delta}\) gives every output-mask coefficient for the fixed difference.
+For the reverse orientation, use the corresponding inverse-cipher derivative histogram.
+Do not transform a raw list of derivative values when the histogram is sufficient.
 
-## Implementation Plan For A New Cipher
+The zero output mask is trivial because \(\operatorname{Cr}^{\mathrm{DL}}_k(\delta,0)=1\).
+Discovery and auxiliary-output paths must exclude that mask.
 
-1. Define the round-reduced encryption and decryption oracles.
-2. Fix the block format and bit order.
-3. Implement the Hamming weight 1 and Hamming weight 2 mask enumerator and difference enumerator.
-4. Implement the linear builder.
-5. Implement the differential-linear builder.
-6. Connect both builders to libfwht.
-7. Add the RMS-over-keys reducer.
-8. Add small known-answer tests.
-9. Add one speed test for repeated queries.
+The pairs \(x,x+\delta\) contribute the same derivative output.
+Implementations may enumerate one representative from each pair and restore the multiplicity exactly.
 
-## Validation
+## Selector Sweeps
 
-- Check small cases by brute force.
-- Check that forward and backward conventions match.
-- Check that round counting is exact.
-- Check that mask indexing is stable.
-- Check that repeated runs give the same result.
-- Check that RMS is unchanged by random key sign flips.
-- Check that the fixed-side enumerator returns only Hamming weight 1 and Hamming weight 2 masks or differences.
+The default exact discovery space fixes a small selector and exhausts the free side through one WHT per selector and key.
+For an \(n\)-bit target, the standard selector set contains every nonzero mask or difference of Hamming weight one or two:
+
+$$
+q = n + \binom{n}{2}.
+$$
+
+For \(n=32\), this gives \(q=528\) fixed selectors and \(q(2^{32}-1)\) nontrivial pairs per orientation.
+Use the one-bit selector mode when an experiment specifically requires 32 selectors.
+Do not enumerate all \(2^n\) fixed selectors by default.
+
+Sweep outputs must record sufficient provenance to reproduce each row, including the cipher, round window, selector orientation, selector value, key mode, sampled-key count, random seed, ranking mode, and output rank.
+Use separate output paths for distinct sweeps and derived auxiliary results.
+
+## Multi-Key Discovery And Confirmation
+
+For one key, preserve the signed correlation.
+Across keys, never rank candidates by the signed mean because opposite signs can cancel.
+
+For discovery, use stable ranking whenever at least two independently sampled keys are available.
+For a candidate \(\pi\), let \(c_i(\pi)\) be its correlation under sampled key \(k_i\), and define \(a_i(\pi)=|c_i(\pi)|\).
+With \(K \geq 2\) discovery keys, compute
+
+$$
+\overline{a}(\pi)=\frac{1}{K}\sum_{i=1}^{K}a_i(\pi),
+\qquad
+s_a(\pi)=\left(
+  \frac{1}{K-1}\sum_{i=1}^{K}
+  \left(a_i(\pi)-\overline{a}(\pi)\right)^2
+\right)^{1/2},
+$$
+
+and rank by
+
+$$
+S(\pi)=\overline{a}(\pi)-s_a(\pi).
+$$
+
+The stable score favors correlations that persist across keys and penalizes candidates driven by a small number of outlier keys.
+The current sweep binaries expose this policy as `--discovery-mode stable`.
+They retain `--discovery-mode rms` for RMS-based ranking compatibility.
+
+Confirm selected pairs on a new, independent key sample rather than reusing discovery keys.
+For confirmation coefficients \(d_i\), report
+
+$$
+\operatorname{RMS}_{\mathrm{conf}}
+= \left(\frac{1}{K_{\mathrm{conf}}}
+  \sum_{i=1}^{K_{\mathrm{conf}}}d_i^2\right)^{1/2}.
+$$
+
+The mean square estimates the selected pair's key-averaged second moment.
+Its square root has ordinary finite-sample variation and is not generally an unbiased estimator of population RMS.
+The discovery score and confirmation RMS measure different quantities, so they need not agree.
+
+## Auxiliary Discovery Outputs
+
+The sweep backends can retain auxiliary properties in addition to a ranked CSV.
+
+- Zero-correlation output records pairs that are exactly zero for every tested key.
+- Walsh \(v_2\) output ranks nonzero raw Walsh numerators by their minimum two-adic valuation across tested keys, then by the number of keys attaining that floor.
+
+An all-key zero candidate belongs only in the zero-correlation output.
+Auxiliary state is opt-in because it requires substantial memory at a full 32-bit domain.
+The target README and command `--help` define the exact output options, limits, and defaults.
+
+## Integral Cube Analysis
+
+An integral cube ranges over
+
+$$
+\{\mathit{cube\_base} + z : z \subseteq \mathit{cube\_mask}\}.
+$$
+
+The base must not set a coordinate selected by the mask.
+Integral frontends evaluate the XOR of selected output words over this cube and can reduce key-to-key output differences to find output-component parities that remain constant across the sampled keys.
+Such a kernel is exact for the tested keys only.
+Adding independent keys can only shrink it.
+
+All current 32-bit integral frontends support `--cube-mask-sweep`.
+This mode fixes `cube_base` to zero and evaluates the 32 cubes
+
+$$
+\mathtt{0xffffffff} \mathbin{\mathtt{xor}} (1 \ll b),
+\qquad 0 \leq b < 32,
+$$
+
+so each cube has exactly one inactive input bit.
+Per-cube output files receive an `inactive-bit-XX` suffix to preserve provenance.
+
+Some integral commands also provide all-component zero-count and \(v_2\) analysis through a full output histogram and WHT.
+These modes require the same full-domain memory planning as linear and differential-linear spectra.
+
+## Memory And Backend Rules
+
+Exact 32-bit full-codebook analysis is intentionally memory-intensive.
+A `uint32_t` codebook of \(2^{32}\) outputs uses 16 GiB.
+An FP64 spectrum of the same length uses 32 GiB.
+Raw unnormalized Walsh numerators can reach \(\pm 2^{32}\), so an `int32_t` spectrum cannot represent every exact coefficient.
+
+Follow these rules:
+
+- Run `--dry-run` before a full-domain job and require explicit force flags for allocations.
+- Prefer streaming for one-off queries and reuse one direction-specific codebook only when it amortizes its cost.
+- Reuse transform contexts and contiguous buffers across same-sized work.
+- Keep GPU data resident when a target provides a device-resident build, histogram, transform, and reduction path.
+- Parallelize over keys or bounded selector chunks, never by allocating a full-domain buffer per worker.
+- Treat CPU, OpenMP, and CUDA availability as target-specific capabilities rather than interchangeable guarantees.
+
+## Adding Or Extending A Cipher
+
+1. Define the exact round-reduced encryption and decryption conventions.
+2. Record block, key, word, and bit-order conventions in the target README.
+3. Add known-answer and encrypt-decrypt inversion tests before analysis code.
+4. Implement linear and differential-linear table or histogram builders using LibFWHT rather than a private transform implementation.
+5. Add fixed-selector enumeration with one-bit and one-or-two-bit modes.
+6. Implement deterministic multi-key aggregation, stable discovery, and independent confirmation support.
+7. Add integral cube analysis when the target supports it, including the one-inactive-bit sweep when the active domain is 32 bits.
+8. Add CPU/OpenMP checks and CUDA equivalence checks where a CUDA backend exists.
+9. Document memory requirements, unsupported directions, and exact command examples in the target README.
+
+## Validation Checklist
+
+- Verify published vectors and encryption-decryption inversion.
+- Check round boundaries, including the first and final supported reduced rounds.
+- Compare small domains against brute-force scalar reference code.
+- Verify that forward and inverse orientations use the same mask order and normalization.
+- Check that a DL zero output mask is excluded from nontrivial discovery output.
+- Verify selector counts: 32 for one-bit mode and 528 for one-or-two-bit 32-bit mode.
+- Check stable-score accumulation against an offline calculation of mean absolute correlation and sample standard deviation.
+- Confirm selected pairs on keys not used in discovery.
+- Check that integral cube sweeps enumerate each of the 32 one-inactive-bit masks once and use distinct output paths.
+- Compare CPU, OpenMP, and CUDA results on tractable samples before scheduling a full-domain run.
