@@ -109,7 +109,7 @@ static fwht_status_t katan32_gpu_cube_divisibility(
             error = cudaMemcpy(d_zero_count_survivors,
                                &initial_zero_survivor,
                                sizeof(initial_zero_survivor),
-#endif
+                               cudaMemcpyHostToDevice);
         }
     }
     if (error != cudaSuccess) {
