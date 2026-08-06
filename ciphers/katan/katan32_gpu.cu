@@ -1,234 +1,4 @@
 /* KATAN32 exact codebook CUDA helpers. */
-}
-
-static fwht_status_t katan32_gpu_cube_divisibility(
-    const katan32_exact_key_t* schedules,
-    size_t key_count,
-    uint32_t cube_base,
-    uint32_t cube_mask,
-    int track_count_v2,
-    int track_zero_counts,
-    uint8_t* out_min_count_v2,
-    uint8_t* out_key_count_at_min_v2,
-    uint64_t* out_zero_count_survivors,
-    size_t zero_count_survivor_words,
-    uint32_t* out_output_xors,
-    int gpu_device) {
-    fwht_status_t status;
-    uint8_t* d_round_key_bits = NULL;
-    double* d_walsh = NULL;
-    uint8_t* d_min_count_v2 = NULL;
-    uint8_t* d_key_count_at_min_v2 = NULL;
-    uint64_t* d_zero_count_survivors = NULL;
-    uint32_t* d_output_xors = NULL;
-    cudaDeviceProp properties;
-    cudaError_t error;
-    const uint64_t cube_size = UINT64_C(1) << katan32_exact_hamming_weight(cube_mask);
-    const uint64_t expected_zero_words = (kKatan32DomainSize + 63u) / 64u;
-    const uint64_t needed_blocks = (cube_size + kKatan32CubeThreads - 1u) / kKatan32CubeThreads;
-    uint64_t maximum_blocks;
-    unsigned int grid_size;
-    const uint64_t initial_zero_survivor = ~UINT64_C(1);
-
-    if (schedules == NULL || key_count == 0u || out_output_xors == NULL ||
-        (cube_base & cube_mask) != 0u ||
-        (track_count_v2 && (out_min_count_v2 == NULL || out_key_count_at_min_v2 == NULL)) ||
-        (track_zero_counts &&
-         (out_zero_count_survivors == NULL || zero_count_survivor_words != expected_zero_words))) {
-        return FWHT_ERROR_INVALID_ARGUMENT;
-    }
-    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
-        if (!katan32_exact_round_window_supported(schedules[key_index].start_round,
-                                                  schedules[key_index].rounds)) {
-            return FWHT_ERROR_INVALID_ARGUMENT;
-        }
-    }
-
-    status = fwht_cuda_select_device(gpu_device);
-    if (status != FWHT_SUCCESS) {
-        return status;
-    }
-    error = cudaGetDeviceProperties(&properties, gpu_device);
-    if (error != cudaSuccess) {
-        return katan32_gpu_error(error, __FILE__, __LINE__);
-    }
-    maximum_blocks = static_cast<uint64_t>(properties.maxGridSize[0]);
-    if (maximum_blocks > kKatan32CubeMaxBlocks) {
-        maximum_blocks = kKatan32CubeMaxBlocks;
-    }
-    grid_size = needed_blocks > maximum_blocks
-        ? static_cast<unsigned int>(maximum_blocks)
-        : static_cast<unsigned int>(needed_blocks);
-    if (grid_size == 0u) {
-        grid_size = 1u;
-    }
-
-    error = cudaMalloc(reinterpret_cast<void**>(&d_round_key_bits),
-                       KATAN32_EXACT_ROUND_KEY_BITS * sizeof(*d_round_key_bits));
-    if (error == cudaSuccess) {
-        error = cudaMalloc(reinterpret_cast<void**>(&d_walsh),
-                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_walsh));
-    }
-    if (error == cudaSuccess) {
-        error = cudaMalloc(reinterpret_cast<void**>(&d_output_xors),
-                           key_count * sizeof(*d_output_xors));
-    }
-    if (error == cudaSuccess && track_count_v2) {
-        error = cudaMalloc(reinterpret_cast<void**>(&d_min_count_v2),
-                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_min_count_v2));
-    }
-    if (error == cudaSuccess && track_count_v2) {
-        error = cudaMalloc(reinterpret_cast<void**>(&d_key_count_at_min_v2),
-                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_key_count_at_min_v2));
-    }
-    if (error == cudaSuccess && track_zero_counts) {
-        error = cudaMalloc(reinterpret_cast<void**>(&d_zero_count_survivors),
-                           static_cast<size_t>(expected_zero_words) * sizeof(*d_zero_count_survivors));
-    }
-    if (error != cudaSuccess) {
-        status = error == cudaErrorMemoryAllocation ? FWHT_ERROR_OUT_OF_MEMORY
-                                                     : katan32_gpu_error(error, __FILE__, __LINE__);
-        goto cleanup;
-    }
-
-    if (track_count_v2) {
-        error = cudaMemset(d_min_count_v2,
-                           kKatan32IntegralV2Unseen,
-                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_min_count_v2));
-        if (error == cudaSuccess) {
-            error = cudaMemset(d_key_count_at_min_v2,
-                               0,
-                               static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_key_count_at_min_v2));
-        }
-    }
-    if (error == cudaSuccess && track_zero_counts) {
-        error = cudaMemset(d_zero_count_survivors,
-                           0xff,
-                           static_cast<size_t>(expected_zero_words) * sizeof(*d_zero_count_survivors));
-        if (error == cudaSuccess) {
-            error = cudaMemcpy(d_zero_count_survivors,
-                               &initial_zero_survivor,
-                               sizeof(initial_zero_survivor),
-                               cudaMemcpyHostToDevice);
-        }
-    }
-    if (error != cudaSuccess) {
-        status = katan32_gpu_error(error, __FILE__, __LINE__);
-        goto cleanup;
-    }
-
-    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
-        const katan32_exact_key_t* schedule = schedules + key_index;
-
-        error = cudaMemset(d_walsh,
-                           0,
-                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_walsh));
-        if (error == cudaSuccess) {
-            error = cudaMemcpy(d_round_key_bits,
-                               schedule->round_key_bits,
-                               KATAN32_EXACT_ROUND_KEY_BITS * sizeof(*d_round_key_bits),
-                               cudaMemcpyHostToDevice);
-        }
-        if (error != cudaSuccess) {
-            status = katan32_gpu_error(error, __FILE__, __LINE__);
-            goto cleanup;
-        }
-        katan32_gpu_cube_output_histogram_kernel<<<grid_size, kKatan32CubeThreads>>>(
-            d_round_key_bits,
-            schedule->start_round,
-            schedule->rounds,
-            cube_base,
-            cube_mask,
-            cube_size,
-            d_walsh);
-        error = cudaGetLastError();
-        if (error != cudaSuccess) {
-            status = katan32_gpu_error(error, __FILE__, __LINE__);
-            goto cleanup;
-        }
-        status = fwht_batch_f64_cuda_device_async(d_walsh,
-                                                   static_cast<size_t>(kKatan32DomainSize),
-                                                   1u,
-                                                   0);
-        if (status != FWHT_SUCCESS) {
-            goto cleanup;
-        }
-        if (track_count_v2) {
-            katan32_gpu_cube_update_count_v2_kernel<<<grid_size, kKatan32CubeThreads>>>(
-                d_walsh,
-                cube_size,
-                d_min_count_v2,
-                d_key_count_at_min_v2);
-        }
-        if (track_zero_counts) {
-            katan32_gpu_cube_update_zero_count_kernel<<<grid_size, kKatan32CubeThreads>>>(
-                d_walsh,
-                cube_size,
-                d_zero_count_survivors,
-                expected_zero_words);
-        }
-        katan32_gpu_cube_output_xor_from_walsh_kernel<<<1u, 1u>>>(
-            d_walsh,
-            cube_size,
-            d_output_xors + key_index);
-        error = cudaGetLastError();
-        if (error != cudaSuccess) {
-            status = katan32_gpu_error(error, __FILE__, __LINE__);
-            goto cleanup;
-        }
-    }
-
-    error = cudaMemcpy(out_output_xors,
-                       d_output_xors,
-                       key_count * sizeof(*out_output_xors),
-                       cudaMemcpyDeviceToHost);
-    if (error == cudaSuccess && track_count_v2) {
-        error = cudaMemcpy(out_min_count_v2,
-                           d_min_count_v2,
-                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*out_min_count_v2),
-                           cudaMemcpyDeviceToHost);
-    }
-    if (error == cudaSuccess && track_count_v2) {
-        error = cudaMemcpy(out_key_count_at_min_v2,
-                           d_key_count_at_min_v2,
-                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*out_key_count_at_min_v2),
-                           cudaMemcpyDeviceToHost);
-    }
-    if (error == cudaSuccess && track_zero_counts) {
-        error = cudaMemcpy(out_zero_count_survivors,
-                           d_zero_count_survivors,
-                           static_cast<size_t>(expected_zero_words) * sizeof(*out_zero_count_survivors),
-                           cudaMemcpyDeviceToHost);
-    }
-    if (error != cudaSuccess) {
-        status = katan32_gpu_error(error, __FILE__, __LINE__);
-        goto cleanup;
-    }
-    status = FWHT_SUCCESS;
-
-cleanup:
-    if (d_output_xors != NULL) {
-        cudaFree(d_output_xors);
-    }
-    if (d_zero_count_survivors != NULL) {
-        cudaFree(d_zero_count_survivors);
-    }
-    if (d_key_count_at_min_v2 != NULL) {
-        cudaFree(d_key_count_at_min_v2);
-    }
-    if (d_min_count_v2 != NULL) {
-        cudaFree(d_min_count_v2);
-    }
-    if (d_walsh != NULL) {
-        cudaFree(d_walsh);
-    }
-    if (d_round_key_bits != NULL) {
-        cudaFree(d_round_key_bits);
-    }
-    return status;
-}
-
-static fwht_status_t katan32_gpu_build_codebook(const katan32_exact_key_t* schedule,
 
 #include "../../src/fwht_internal.h"
 #include "katan32_exact.h"
@@ -674,6 +444,233 @@ cleanup:
     free(block_output_xors);
     if (d_block_output_xors != NULL) {
         cudaFree(d_block_output_xors);
+    }
+    if (d_round_key_bits != NULL) {
+        cudaFree(d_round_key_bits);
+    }
+    return status;
+}
+
+static fwht_status_t katan32_gpu_cube_divisibility(
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device) {
+    fwht_status_t status;
+    uint8_t* d_round_key_bits = NULL;
+    double* d_walsh = NULL;
+    uint8_t* d_min_count_v2 = NULL;
+    uint8_t* d_key_count_at_min_v2 = NULL;
+    uint64_t* d_zero_count_survivors = NULL;
+    uint32_t* d_output_xors = NULL;
+    cudaDeviceProp properties;
+    cudaError_t error;
+    const uint64_t cube_size = UINT64_C(1) << katan32_exact_hamming_weight(cube_mask);
+    const uint64_t expected_zero_words = (kKatan32DomainSize + 63u) / 64u;
+    const uint64_t needed_blocks = (cube_size + kKatan32CubeThreads - 1u) / kKatan32CubeThreads;
+    uint64_t maximum_blocks;
+    unsigned int grid_size;
+    const uint64_t initial_zero_survivor = ~UINT64_C(1);
+
+    if (schedules == NULL || key_count == 0u || out_output_xors == NULL ||
+        (cube_base & cube_mask) != 0u ||
+        (track_count_v2 && (out_min_count_v2 == NULL || out_key_count_at_min_v2 == NULL)) ||
+        (track_zero_counts &&
+         (out_zero_count_survivors == NULL || zero_count_survivor_words != expected_zero_words))) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        if (!katan32_exact_round_window_supported(schedules[key_index].start_round,
+                                                  schedules[key_index].rounds)) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    error = cudaGetDeviceProperties(&properties, gpu_device);
+    if (error != cudaSuccess) {
+        return katan32_gpu_error(error, __FILE__, __LINE__);
+    }
+    maximum_blocks = static_cast<uint64_t>(properties.maxGridSize[0]);
+    if (maximum_blocks > kKatan32CubeMaxBlocks) {
+        maximum_blocks = kKatan32CubeMaxBlocks;
+    }
+    grid_size = needed_blocks > maximum_blocks
+        ? static_cast<unsigned int>(maximum_blocks)
+        : static_cast<unsigned int>(needed_blocks);
+    if (grid_size == 0u) {
+        grid_size = 1u;
+    }
+
+    error = cudaMalloc(reinterpret_cast<void**>(&d_round_key_bits),
+                       KATAN32_EXACT_ROUND_KEY_BITS * sizeof(*d_round_key_bits));
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_walsh),
+                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_walsh));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_output_xors),
+                           key_count * sizeof(*d_output_xors));
+    }
+    if (error == cudaSuccess && track_count_v2) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_min_count_v2),
+                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_min_count_v2));
+    }
+    if (error == cudaSuccess && track_count_v2) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_key_count_at_min_v2),
+                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_key_count_at_min_v2));
+    }
+    if (error == cudaSuccess && track_zero_counts) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_zero_count_survivors),
+                           static_cast<size_t>(expected_zero_words) * sizeof(*d_zero_count_survivors));
+    }
+    if (error != cudaSuccess) {
+        status = error == cudaErrorMemoryAllocation ? FWHT_ERROR_OUT_OF_MEMORY
+                                                     : katan32_gpu_error(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+
+    if (track_count_v2) {
+        error = cudaMemset(d_min_count_v2,
+                           kKatan32IntegralV2Unseen,
+                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_min_count_v2));
+        if (error == cudaSuccess) {
+            error = cudaMemset(d_key_count_at_min_v2,
+                               0,
+                               static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_key_count_at_min_v2));
+        }
+    }
+    if (error == cudaSuccess && track_zero_counts) {
+        error = cudaMemset(d_zero_count_survivors,
+                           0xff,
+                           static_cast<size_t>(expected_zero_words) * sizeof(*d_zero_count_survivors));
+        if (error == cudaSuccess) {
+            error = cudaMemcpy(d_zero_count_survivors,
+                               &initial_zero_survivor,
+                               sizeof(initial_zero_survivor),
+                               cudaMemcpyHostToDevice);
+        }
+    }
+    if (error != cudaSuccess) {
+        status = katan32_gpu_error(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        const katan32_exact_key_t* schedule = schedules + key_index;
+
+        error = cudaMemset(d_walsh,
+                           0,
+                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*d_walsh));
+        if (error == cudaSuccess) {
+            error = cudaMemcpy(d_round_key_bits,
+                               schedule->round_key_bits,
+                               KATAN32_EXACT_ROUND_KEY_BITS * sizeof(*d_round_key_bits),
+                               cudaMemcpyHostToDevice);
+        }
+        if (error != cudaSuccess) {
+            status = katan32_gpu_error(error, __FILE__, __LINE__);
+            goto cleanup;
+        }
+        katan32_gpu_cube_output_histogram_kernel<<<grid_size, kKatan32CubeThreads>>>(
+            d_round_key_bits,
+            schedule->start_round,
+            schedule->rounds,
+            cube_base,
+            cube_mask,
+            cube_size,
+            d_walsh);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            status = katan32_gpu_error(error, __FILE__, __LINE__);
+            goto cleanup;
+        }
+        status = fwht_batch_f64_cuda_device_async(d_walsh,
+                                                   static_cast<size_t>(kKatan32DomainSize),
+                                                   1u,
+                                                   0);
+        if (status != FWHT_SUCCESS) {
+            goto cleanup;
+        }
+        if (track_count_v2) {
+            katan32_gpu_cube_update_count_v2_kernel<<<grid_size, kKatan32CubeThreads>>>(
+                d_walsh,
+                cube_size,
+                d_min_count_v2,
+                d_key_count_at_min_v2);
+        }
+        if (track_zero_counts) {
+            katan32_gpu_cube_update_zero_count_kernel<<<grid_size, kKatan32CubeThreads>>>(
+                d_walsh,
+                cube_size,
+                d_zero_count_survivors,
+                expected_zero_words);
+        }
+        katan32_gpu_cube_output_xor_from_walsh_kernel<<<1u, 1u>>>(
+            d_walsh,
+            cube_size,
+            d_output_xors + key_index);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            status = katan32_gpu_error(error, __FILE__, __LINE__);
+            goto cleanup;
+        }
+    }
+
+    error = cudaMemcpy(out_output_xors,
+                       d_output_xors,
+                       key_count * sizeof(*out_output_xors),
+                       cudaMemcpyDeviceToHost);
+    if (error == cudaSuccess && track_count_v2) {
+        error = cudaMemcpy(out_min_count_v2,
+                           d_min_count_v2,
+                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*out_min_count_v2),
+                           cudaMemcpyDeviceToHost);
+    }
+    if (error == cudaSuccess && track_count_v2) {
+        error = cudaMemcpy(out_key_count_at_min_v2,
+                           d_key_count_at_min_v2,
+                           static_cast<size_t>(kKatan32DomainSize) * sizeof(*out_key_count_at_min_v2),
+                           cudaMemcpyDeviceToHost);
+    }
+    if (error == cudaSuccess && track_zero_counts) {
+        error = cudaMemcpy(out_zero_count_survivors,
+                           d_zero_count_survivors,
+                           static_cast<size_t>(expected_zero_words) * sizeof(*out_zero_count_survivors),
+                           cudaMemcpyDeviceToHost);
+    }
+    if (error != cudaSuccess) {
+        status = katan32_gpu_error(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    status = FWHT_SUCCESS;
+
+cleanup:
+    if (d_output_xors != NULL) {
+        cudaFree(d_output_xors);
+    }
+    if (d_zero_count_survivors != NULL) {
+        cudaFree(d_zero_count_survivors);
+    }
+    if (d_key_count_at_min_v2 != NULL) {
+        cudaFree(d_key_count_at_min_v2);
+    }
+    if (d_min_count_v2 != NULL) {
+        cudaFree(d_min_count_v2);
+    }
+    if (d_walsh != NULL) {
+        cudaFree(d_walsh);
     }
     if (d_round_key_bits != NULL) {
         cudaFree(d_round_key_bits);
