@@ -144,3 +144,21 @@ The integral command also accepts `--v2-csv-output`, `--zero-csv-output`, and
 `--report-output` for all-output component divisibility and constant-parity
 reports. It supports `--cube-mask-sweep`, CPU/OpenMP/GPU backends, and
 `--gpu-device` with the same triple sampling semantics.
+
+`--cube-mask-sweep-3-active` evaluates all $\binom{32}{3}=4960$ cubes with
+three active input positions. Each cube contains eight points. In this mode,
+`--cube-base` is a fixed-coordinate template: its bits are retained for the 29
+inactive coordinates of each cube and cleared where a coordinate is active.
+Omit `--cube-base` to fix every inactive coordinate to zero. Combine it with
+`--zero-tweak` to hold every sampled tweak at zero; otherwise, each sampled
+configuration derives a deterministic key and tweak triple.
+
+```bash
+./build/chilow32_integral \
+  --rounds 6 \
+  --num-keys 50 --seed 0x1234 \
+  --zero-tweak \
+  --cube-mask-sweep-3-active \
+  --cube-base 0xa5a5a5a5 \
+  --backend gpu --gpu-device 0
+```

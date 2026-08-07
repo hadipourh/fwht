@@ -33,7 +33,8 @@ static fwht_status_t chilow32_integral_gpu_cube_divisibility(
     bool key_high_set; \
     bool key_low_set; \
     bool tweak_set; \
-    bool zero_tweak;
+    bool zero_tweak; \
+    bool cube_mask_sweep_3_active;
 #define SIMON32_INTEGRAL_PARSE_KEY(text, options) ((void)(text), (void)(options), 0)
 #define SIMON32_INTEGRAL_PARSE_EXTRA_OPTION(argument, argc, argv, index, options) \
     (strcmp((argument), "--key-high") == 0 ? \
@@ -45,7 +46,9 @@ static fwht_status_t chilow32_integral_gpu_cube_divisibility(
      strcmp((argument), "--tweak") == 0 ? \
         ((++(*(index)) >= (argc) || !simon32_integral_parse_u64((argv)[*(index)], &(options)->tweak)) ? \
             -1 : ((options)->tweak_set = true, (options)->key_is_set = true, 1)) : \
-     strcmp((argument), "--zero-tweak") == 0 ? ((options)->zero_tweak = true, 1) : 0)
+      strcmp((argument), "--zero-tweak") == 0 ? ((options)->zero_tweak = true, 1) : \
+      strcmp((argument), "--cube-mask-sweep-3-active") == 0 ? \
+          ((options)->cube_mask_sweep_3_active = true, 1) : 0)
 #define SIMON32_INTEGRAL_VALIDATE_EXTRA_OPTIONS(options) \
     (!(options)->zero_tweak || (!(options)->key_is_set && (options)->key_count_is_set)) && \
     (!(options)->key_is_set || ((options)->key_high_set && (options)->key_low_set && (options)->tweak_set))
@@ -67,6 +70,15 @@ static fwht_status_t chilow32_integral_gpu_cube_divisibility(
             fprintf((output), "  tweak: fixed 0x0000000000000000\n"); \
         } \
     } while (0)
+#define SIMON32_INTEGRAL_HAS_ACTIVE_3_SWEEP(options) \
+    ((options)->cube_mask_sweep_3_active)
+#define SIMON32_INTEGRAL_ACTIVE_3_SWEEP_SYNOPSIS \
+    " | --cube-mask-sweep-3-active"
+#define SIMON32_INTEGRAL_ACTIVE_3_SWEEP_USAGE \
+    "  --cube-mask-sweep-3-active  Evaluate all 4960 cubes with three active input bits.\n"
+#define SIMON32_INTEGRAL_ACTIVE_3_SWEEP_DETAILS \
+    "--cube-mask-sweep-3-active evaluates all three-active-bit masks. Its --cube-base is\n" \
+    "a fixed-value template retained only on each cube's inactive coordinates.\n"
 #define SIMON32_INTEGRAL_INIT_SCHEDULE(schedule, options, random_state) \
     chilow32_exact_init_key((schedule), \
                             (options)->key_is_set ? (options)->key_high : simon32_integral_splitmix64_next((random_state)), \

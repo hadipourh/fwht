@@ -102,6 +102,22 @@
     ((void)(output), (void)(options))
 #endif
 
+#ifndef SIMON32_INTEGRAL_HAS_ACTIVE_3_SWEEP
+#define SIMON32_INTEGRAL_HAS_ACTIVE_3_SWEEP(options) ((void)(options), 0)
+#endif
+
+#ifndef SIMON32_INTEGRAL_ACTIVE_3_SWEEP_SYNOPSIS
+#define SIMON32_INTEGRAL_ACTIVE_3_SWEEP_SYNOPSIS ""
+#endif
+
+#ifndef SIMON32_INTEGRAL_ACTIVE_3_SWEEP_USAGE
+#define SIMON32_INTEGRAL_ACTIVE_3_SWEEP_USAGE ""
+#endif
+
+#ifndef SIMON32_INTEGRAL_ACTIVE_3_SWEEP_DETAILS
+#define SIMON32_INTEGRAL_ACTIVE_3_SWEEP_DETAILS ""
+#endif
+
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -163,7 +179,7 @@ typedef struct {
 static void simon32_integral_print_usage(const char* program) {
     fprintf(stderr,
                 "Usage: %s --rounds <n> (" SIMON32_INTEGRAL_KEY_SYNOPSIS " | --num-keys <n> --seed <hex64>) \\\n"
-                "            (--cube-mask <hex32> | --cube-mask-sweep) [options]\n"
+                "            (--cube-mask <hex32> | --cube-mask-sweep" SIMON32_INTEGRAL_ACTIVE_3_SWEEP_SYNOPSIS ") [options]\n"
             "\n"
             "Options:\n"
             "  --rounds <n>          Number of " SIMON32_INTEGRAL_CIPHER_NAME
@@ -174,6 +190,7 @@ static void simon32_integral_print_usage(const char* program) {
             "  --cube-mask <hex32>   Free input coordinates of one cube.\n"
             "  --cube-mask-sweep     Evaluate 32 cubes with exactly one inactive input bit.\n"
             "  --cube-base <hex32>   Fixed input coordinates (default: 0).\n"
+            SIMON32_INTEGRAL_ACTIVE_3_SWEEP_USAGE
             "  --v2-csv-output <path>  Write top component-count divisibility candidates.\n"
             "  --v2-top <n>          Candidates to retain in the divisibility CSV (default: 256).\n"
             "  --zero-csv-output <path>  Write components with zero ones for every tested key.\n"
@@ -185,10 +202,12 @@ static void simon32_integral_print_usage(const char* program) {
             "  --force               Required for cubes with 2^27 points and all-output divisibility.\n"
             "  --help                Show this message.\n"
             "\n"
-            "The cube is { cube_base XOR subset(cube_mask) }. cube_base must not set a free bit.\n"
+            "The cube is { cube_base XOR subset(cube_mask) }. A direct --cube-mask base must not\n"
+            "set a free bit.\n"
             "--cube-mask-sweep fixes cube_base to zero and evaluates UINT32_MAX with each\n"
             "input bit cleared in turn; optional output paths gain .inactive-bit-00 through\n"
             ".inactive-bit-31 suffixes. Each sweep cube has 2^31 points and requires --force.\n"
+            SIMON32_INTEGRAL_ACTIVE_3_SWEEP_DETAILS
             "Without an auxiliary output, this tool checks constant XOR sums of encrypted cube\n"
             "outputs and reports masks whose component sums are constant over tested keys.\n"
             "Divisibility computes every output component count through one output histogram\n"
@@ -442,15 +461,17 @@ static int simon32_integral_parse_options(int argc,
         fputs("Error: --num-keys requires --seed, and --seed is only valid with --num-keys.\n", stderr);
         return -1;
     }
-    if (options->cube_mask_is_set == options->cube_mask_sweep) {
-        fputs("Error: choose exactly one of --cube-mask or --cube-mask-sweep.\n", stderr);
+    if ((options->cube_mask_is_set ? 1 : 0) + (options->cube_mask_sweep ? 1 : 0) +
+        (SIMON32_INTEGRAL_HAS_ACTIVE_3_SWEEP(options) ? 1 : 0) != 1) {
+        fputs("Error: choose exactly one cube-mask selection mode.\n", stderr);
         return -1;
     }
     if (options->cube_mask_sweep && options->cube_base != 0u) {
         fputs("Error: --cube-mask-sweep requires --cube-base 0.\n", stderr);
         return -1;
     }
-    if (!options->cube_mask_sweep && (options->cube_base & options->cube_mask) != 0u) {
+    if (!options->cube_mask_sweep && !SIMON32_INTEGRAL_HAS_ACTIVE_3_SWEEP(options) &&
+        (options->cube_base & options->cube_mask) != 0u) {
         fputs("Error: --cube-base must not set a bit selected by --cube-mask.\n", stderr);
         return -1;
     }
@@ -1099,6 +1120,14 @@ static uint32_t simon32_integral_sweep_cube_mask(unsigned int inactive_bit) {
     return UINT32_MAX ^ (UINT32_C(1) << inactive_bit);
 }
 
+static uint32_t simon32_integral_active_3_sweep_cube_mask(unsigned int first_active_bit,
+                                                           unsigned int second_active_bit,
+                                                           unsigned int third_active_bit) {
+    return (UINT32_C(1) << first_active_bit) |
+           (UINT32_C(1) << second_active_bit) |
+           (UINT32_C(1) << third_active_bit);
+}
+
 static char* simon32_integral_sweep_output_path(const char* output_path,
                                                  unsigned int inactive_bit) {
     const size_t output_length = strlen(output_path);
@@ -1111,6 +1140,26 @@ static char* simon32_integral_sweep_output_path(const char* output_path,
                  "%s.inactive-bit-%02u",
                  output_path,
                  inactive_bit);
+    }
+    return suffixed_path;
+}
+
+static char* simon32_integral_active_3_sweep_output_path(const char* output_path,
+                                                          unsigned int first_active_bit,
+                                                          unsigned int second_active_bit,
+                                                          unsigned int third_active_bit) {
+    const size_t output_length = strlen(output_path);
+    const size_t suffix_length = sizeof(".active-bits-31-31-31");
+    char* suffixed_path = (char*)malloc(output_length + suffix_length);
+
+    if (suffixed_path != NULL) {
+        snprintf(suffixed_path,
+                 output_length + suffix_length,
+                 "%s.active-bits-%02u-%02u-%02u",
+                 output_path,
+                 first_active_bit,
+                 second_active_bit,
+                 third_active_bit);
     }
     return suffixed_path;
 }
@@ -1195,6 +1244,112 @@ static int simon32_integral_run_cube_mask_sweep(int argc, char** argv) {
     return 0;
 }
 
+static int simon32_integral_run_active_3_cube_mask_sweep(int argc,
+                                                          char** argv,
+                                                          uint32_t cube_base_template) {
+    unsigned int first_active_bit;
+
+    for (first_active_bit = 0u;
+         first_active_bit + 2u < SIMON32_EXACT_BLOCK_BITS;
+         ++first_active_bit) {
+        unsigned int second_active_bit;
+
+        for (second_active_bit = first_active_bit + 1u;
+             second_active_bit + 1u < SIMON32_EXACT_BLOCK_BITS;
+             ++second_active_bit) {
+            unsigned int third_active_bit;
+
+            for (third_active_bit = second_active_bit + 1u;
+                 third_active_bit < SIMON32_EXACT_BLOCK_BITS;
+                 ++third_active_bit) {
+                char cube_mask_text[11];
+                char cube_base_text[11];
+                char** sweep_argv = (char**)malloc(((size_t)argc + 2u) * sizeof(*sweep_argv));
+                char** output_paths = (char**)calloc((size_t)argc, sizeof(*output_paths));
+                const uint32_t cube_mask = simon32_integral_active_3_sweep_cube_mask(
+                    first_active_bit, second_active_bit, third_active_bit);
+                const uint32_t cube_base = cube_base_template & ~cube_mask;
+                int sweep_argc = 0;
+                size_t output_path_count = 0u;
+                int index;
+                int exit_code;
+
+                if (sweep_argv == NULL || output_paths == NULL) {
+                    fputs("Error: unable to allocate active-3 cube-mask sweep arguments.\n", stderr);
+                    free(output_paths);
+                    free(sweep_argv);
+                    return 1;
+                }
+                snprintf(cube_mask_text, sizeof(cube_mask_text), "0x%08" PRIx32, cube_mask);
+                snprintf(cube_base_text, sizeof(cube_base_text), "0x%08" PRIx32, cube_base);
+                sweep_argv[sweep_argc++] = argv[0];
+                for (index = 1; index < argc; ++index) {
+                    if (strcmp(argv[index], "--cube-mask-sweep-3-active") == 0) {
+                        sweep_argv[sweep_argc++] = "--cube-mask";
+                        sweep_argv[sweep_argc++] = cube_mask_text;
+                        continue;
+                    }
+                    if (strcmp(argv[index], "--cube-base") == 0) {
+                        if (++index >= argc) {
+                            fputs("Error: malformed active-3 cube-mask sweep base option.\n", stderr);
+                            free(output_paths);
+                            free(sweep_argv);
+                            return 1;
+                        }
+                        sweep_argv[sweep_argc++] = "--cube-base";
+                        sweep_argv[sweep_argc++] = cube_base_text;
+                        continue;
+                    }
+                    if (simon32_integral_is_sweep_output_option(argv[index])) {
+                        char* output_path;
+
+                        if (++index >= argc) {
+                            fputs("Error: malformed active-3 cube-mask sweep output option.\n", stderr);
+                            free(output_paths);
+                            free(sweep_argv);
+                            return 1;
+                        }
+                        output_path = simon32_integral_active_3_sweep_output_path(
+                            argv[index], first_active_bit, second_active_bit, third_active_bit);
+                        if (output_path == NULL) {
+                            fputs("Error: unable to allocate active-3 cube-mask sweep output path.\n", stderr);
+                            while (output_path_count > 0u) {
+                                free(output_paths[--output_path_count]);
+                            }
+                            free(output_paths);
+                            free(sweep_argv);
+                            return 1;
+                        }
+                        output_paths[output_path_count++] = output_path;
+                        sweep_argv[sweep_argc++] = argv[index - 1];
+                        sweep_argv[sweep_argc++] = output_path;
+                        continue;
+                    }
+                    sweep_argv[sweep_argc++] = argv[index];
+                }
+
+                printf("Active-3 cube-mask sweep: active input bits %u, %u, %u, "
+                       "free mask %s, fixed base %s\n",
+                       first_active_bit,
+                       second_active_bit,
+                       third_active_bit,
+                       cube_mask_text,
+                       cube_base_text);
+                exit_code = main(sweep_argc, sweep_argv);
+                while (output_path_count > 0u) {
+                    free(output_paths[--output_path_count]);
+                }
+                free(output_paths);
+                free(sweep_argv);
+                if (exit_code != 0) {
+                    return exit_code;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     simon32_integral_options_t options;
     simon32_integral_constant_sum_t constant_sum;
@@ -1225,6 +1380,10 @@ int main(int argc, char** argv) {
     }
     if (options.cube_mask_sweep) {
         return simon32_integral_run_cube_mask_sweep(argc, argv);
+    }
+    if (SIMON32_INTEGRAL_HAS_ACTIVE_3_SWEEP(&options)) {
+        return simon32_integral_run_active_3_cube_mask_sweep(
+            argc, argv, options.cube_base);
     }
 
     cube_dimension = simon32_exact_hamming_weight(options.cube_mask);

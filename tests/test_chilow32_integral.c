@@ -10,6 +10,8 @@
 int main(void) {
     simon32_integral_options_t options;
     simon32_integral_options_t invalid_options;
+    simon32_integral_options_t random_options;
+    simon32_integral_options_t active_3_options;
     chilow32_exact_key_t schedule;
     chilow32_exact_key_t expected_schedule;
     uint64_t random_state;
@@ -22,6 +24,18 @@ int main(void) {
         "chilow32_integral", "--rounds", "4",
         "--key-high", "0x1", "--key-low", "0x2", "--tweak", "0x3", "--zero-tweak",
         "--cube-mask", "0x1"
+    };
+    char* random_argv[] = {
+        "chilow32_integral", "--rounds", "4", "--num-keys", "2", "--seed", "0x1234",
+        "--cube-mask", "0x1"
+    };
+    char* active_3_argv[] = {
+        "chilow32_integral", "--rounds", "4", "--num-keys", "2", "--seed", "0x1234",
+        "--zero-tweak", "--cube-mask-sweep-3-active", "--cube-base", "0xa5a5a5a5"
+    };
+    char* conflicting_active_3_argv[] = {
+        "chilow32_integral", "--rounds", "4", "--num-keys", "2", "--seed", "0x1234",
+        "--cube-mask-sweep", "--cube-mask-sweep-3-active"
     };
 
     if (simon32_integral_parse_options(
@@ -39,6 +53,30 @@ int main(void) {
         fputs("ChiLow zero-tweak accepted a fixed configuration.\n", stderr);
         return 1;
     }
+    if (simon32_integral_parse_options(
+            (int)(sizeof(random_argv) / sizeof(random_argv[0])), random_argv, &random_options) != 0 ||
+        random_options.zero_tweak || random_options.cube_mask_sweep ||
+        SIMON32_INTEGRAL_HAS_ACTIVE_3_SWEEP(&random_options)) {
+        fputs("ChiLow random key-and-tweak options were not parsed correctly.\n", stderr);
+        return 1;
+    }
+    if (simon32_integral_parse_options(
+            (int)(sizeof(active_3_argv) / sizeof(active_3_argv[0])),
+            active_3_argv,
+            &active_3_options) != 0 ||
+        !active_3_options.zero_tweak || !SIMON32_INTEGRAL_HAS_ACTIVE_3_SWEEP(&active_3_options) ||
+        active_3_options.cube_mask_is_set || active_3_options.cube_mask_sweep ||
+        active_3_options.cube_base != UINT32_C(0xa5a5a5a5)) {
+        fputs("ChiLow active-three cube sweep options were not parsed correctly.\n", stderr);
+        return 1;
+    }
+    if (simon32_integral_parse_options(
+            (int)(sizeof(conflicting_active_3_argv) / sizeof(conflicting_active_3_argv[0])),
+            conflicting_active_3_argv,
+            &invalid_options) == 0) {
+        fputs("ChiLow active-three cube sweep accepted another sweep mode.\n", stderr);
+        return 1;
+    }
     random_state = UINT64_C(0x1234);
     expected_state = UINT64_C(0x1234);
     if (!SIMON32_INTEGRAL_INIT_SCHEDULE(&schedule, &options, &random_state) ||
@@ -52,6 +90,60 @@ int main(void) {
         memcmp(&schedule, &expected_schedule, sizeof(schedule)) != 0) {
         fputs("ChiLow zero-tweak sampling did not preserve the key-only stream.\n", stderr);
         return 1;
+    }
+    random_state = UINT64_C(0x1234);
+    expected_state = UINT64_C(0x1234);
+    if (!SIMON32_INTEGRAL_INIT_SCHEDULE(&schedule, &random_options, &random_state) ||
+        !chilow32_exact_init_key(
+            &expected_schedule,
+            simon32_integral_splitmix64_next(&expected_state),
+            simon32_integral_splitmix64_next(&expected_state),
+            simon32_integral_splitmix64_next(&expected_state),
+            random_options.rounds) ||
+        random_state != expected_state ||
+        memcmp(&schedule, &expected_schedule, sizeof(schedule)) != 0) {
+        fputs("ChiLow random sampling did not retain the key-and-tweak stream.\n", stderr);
+        return 1;
+    }
+    {
+        uint32_t active_mask_count = 0u;
+        char* output_path;
+        unsigned int first_active_bit;
+
+        for (first_active_bit = 0u;
+             first_active_bit + 2u < CHILOW32_EXACT_BLOCK_BITS;
+             ++first_active_bit) {
+            unsigned int second_active_bit;
+
+            for (second_active_bit = first_active_bit + 1u;
+                 second_active_bit + 1u < CHILOW32_EXACT_BLOCK_BITS;
+                 ++second_active_bit) {
+                unsigned int third_active_bit;
+
+                for (third_active_bit = second_active_bit + 1u;
+                     third_active_bit < CHILOW32_EXACT_BLOCK_BITS;
+                     ++third_active_bit) {
+                    const uint32_t cube_mask = simon32_integral_active_3_sweep_cube_mask(
+                        first_active_bit, second_active_bit, third_active_bit);
+
+                    if (simon32_exact_hamming_weight(cube_mask) != 3u) {
+                        fputs("ChiLow active-three sweep generated an invalid cube mask.\n", stderr);
+                        return 1;
+                    }
+                    ++active_mask_count;
+                }
+            }
+        }
+        output_path = simon32_integral_active_3_sweep_output_path("integral.csv", 0u, 1u, 2u);
+        if (active_mask_count != 4960u ||
+            simon32_integral_active_3_sweep_cube_mask(0u, 1u, 2u) != UINT32_C(0x7) ||
+            (active_3_options.cube_base & ~UINT32_C(0x7)) != UINT32_C(0xa5a5a5a0) ||
+            output_path == NULL || strcmp(output_path, "integral.csv.active-bits-00-01-02") != 0) {
+            free(output_path);
+            fputs("ChiLow active-three sweep enumeration is incorrect.\n", stderr);
+            return 1;
+        }
+        free(output_path);
     }
     {
         const char* temporary_directory = getenv("TMPDIR");
