@@ -1509,10 +1509,6 @@ bool fwht_gpu_chunked_enabled(void) {
     return g_fwht_chunked_enabled;
 }
 
-fwht_status_t fwht_gpu_select_device(int device_id) {
-    return fwht_cuda_select_device(device_id);
-}
-
 fwht_status_t fwht_cuda_select_device(int device_id) {
     const int selected_device = device_id;
     int device_count = 0;
@@ -1548,6 +1544,10 @@ fwht_status_t fwht_cuda_select_device(int device_id) {
     }
 
     return fwht_cuda_ensure_device_state();
+}
+
+fwht_status_t fwht_gpu_select_device(int device_id) {
+    return fwht_cuda_select_device(device_id);
 }
 
 /* ============================================================================
