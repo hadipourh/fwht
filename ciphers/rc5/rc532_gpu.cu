@@ -195,19 +195,37 @@ static fwht_status_t rc532_gpu_prepare(const rc532_exact_key_t* schedule,
                                        uint16_t** out_subkeys,
                                        cudaDeviceProp* out_properties) {
     const size_t subkey_count = 2u * ((size_t)schedule->total_rounds + 1u);
+    fwht_status_t status;
+    cudaError_t error;
     if (!rc532_gpu_schedule_valid(schedule) || out_subkeys == NULL || out_properties == NULL) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    if (fwht_cuda_select_device(gpu_device) != FWHT_SUCCESS ||
-        cudaGetDeviceProperties(out_properties, gpu_device) != cudaSuccess ||
-        cudaMalloc(reinterpret_cast<void**>(out_subkeys), subkey_count * sizeof(**out_subkeys)) != cudaSuccess ||
-        cudaMemcpy(*out_subkeys, schedule->subkeys, subkey_count * sizeof(**out_subkeys),
-                   cudaMemcpyHostToDevice) != cudaSuccess) {
-        if (*out_subkeys != NULL) {
-            cudaFree(*out_subkeys);
-            *out_subkeys = NULL;
-        }
-        return FWHT_ERROR_CUDA;
+
+    *out_subkeys = NULL;
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) {
+        fprintf(stderr, "RC5-32 GPU: unable to select CUDA device %d (%s).\n",
+                gpu_device, fwht_error_string(status));
+        return status;
+    }
+
+    error = cudaGetDeviceProperties(out_properties, gpu_device);
+    if (error != cudaSuccess) {
+        return rc532_gpu_report(error, __FILE__, __LINE__);
+    }
+
+    error = cudaMalloc(reinterpret_cast<void**>(out_subkeys),
+                       subkey_count * sizeof(**out_subkeys));
+    if (error != cudaSuccess) {
+        return rc532_gpu_report(error, __FILE__, __LINE__);
+    }
+
+    error = cudaMemcpy(*out_subkeys, schedule->subkeys,
+                       subkey_count * sizeof(**out_subkeys), cudaMemcpyHostToDevice);
+    if (error != cudaSuccess) {
+        cudaFree(*out_subkeys);
+        *out_subkeys = NULL;
+        return rc532_gpu_report(error, __FILE__, __LINE__);
     }
     return FWHT_SUCCESS;
 }

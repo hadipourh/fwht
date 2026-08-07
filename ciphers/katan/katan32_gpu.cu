@@ -2572,6 +2572,7 @@ katan32_exact_gpu_context_t* fwht_katan32_gpu_context_create(size_t spectrum_len
     size_t spectrum_bytes;
     size_t fixed_bytes;
     cudaError_t error;
+    fwht_status_t status;
 
     if (spectrum_length != static_cast<size_t>(kKatan32DomainSize) || max_chunk_size == 0u ||
         max_top_k == 0u || max_top_k > kKatan32TopKMax ||
@@ -2579,7 +2580,10 @@ katan32_exact_gpu_context_t* fwht_katan32_gpu_context_create(size_t spectrum_len
         max_chunk_size * spectrum_length > SIZE_MAX / sizeof(*ctx->d_spectra)) {
         return NULL;
     }
-    if (fwht_cuda_select_device(gpu_device) != FWHT_SUCCESS) {
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) {
+        fprintf(stderr, "KATAN32 GPU context: unable to select CUDA device %d (%s).\n",
+                gpu_device, fwht_error_string(status));
         return NULL;
     }
     error = cudaGetDeviceProperties(&properties, gpu_device);
