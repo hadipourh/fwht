@@ -13,6 +13,44 @@ static int check_equal_u32(const char* label, uint32_t actual, uint32_t expected
     return 1;
 }
 
+static uint32_t specialized_chi15(uint32_t value) {
+    const uint32_t rotate_right_one = ((value >> 1u) | (value << 14u)) & UINT32_C(0x7fff);
+    const uint32_t rotate_right_two = ((value >> 2u) | (value << 13u)) & UINT32_C(0x7fff);
+
+    return (value ^ ((~rotate_right_one) & rotate_right_two)) & UINT32_C(0x7fff);
+}
+
+static uint32_t specialized_chi17(uint32_t value) {
+    const uint32_t rotate_right_one = ((value >> 1u) | (value << 16u)) & UINT32_C(0x1ffff);
+    const uint32_t rotate_right_two = ((value >> 2u) | (value << 15u)) & UINT32_C(0x1ffff);
+
+    return (value ^ ((~rotate_right_one) & rotate_right_two)) & UINT32_C(0x1ffff);
+}
+
+static uint32_t specialized_chichi(uint32_t input) {
+    const uint32_t lower = specialized_chi15(input & UINT32_C(0x7fff));
+    const uint32_t upper = specialized_chi17((input >> 15u) & UINT32_C(0x1ffff));
+    uint32_t linear_mix = 0u;
+
+    linear_mix |= (((input >> 16u) ^ (input >> 13u)) & 1u) << 13u;
+    linear_mix |= (((input >> 15u) ^ (input >> 14u)) & 1u) << 14u;
+    linear_mix |= (((input >> 13u) ^ (input >> 15u) ^ (input >> 16u)) & 1u) << 15u;
+    linear_mix |= (((input >> 16u) ^ (input >> 14u)) & 1u) << 16u;
+    return ((upper << 15u) | lower) ^ linear_mix;
+}
+
+static uint32_t specialized_decrypt(const chilow32_exact_key_t* schedule,
+                                    uint32_t ciphertext) {
+    uint32_t state = ciphertext ^ schedule->initial_key_xor;
+    unsigned int round;
+
+    for (round = 0u; round < schedule->rounds; ++round) {
+        state = chilow_apply_linear32(specialized_chichi(state), schedule->linear_matrix);
+        state ^= schedule->round_injections[round];
+    }
+    return state;
+}
+
 static uint32_t cube_output_xor_reference(const chilow32_exact_key_t* schedule,
                                           uint32_t cube_base,
                                           uint32_t cube_mask) {
@@ -103,6 +141,8 @@ int main(void) {
                                                                       &plan,
                                                                       ciphertext,
                                                                       rounds);
+            uint32_t generated_ciphertext = ciphertext;
+            unsigned int input_index;
 
             if (!chilow32_exact_init_key(&schedule, key_high, key_low, tweak, rounds) ||
                 !check_equal_u32("ChiLow-32 direct decryption path",
@@ -114,6 +154,17 @@ int main(void) {
                 chilow32_exact_context_release(&context);
                 chilow_data_environment_release(&environment);
                 return 1;
+            }
+            for (input_index = 0u; input_index < 64u; ++input_index) {
+                generated_ciphertext = generated_ciphertext * UINT32_C(0x9e3779b9) +
+                    UINT32_C(0x7f4a7c15);
+                if (!check_equal_u32("ChiLow-32 specialized decryption path",
+                                     specialized_decrypt(&schedule, generated_ciphertext),
+                                     chilow32_exact_decrypt_block(&schedule, generated_ciphertext))) {
+                    chilow32_exact_context_release(&context);
+                    chilow_data_environment_release(&environment);
+                    return 1;
+                }
             }
         }
     }

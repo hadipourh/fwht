@@ -138,11 +138,54 @@ static fwht_status_t chilow32_gpu_prepare_params(Chilow32GpuResources* resources
     return FWHT_SUCCESS;
 }
 
+__device__ __forceinline__ uint32_t chilow32_chi15_device(uint32_t value) {
+    const uint32_t rotate_right_one = ((value >> 1u) | (value << 14u)) & UINT32_C(0x7fff);
+    const uint32_t rotate_right_two = ((value >> 2u) | (value << 13u)) & UINT32_C(0x7fff);
+
+    return (value ^ ((~rotate_right_one) & rotate_right_two)) & UINT32_C(0x7fff);
+}
+
+__device__ __forceinline__ uint32_t chilow32_chi17_device(uint32_t value) {
+    const uint32_t rotate_right_one = ((value >> 1u) | (value << 16u)) & UINT32_C(0x1ffff);
+    const uint32_t rotate_right_two = ((value >> 2u) | (value << 15u)) & UINT32_C(0x1ffff);
+
+    return (value ^ ((~rotate_right_one) & rotate_right_two)) & UINT32_C(0x1ffff);
+}
+
+__device__ __forceinline__ uint32_t chilow32_chichi_device(uint32_t input) {
+    const uint32_t lower = chilow32_chi15_device(input & UINT32_C(0x7fff));
+    const uint32_t upper = chilow32_chi17_device((input >> 15u) & UINT32_C(0x1ffff));
+    uint32_t linear_mix = 0u;
+
+    linear_mix |= (((input >> 16u) ^ (input >> 13u)) & 1u) << 13u;
+    linear_mix |= (((input >> 15u) ^ (input >> 14u)) & 1u) << 14u;
+    linear_mix |= (((input >> 13u) ^ (input >> 15u) ^ (input >> 16u)) & 1u) << 15u;
+    linear_mix |= (((input >> 16u) ^ (input >> 14u)) & 1u) << 16u;
+    return ((upper << 15u) | lower) ^ linear_mix;
+}
+
+__device__ __forceinline__ uint32_t chilow32_apply_linear_device(
+    uint32_t input,
+    const uint32_t linear_matrix[32]) {
+    uint32_t output = 0u;
+
+    #pragma unroll
+    for (unsigned int bit = 0u; bit < 32u; ++bit) {
+        output |= (__popc(linear_matrix[bit] & input) & 1u) << bit;
+    }
+    return output;
+}
+
 __device__ __forceinline__ uint32_t chilow32_decrypt_device(const ChilowCudaParams* params,
                                                               unsigned int rounds,
                                                               uint32_t ciphertext) {
-    const uint64_t state = static_cast<uint64_t>(ciphertext) ^ params->plan.initial_key_xor;
-    return static_cast<uint32_t>(chilow_cuda_forward_window(params, state, 0u, rounds));
+    uint32_t state = ciphertext ^ static_cast<uint32_t>(params->plan.initial_key_xor);
+
+    for (unsigned int round = 0u; round < rounds; ++round) {
+        state = chilow32_apply_linear_device(chilow32_chichi_device(state), params->linear32);
+        state ^= static_cast<uint32_t>(params->plan.round_injections[round]);
+    }
+    return state;
 }
 
 __device__ __forceinline__ uint32_t chilow32_encrypt_device(const ChilowCudaParams* params,
