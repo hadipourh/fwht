@@ -659,6 +659,68 @@ fwht_status_t chilow32_exact_gpu_cube_output_xor(const chilow32_exact_key_t* sch
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 }
 
+fwht_status_t chilow32_exact_gpu_cube_divisibility(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device) {
+    return chilow32_exact_gpu_cube_divisibility_with_progress(
+        schedules,
+        key_count,
+        cube_base,
+        cube_mask,
+        track_count_v2,
+        track_zero_counts,
+        out_min_count_v2,
+        out_key_count_at_min_v2,
+        out_zero_count_survivors,
+        zero_count_survivor_words,
+        out_output_xors,
+        gpu_device,
+        NULL,
+        NULL);
+}
+
+fwht_status_t chilow32_exact_gpu_cube_divisibility_with_progress(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device,
+    chilow32_exact_progress_callback_t progress_callback,
+    void* progress_user_data) {
+    (void)schedules;
+    (void)key_count;
+    (void)cube_base;
+    (void)cube_mask;
+    (void)track_count_v2;
+    (void)track_zero_counts;
+    (void)out_min_count_v2;
+    (void)out_key_count_at_min_v2;
+    (void)out_zero_count_survivors;
+    (void)zero_count_survivor_words;
+    (void)out_output_xors;
+    (void)gpu_device;
+    (void)progress_callback;
+    (void)progress_user_data;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
 fwht_status_t chilow32_exact_gpu_linear_input_spectrum_from_output_mask(
     const chilow32_exact_key_t* schedule,
     uint32_t output_mask,

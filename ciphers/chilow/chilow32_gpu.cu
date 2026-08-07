@@ -33,12 +33,20 @@ struct Chilow32GpuResources {
     uint32_t* inverse_17 = nullptr;
     uint32_t* codebook = nullptr;
     double* spectrum = nullptr;
+    uint8_t* min_count_v2 = nullptr;
+    uint8_t* key_count_at_min_v2 = nullptr;
+    uint64_t* zero_count_survivors = nullptr;
+    uint32_t* output_xors = nullptr;
     unsigned long long* scalar_sum = nullptr;
     uint32_t* scalar_xor = nullptr;
 
     ~Chilow32GpuResources() {
         if (scalar_xor != nullptr) (void)cudaFree(scalar_xor);
         if (scalar_sum != nullptr) (void)cudaFree(scalar_sum);
+        if (output_xors != nullptr) (void)cudaFree(output_xors);
+        if (zero_count_survivors != nullptr) (void)cudaFree(zero_count_survivors);
+        if (key_count_at_min_v2 != nullptr) (void)cudaFree(key_count_at_min_v2);
+        if (min_count_v2 != nullptr) (void)cudaFree(min_count_v2);
         if (spectrum != nullptr) (void)cudaFree(spectrum);
         if (codebook != nullptr) (void)cudaFree(codebook);
         if (params != nullptr) (void)cudaFree(params);
@@ -65,6 +73,17 @@ static bool chilow32_gpu_valid_schedule(const chilow32_exact_key_t* schedule) {
     return schedule != nullptr && chilow32_exact_rounds_supported(schedule->rounds);
 }
 
+static void chilow32_gpu_set_forward_params(ChilowCudaParams* host_params,
+                                             const chilow32_exact_key_t* schedule) {
+    host_params->plan.variant = 32;
+    host_params->plan.mask = CHILOW_MASK_32;
+    host_params->plan.initial_key_xor = schedule->initial_key_xor;
+    for (unsigned int round = 0u; round < CHILOW32_EXACT_MAX_ROUNDS; ++round) {
+        host_params->plan.round_injections[round] = schedule->round_injections[round];
+    }
+    memcpy(host_params->linear32, schedule->linear_matrix, sizeof(host_params->linear32));
+}
+
 static fwht_status_t chilow32_gpu_prepare_params(Chilow32GpuResources* resources,
                                                  const chilow32_exact_key_t* schedule,
                                                  const chilow32_exact_context_t* inverse_context,
@@ -86,13 +105,7 @@ static fwht_status_t chilow32_gpu_prepare_params(Chilow32GpuResources* resources
     }
     CHILOW32_GPU_CHECK(cudaStreamCreateWithFlags(&resources->stream, cudaStreamNonBlocking));
 
-    host_params.plan.variant = 32;
-    host_params.plan.mask = CHILOW_MASK_32;
-    host_params.plan.initial_key_xor = schedule->initial_key_xor;
-    for (unsigned int round = 0u; round < CHILOW32_EXACT_MAX_ROUNDS; ++round) {
-        host_params.plan.round_injections[round] = schedule->round_injections[round];
-    }
-    memcpy(host_params.linear32, schedule->linear_matrix, sizeof(host_params.linear32));
+    chilow32_gpu_set_forward_params(&host_params, schedule);
 
     if (inverse_context != nullptr) {
         CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources->inverse_15),
@@ -316,6 +329,102 @@ __global__ void chilow32_cube_xor_kernel(const ChilowCudaParams* params,
     }
 }
 
+__global__ void chilow32_cube_histogram_kernel(const ChilowCudaParams* params,
+                                                unsigned int rounds,
+                                                uint32_t cube_base,
+                                                uint32_t cube_mask,
+                                                uint64_t cube_size,
+                                                double* histogram) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    while (index < cube_size) {
+        const uint32_t ciphertext = cube_base | chilow32_expand_cube_index(index, cube_mask);
+        const uint32_t plaintext = chilow32_decrypt_device(params, rounds, ciphertext);
+
+        atomicAdd(histogram + plaintext, 1.0);
+        index += stride;
+    }
+}
+
+__device__ __forceinline__ uint64_t chilow32_component_one_count(double walsh,
+                                                                   uint64_t cube_size) {
+    const int64_t signed_walsh = static_cast<int64_t>(walsh);
+
+    return static_cast<uint64_t>((static_cast<int64_t>(cube_size) - signed_walsh) / 2);
+}
+
+__global__ void chilow32_cube_update_count_v2_kernel(const double* walsh,
+                                                      uint64_t cube_size,
+                                                      uint8_t* min_count_v2,
+                                                      uint8_t* key_count_at_min_v2) {
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    uint64_t output_mask = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    while (output_mask < kChilow32DomainSize) {
+        if (output_mask != 0u) {
+            const uint64_t one_count = chilow32_component_one_count(walsh[output_mask], cube_size);
+
+            if (one_count != 0u) {
+                const uint8_t valuation = static_cast<uint8_t>(__ffsll(
+                    static_cast<long long>(one_count)) - 1);
+                const uint8_t previous = min_count_v2[output_mask];
+
+                if (previous == UINT8_C(0xfe) || valuation < previous) {
+                    min_count_v2[output_mask] = valuation;
+                    key_count_at_min_v2[output_mask] = 1u;
+                } else if (valuation == previous) {
+                    ++key_count_at_min_v2[output_mask];
+                }
+            }
+        }
+        output_mask += stride;
+    }
+}
+
+__global__ void chilow32_cube_update_zero_count_kernel(const double* walsh,
+                                                        uint64_t cube_size,
+                                                        uint64_t* zero_count_survivors,
+                                                        uint64_t zero_word_count) {
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    uint64_t word_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    while (word_index < zero_word_count) {
+        const uint64_t first_mask = word_index * 64u;
+        const uint64_t end_mask = first_mask + 64u < kChilow32DomainSize
+            ? first_mask + 64u
+            : kChilow32DomainSize;
+        uint64_t survivors = zero_count_survivors[word_index];
+
+        for (uint64_t output_mask = first_mask; output_mask < end_mask; ++output_mask) {
+            if (output_mask != 0u &&
+                chilow32_component_one_count(walsh[output_mask], cube_size) != 0u) {
+                survivors &= ~(UINT64_C(1) << (output_mask & 63u));
+            }
+        }
+        zero_count_survivors[word_index] = survivors;
+        word_index += stride;
+    }
+}
+
+__global__ void chilow32_cube_output_xor_from_walsh_kernel(const double* walsh,
+                                                            uint64_t cube_size,
+                                                            uint32_t* out_output_xor) {
+    if (blockIdx.x == 0u && threadIdx.x == 0u) {
+        uint32_t output_xor = 0u;
+
+        for (unsigned int bit_index = 0u; bit_index < CHILOW32_EXACT_BLOCK_BITS; ++bit_index) {
+            const uint64_t one_count = chilow32_component_one_count(
+                walsh[UINT32_C(1) << bit_index], cube_size);
+
+            if ((one_count & UINT64_C(1)) != 0u) {
+                output_xor |= UINT32_C(1) << bit_index;
+            }
+        }
+        *out_output_xor = output_xor;
+    }
+}
+
 static fwht_status_t chilow32_gpu_build_optional_codebook(Chilow32GpuResources* resources,
                                                            const chilow32_exact_key_t* schedule,
                                                            int inverse,
@@ -430,6 +539,159 @@ static fwht_status_t chilow32_gpu_pinned_value(const chilow32_exact_key_t* sched
     return FWHT_SUCCESS;
 }
 
+static fwht_status_t chilow32_gpu_cube_divisibility(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device,
+    chilow32_exact_progress_callback_t progress_callback,
+    void* progress_user_data) {
+    Chilow32GpuResources resources;
+    const size_t expected_zero_words =
+        (static_cast<size_t>(kChilow32DomainSize) + 63u) / 64u;
+    const uint64_t cube_size = UINT64_C(1) << chilow32_exact_hamming_weight(cube_mask);
+    const uint64_t initial_zero_survivor = ~UINT64_C(1);
+    fwht_status_t status;
+
+    if (schedules == nullptr || key_count == 0u || out_output_xors == nullptr ||
+        (cube_base & cube_mask) != 0u ||
+        (track_count_v2 != 0 &&
+         (out_min_count_v2 == nullptr || out_key_count_at_min_v2 == nullptr)) ||
+        (track_zero_counts != 0 &&
+         (out_zero_count_survivors == nullptr || zero_count_survivor_words != expected_zero_words))) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        if (!chilow32_gpu_valid_schedule(schedules + key_index)) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+    status = chilow32_gpu_prepare_params(&resources, schedules, nullptr, gpu_device);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.spectrum),
+                                  kChilow32DomainSize * sizeof(*resources.spectrum)));
+    CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.output_xors),
+                                  key_count * sizeof(*resources.output_xors)));
+    if (track_count_v2 != 0) {
+        CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.min_count_v2),
+                                      kChilow32DomainSize * sizeof(*resources.min_count_v2)));
+        CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.key_count_at_min_v2),
+                                      kChilow32DomainSize * sizeof(*resources.key_count_at_min_v2)));
+        CHILOW32_GPU_CHECK(cudaMemsetAsync(resources.min_count_v2,
+                                            UINT8_C(0xfe),
+                                            kChilow32DomainSize * sizeof(*resources.min_count_v2),
+                                            resources.stream));
+        CHILOW32_GPU_CHECK(cudaMemsetAsync(resources.key_count_at_min_v2,
+                                            0,
+                                            kChilow32DomainSize * sizeof(*resources.key_count_at_min_v2),
+                                            resources.stream));
+    }
+    if (track_zero_counts != 0) {
+        CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.zero_count_survivors),
+                                      expected_zero_words * sizeof(*resources.zero_count_survivors)));
+        CHILOW32_GPU_CHECK(cudaMemsetAsync(resources.zero_count_survivors,
+                                            0xff,
+                                            expected_zero_words * sizeof(*resources.zero_count_survivors),
+                                            resources.stream));
+        CHILOW32_GPU_CHECK(cudaMemcpyAsync(resources.zero_count_survivors,
+                                            &initial_zero_survivor,
+                                            sizeof(initial_zero_survivor),
+                                            cudaMemcpyHostToDevice,
+                                            resources.stream));
+    }
+
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        ChilowCudaParams host_params{};
+
+        chilow32_gpu_set_forward_params(&host_params, schedules + key_index);
+        CHILOW32_GPU_CHECK(cudaMemcpyAsync(resources.params,
+                                            &host_params,
+                                            sizeof(host_params),
+                                            cudaMemcpyHostToDevice,
+                                            resources.stream));
+        if (progress_callback != nullptr) {
+            progress_callback(key_index, key_count, progress_user_data);
+        }
+        CHILOW32_GPU_CHECK(cudaMemsetAsync(resources.spectrum,
+                                            0,
+                                            kChilow32DomainSize * sizeof(*resources.spectrum),
+                                            resources.stream));
+        chilow32_cube_histogram_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources.stream>>>(
+            resources.params,
+            schedules[key_index].rounds,
+            cube_base,
+            cube_mask,
+            cube_size,
+            resources.spectrum);
+        CHILOW32_GPU_CHECK(cudaGetLastError());
+        status = fwht_batch_f64_cuda_device_async(resources.spectrum,
+                                                   static_cast<size_t>(kChilow32DomainSize),
+                                                   1u,
+                                                   resources.stream);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        if (track_count_v2 != 0) {
+            chilow32_cube_update_count_v2_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources.stream>>>(
+                resources.spectrum,
+                cube_size,
+                resources.min_count_v2,
+                resources.key_count_at_min_v2);
+        }
+        if (track_zero_counts != 0) {
+            chilow32_cube_update_zero_count_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources.stream>>>(
+                resources.spectrum,
+                cube_size,
+                resources.zero_count_survivors,
+                expected_zero_words);
+        }
+        chilow32_cube_output_xor_from_walsh_kernel<<<1u, 1u, 0, resources.stream>>>(
+            resources.spectrum,
+            cube_size,
+            resources.output_xors + key_index);
+        CHILOW32_GPU_CHECK(cudaGetLastError());
+        CHILOW32_GPU_CHECK(cudaStreamSynchronize(resources.stream));
+    }
+
+    CHILOW32_GPU_CHECK(cudaMemcpyAsync(out_output_xors,
+                                        resources.output_xors,
+                                        key_count * sizeof(*out_output_xors),
+                                        cudaMemcpyDeviceToHost,
+                                        resources.stream));
+    if (track_count_v2 != 0) {
+        CHILOW32_GPU_CHECK(cudaMemcpyAsync(out_min_count_v2,
+                                            resources.min_count_v2,
+                                            kChilow32DomainSize * sizeof(*resources.min_count_v2),
+                                            cudaMemcpyDeviceToHost,
+                                            resources.stream));
+        CHILOW32_GPU_CHECK(cudaMemcpyAsync(out_key_count_at_min_v2,
+                                            resources.key_count_at_min_v2,
+                                            kChilow32DomainSize * sizeof(*resources.key_count_at_min_v2),
+                                            cudaMemcpyDeviceToHost,
+                                            resources.stream));
+    }
+    if (track_zero_counts != 0) {
+        CHILOW32_GPU_CHECK(cudaMemcpyAsync(out_zero_count_survivors,
+                                            resources.zero_count_survivors,
+                                            expected_zero_words * sizeof(*resources.zero_count_survivors),
+                                            cudaMemcpyDeviceToHost,
+                                            resources.stream));
+    }
+    CHILOW32_GPU_CHECK(cudaStreamSynchronize(resources.stream));
+    return FWHT_SUCCESS;
+}
+
 } /* namespace */
 
 extern "C" {
@@ -468,6 +730,67 @@ fwht_status_t chilow32_exact_gpu_cube_output_xor(const chilow32_exact_key_t* sch
     CHILOW32_GPU_CHECK(cudaStreamSynchronize(resources.stream));
     *out_output_xor = host_xor;
     return FWHT_SUCCESS;
+}
+
+fwht_status_t chilow32_exact_gpu_cube_divisibility(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device) {
+    return chilow32_exact_gpu_cube_divisibility_with_progress(
+        schedules,
+        key_count,
+        cube_base,
+        cube_mask,
+        track_count_v2,
+        track_zero_counts,
+        out_min_count_v2,
+        out_key_count_at_min_v2,
+        out_zero_count_survivors,
+        zero_count_survivor_words,
+        out_output_xors,
+        gpu_device,
+        nullptr,
+        nullptr);
+}
+
+fwht_status_t chilow32_exact_gpu_cube_divisibility_with_progress(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device,
+    chilow32_exact_progress_callback_t progress_callback,
+    void* progress_user_data) {
+    return chilow32_gpu_cube_divisibility(schedules,
+                                          key_count,
+                                          cube_base,
+                                          cube_mask,
+                                          track_count_v2,
+                                          track_zero_counts,
+                                          out_min_count_v2,
+                                          out_key_count_at_min_v2,
+                                          out_zero_count_survivors,
+                                          zero_count_survivor_words,
+                                          out_output_xors,
+                                          gpu_device,
+                                          progress_callback,
+                                          progress_user_data);
 }
 
 fwht_status_t chilow32_exact_gpu_linear_input_spectrum_from_output_mask(

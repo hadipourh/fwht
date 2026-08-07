@@ -1,6 +1,7 @@
 #ifndef LIBFWHT_CIPHERS_CHILOW_CHILOW32_EXACT_H
 #define LIBFWHT_CIPHERS_CHILOW_CHILOW32_EXACT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #include "fwht.h"
@@ -26,6 +27,10 @@ typedef struct {
     uint32_t* chi_inverse_15;
     uint32_t* chi_inverse_17;
 } chilow32_exact_context_t;
+
+typedef void (*chilow32_exact_progress_callback_t)(size_t configuration_index,
+                                                    size_t configuration_count,
+                                                    void* user_data);
 
 int chilow32_exact_rounds_supported(unsigned int rounds);
 int chilow32_exact_context_init(chilow32_exact_context_t* context);
@@ -65,6 +70,34 @@ fwht_status_t chilow32_exact_gpu_cube_output_xor(const chilow32_exact_key_t* sch
                                                   uint32_t cube_mask,
                                                   uint32_t* out_output_xor,
                                                   int gpu_device);
+fwht_status_t chilow32_exact_gpu_cube_divisibility(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device);
+fwht_status_t chilow32_exact_gpu_cube_divisibility_with_progress(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device,
+    chilow32_exact_progress_callback_t progress_callback,
+    void* progress_user_data);
 fwht_status_t chilow32_exact_build_forward_codebook(const chilow32_exact_key_t* schedule,
                                                      uint32_t* codebook,
                                                      size_t codebook_length);

@@ -74,6 +74,14 @@ static fwht_status_t chilow32_integral_gpu_cube_divisibility(
 
 #include "simon32_integral.c"
 
+static void chilow32_integral_gpu_progress(size_t configuration_index,
+                                           size_t configuration_count,
+                                           void* user_data) {
+    (void)user_data;
+    simon32_integral_print_configuration_progress(configuration_index,
+                                                   configuration_count);
+}
+
 static fwht_status_t chilow32_integral_gpu_cube_divisibility(
     const chilow32_exact_key_t* schedules,
     size_t key_count,
@@ -87,60 +95,19 @@ static fwht_status_t chilow32_integral_gpu_cube_divisibility(
     size_t zero_count_survivor_words,
     uint32_t* out_output_xors,
     int gpu_device) {
-    const size_t spectrum_length = chilow32_exact_domain_size();
-    const size_t expected_zero_words = (spectrum_length + 63u) / 64u;
-    const uint64_t cube_size = UINT64_C(1) << chilow32_exact_hamming_weight(cube_mask);
-    fwht_config_t config;
-    fwht_context_t* context;
-    double* raw_walsh;
-    size_t key_index;
-    fwht_status_t status = FWHT_SUCCESS;
-
-    if (schedules == NULL || key_count == 0u || out_output_xors == NULL ||
-        (track_count_v2 != 0 && (out_min_count_v2 == NULL || out_key_count_at_min_v2 == NULL)) ||
-        (track_zero_counts != 0 &&
-         (out_zero_count_survivors == NULL || zero_count_survivor_words != expected_zero_words))) {
-        return FWHT_ERROR_INVALID_ARGUMENT;
-    }
-    raw_walsh = (double*)malloc(spectrum_length * sizeof(*raw_walsh));
-    if (raw_walsh == NULL) {
-        return FWHT_ERROR_OUT_OF_MEMORY;
-    }
-    config = fwht_default_config();
-    config.backend = FWHT_BACKEND_GPU;
-    config.gpu_device = gpu_device;
-    context = fwht_create_context(&config);
-    if (context == NULL) {
-        free(raw_walsh);
-        return FWHT_ERROR_BACKEND_UNAVAILABLE;
-    }
-    simon32_integral_initialize_divisibility(track_count_v2 != 0 ? out_min_count_v2 : NULL,
-                                              track_count_v2 != 0 ? out_key_count_at_min_v2 : NULL,
-                                              track_zero_counts != 0 ? out_zero_count_survivors : NULL,
-                                              spectrum_length);
-    for (key_index = 0u; key_index < key_count; ++key_index) {
-        simon32_integral_print_configuration_progress(key_index, key_count);
-        status = chilow32_exact_cube_output_histogram(schedules + key_index,
-                                                       cube_base,
-                                                       cube_mask,
-                                                       raw_walsh,
-                                                       spectrum_length);
-        if (status != FWHT_SUCCESS) {
-            break;
-        }
-        status = fwht_transform_f64(context, raw_walsh, spectrum_length);
-        if (status != FWHT_SUCCESS) {
-            break;
-        }
-        simon32_integral_update_divisibility(raw_walsh,
-                                             spectrum_length,
-                                             cube_size,
-                                             track_count_v2 != 0 ? out_min_count_v2 : NULL,
-                                             track_count_v2 != 0 ? out_key_count_at_min_v2 : NULL,
-                                             track_zero_counts != 0 ? out_zero_count_survivors : NULL,
-                                             out_output_xors + key_index);
-    }
-    fwht_destroy_context(context);
-    free(raw_walsh);
-    return status;
+    return chilow32_exact_gpu_cube_divisibility_with_progress(
+        schedules,
+        key_count,
+        cube_base,
+        cube_mask,
+        track_count_v2,
+        track_zero_counts,
+        out_min_count_v2,
+        out_key_count_at_min_v2,
+        out_zero_count_survivors,
+        zero_count_survivor_words,
+        out_output_xors,
+        gpu_device,
+        chilow32_integral_gpu_progress,
+        NULL);
 }
