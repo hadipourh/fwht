@@ -33,6 +33,28 @@
     simon32_integral_parse_u64((text), &(options)->key)
 #endif
 
+#ifndef SIMON32_INTEGRAL_KEY_USAGE
+#define SIMON32_INTEGRAL_KEY_USAGE \
+    "  --key <hex64>         One 64-bit master key in hexadecimal.\n"
+#endif
+
+#ifndef SIMON32_INTEGRAL_PARSE_EXTRA_OPTION
+#define SIMON32_INTEGRAL_PARSE_EXTRA_OPTION(argument, argc, argv, index, options) \
+    ((void)(argument), (void)(argc), (void)(argv), (void)(index), (void)(options), 0)
+#endif
+
+#ifndef SIMON32_INTEGRAL_VALIDATE_EXTRA_OPTIONS
+#define SIMON32_INTEGRAL_VALIDATE_EXTRA_OPTIONS(options) ((void)(options), 1)
+#endif
+
+#ifndef SIMON32_INTEGRAL_SINGLE_KEY_EXAMPLE
+#define SIMON32_INTEGRAL_SINGLE_KEY_EXAMPLE "--key 0x1918111009080100"
+#endif
+
+#ifndef SIMON32_INTEGRAL_KEY_SYNOPSIS
+#define SIMON32_INTEGRAL_KEY_SYNOPSIS "--key <hex64>"
+#endif
+
 #ifndef SIMON32_INTEGRAL_WRITE_SINGLE_KEY
 #define SIMON32_INTEGRAL_WRITE_SINGLE_KEY(output, options) \
     fprintf((output), "0x%016" PRIx64, (options)->key)
@@ -126,13 +148,13 @@ typedef struct {
 
 static void simon32_integral_print_usage(const char* program) {
     fprintf(stderr,
-                "Usage: %s --rounds <n> (--key <hex64> | --num-keys <n> --seed <hex64>) \\\n"
+                "Usage: %s --rounds <n> (" SIMON32_INTEGRAL_KEY_SYNOPSIS " | --num-keys <n> --seed <hex64>) \\\n"
                 "            (--cube-mask <hex32> | --cube-mask-sweep) [options]\n"
             "\n"
             "Options:\n"
             "  --rounds <n>          Number of " SIMON32_INTEGRAL_CIPHER_NAME
             " rounds " SIMON32_INTEGRAL_ROUNDS_RANGE ".\n"
-            "  --key <hex64>         One 64-bit master key in hexadecimal.\n"
+            SIMON32_INTEGRAL_KEY_USAGE
             "  --num-keys <n>        Evaluate n deterministic sampled master keys.\n"
             "  --seed <u64>          SplitMix64 seed required with --num-keys.\n"
             "  --cube-mask <hex32>   Free input coordinates of one cube.\n"
@@ -160,7 +182,7 @@ static void simon32_integral_print_usage(const char* program) {
             "No Markov, wrong-key, or independence assumption is used.\n"
             "\n"
             "Examples:\n"
-            "  %s --rounds 8 --key 0x1918111009080100 --cube-mask 0x0000ffff\n"
+            "  %s --rounds 8 " SIMON32_INTEGRAL_SINGLE_KEY_EXAMPLE " --cube-mask 0x0000ffff\n"
             "  %s --rounds 8 --num-keys 64 --seed 0x1234 --cube-mask 0x0000ffff --backend gpu\n",
             program,
             program,
@@ -374,6 +396,18 @@ static int simon32_integral_parse_options(int argc,
             options->force = true;
             continue;
         }
+        {
+            const int extra_option_status = SIMON32_INTEGRAL_PARSE_EXTRA_OPTION(
+                argument, argc, argv, &index, options);
+
+            if (extra_option_status < 0) {
+                fputs("Error: invalid cipher-specific key option.\n", stderr);
+                return -1;
+            }
+            if (extra_option_status > 0) {
+                continue;
+            }
+        }
         fprintf(stderr, "Error: unknown option '%s'.\n", argument);
         return -1;
     }
@@ -384,6 +418,10 @@ static int simon32_integral_parse_options(int argc,
     }
     if (options->key_is_set == options->key_count_is_set) {
         fputs("Error: choose exactly one of --key or --num-keys.\n", stderr);
+        return -1;
+    }
+    if (!SIMON32_INTEGRAL_VALIDATE_EXTRA_OPTIONS(options)) {
+        fputs("Error: a single-key configuration is incomplete.\n", stderr);
         return -1;
     }
     if (options->key_count_is_set != options->seed_is_set) {

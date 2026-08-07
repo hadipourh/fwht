@@ -152,8 +152,13 @@ CHILOW32_INTEGRAL_BIN = $(BUILD_DIR)/chilow32_integral
 CHILOW32_INTEGRAL_SRC = $(TOOLS_DIR)/chilow32_integral.c
 CHILOW32_LINEAR_BIN = $(BUILD_DIR)/chilow32_linear
 CHILOW32_LINEAR_SRC = $(TOOLS_DIR)/chilow32_linear.c
+CHILOW32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/chilow32_linear_sweep
 CHILOW32_DL_BIN = $(BUILD_DIR)/chilow32_dl
 CHILOW32_DL_SRC = $(TOOLS_DIR)/chilow32_dl.c
+CHILOW32_DL_SWEEP_BIN = $(BUILD_DIR)/chilow32_dl_sweep
+CHILOW32_SWEEP_SRC = $(TOOLS_DIR)/chilow32_sweep.c
+CHILOW32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_chilow32_sweep_csv
+CHILOW32_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_chilow32_sweep_csv.c
 KATAN32_CIPHER_DIR = ciphers/katan
 KATAN32_TEST_BIN = $(BUILD_DIR)/test_katan32_exact
 KATAN32_LINEAR_BIN = $(BUILD_DIR)/katan32_linear
@@ -655,6 +660,13 @@ test-speck32-sweep-csv: directories lib
 	@echo "Running Speck32 sweep CSV self-test..."
 	@$(SPECK32_SWEEP_CSV_TEST_BIN)
 
+.PHONY: test-chilow32-sweep-csv
+test-chilow32-sweep-csv: directories lib
+	@echo "Building ChiLow-32 sweep CSV self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(CHILOW32_SWEEP_CSV_TEST_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running ChiLow-32 sweep CSV self-test..."
+	@$(CHILOW32_SWEEP_CSV_TEST_BIN)
+
 test-katan32: directories lib
 	@echo "Building KATAN32 exact self-test..."
 	$(CC) $(CFLAGS) $(KATAN32_TEST_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -853,11 +865,23 @@ chilow32-linear: directories lib
 	@echo "Building ChiLow-32 exact linear-analysis tool..."
 	$(CC) $(CFLAGS) $(CHILOW32_LINEAR_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(CHILOW32_LINEAR_BIN) --help"
+	@$(MAKE) chilow32-linear-sweep NO_CUDA=$(NO_CUDA)
+
+chilow32-linear-sweep: directories lib
+	@echo "Building ChiLow-32 linear sweep backend..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(CHILOW32_SWEEP_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(CHILOW32_LINEAR_SWEEP_BIN) --help"
 
 chilow32-dl: directories lib
 	@echo "Building ChiLow-32 exact differential-linear tool..."
 	$(CC) $(CFLAGS) $(CHILOW32_DL_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(CHILOW32_DL_BIN) --help"
+	@$(MAKE) chilow32-dl-sweep NO_CUDA=$(NO_CUDA)
+
+chilow32-dl-sweep: directories lib
+	@echo "Building ChiLow-32 differential-linear sweep backend..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(CHILOW32_SWEEP_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(CHILOW32_DL_SWEEP_BIN) --help"
 
 test-simon32: directories lib
 	@echo "Building Simon32 exact self-test..."

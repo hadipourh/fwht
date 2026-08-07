@@ -15,11 +15,14 @@ From `code/fwht`:
 
 ```bash
 make test-chilow32 NO_CUDA=1
+make test-chilow32-sweep-csv NO_CUDA=1
 make chilow32-linear chilow32-dl chilow32-integral NO_CUDA=1
 ```
 
 Build with `USE_CUDA=1` to enable the `gpu` libfwht transform backend. The
-linear and differential-linear tools accept `--backend auto|cpu|openmp|gpu`.
+linear and differential-linear tools accept `--backend auto|cpu|openmp|gpu`
+and `--gpu-device N`. The linear and differential-linear build targets also
+produce `build/chilow32_linear_sweep` and `build/chilow32_dl_sweep`.
 
 ## Key And Tweak Sampling
 
@@ -32,6 +35,10 @@ Single-triple analyses require all three values:
 In `--num-keys N` mode, each sample derives a new 128-bit key and a new 64-bit
 tweak from the seed. The same deterministic set of $N$ triples is used within
 one command, and `--seed` makes the experiment reproducible.
+
+Pinned multi-configuration linear and differential-linear runs accept
+`--csv-out PATH`. Their rows retain `key_high_hex`, `key_low_hex`, and
+`tweak_hex`, so every result can be reproduced from the CSV alone.
 
 ## Linear Analysis
 
@@ -59,6 +66,11 @@ enough memory:
   --dry-run
 ```
 
+The default direct-analysis guideline accepts fixed masks of Hamming weight
+one or two. Use `--allow-any-mask` for a deliberate wider search. Full-domain
+runs require `--force` and reject requests larger than detected RAM unless
+`--unsafe-memory` is supplied.
+
 ## Differential-Linear Analysis
 
 Pinned differential-linear pairs similarly use O(1) memory:
@@ -77,6 +89,43 @@ An input difference produces all output-mask coefficients. An output
 difference produces all input-mask coefficients using the exact inverse of the
 same data-only permutation.
 
+The same full-domain safety controls apply to differential-linear analysis;
+use `--allow-any-difference` to bypass its weight-one-or-two guideline.
+
+## Selector Discovery
+
+The sweep executables share the SPECK-style ranking, stable aggregation,
+zero-correlation, and Walsh-$v_2$ workflows. Linear discovery needs the fixed
+side, while differential-linear discovery always fixes the input difference:
+
+```bash
+./build/chilow32_linear_sweep \
+  --rounds 4 \
+  --num-keys 8 --seed 0x1234 \
+  --fixed-side input \
+  --csv-output chilow_linear.csv \
+  --zc-csv-output chilow_linear_zc.csv \
+  --v2-csv-output chilow_linear_v2.csv \
+  --discovery-mode stable \
+  --dry-run
+
+./build/chilow32_dl_sweep \
+  --rounds 4 \
+  --num-keys 8 --seed 0x1234 \
+  --csv-output chilow_dl.csv \
+  --selector-weight 1 \
+  --backend gpu --gpu-device 0 \
+  --dry-run
+```
+
+`rms` is the default discovery mode. `stable` ranks mean absolute value minus
+sample standard deviation and requires at least two sampled configurations.
+The auxiliary CSVs are opt-in because their packed zero-correlation and
+Walsh-valuation state consume substantial full-domain memory. All sweep CSVs
+record either the single triple or the deterministic sampling seed and count.
+
+Boomerang-linear discovery is intentionally not implemented for ChiLow-32.
+
 ## Integral Analysis
 
 The integral runner XORs all decryption outputs over a selected input cube:
@@ -88,3 +137,8 @@ The integral runner XORs all decryption outputs over a selected input cube:
   --cube-mask 0x0000ffff \
   --verbose
 ```
+
+The integral command also accepts `--v2-csv-output`, `--zero-csv-output`, and
+`--report-output` for all-output component divisibility and constant-parity
+reports. It supports `--cube-mask-sweep`, CPU/OpenMP/GPU backends, and
+`--gpu-device` with the same triple sampling semantics.

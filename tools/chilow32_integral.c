@@ -1,207 +1,144 @@
-#include "chilow32_cli_common.h"
 #include "../ciphers/chilow/chilow32_exact.h"
 
-#include <string.h>
+static fwht_status_t chilow32_integral_gpu_cube_divisibility(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device);
 
-typedef struct {
-    unsigned int rounds;
-    uint64_t key_high;
-    uint64_t key_low;
-    uint64_t tweak;
-    uint64_t seed;
-    uint32_t cube_base;
-    uint32_t cube_mask;
-    size_t key_count;
-    fwht_backend_t backend;
-    bool rounds_set;
-    bool key_high_set;
-    bool key_low_set;
+#define SIMON32_INTEGRAL_CIPHER_HEADER "../ciphers/chilow/chilow32_exact.h"
+#define SIMON32_INTEGRAL_CIPHER_NAME "ChiLow-32"
+#define SIMON32_INTEGRAL_ROUNDS_RANGE "[1, 8]"
+#define SIMON32_INTEGRAL_KEY_USAGE \
+    "  --key-high <hex64>    High 64 bits of one 128-bit master key.\n" \
+    "  --key-low <hex64>     Low 64 bits of one 128-bit master key.\n" \
+    "  --tweak <hex64>       One 64-bit tweak for a single configuration.\n"
+#define SIMON32_INTEGRAL_SINGLE_KEY_EXAMPLE \
+    "--key-high 0xfedcba9876543210 --key-low 0x7766554433221100 --tweak 0x0011223344556677"
+#define SIMON32_INTEGRAL_KEY_SYNOPSIS \
+    "--key-high <hex64> --key-low <hex64> --tweak <hex64>"
+#define SIMON32_INTEGRAL_OPTIONS_EXTRA_FIELDS \
+    uint64_t key_high; \
+    uint64_t key_low; \
+    uint64_t tweak; \
+    bool key_high_set; \
+    bool key_low_set; \
     bool tweak_set;
-    bool seed_set;
-    bool cube_mask_set;
-    bool key_count_set;
-    bool verbose;
-    bool dry_run;
-} chilow32_integral_options_t;
+#define SIMON32_INTEGRAL_PARSE_KEY(text, options) ((void)(text), (void)(options), 0)
+#define SIMON32_INTEGRAL_PARSE_EXTRA_OPTION(argument, argc, argv, index, options) \
+    (strcmp((argument), "--key-high") == 0 ? \
+        ((++(*(index)) >= (argc) || !simon32_integral_parse_u64((argv)[*(index)], &(options)->key_high)) ? \
+            -1 : ((options)->key_high_set = true, (options)->key_is_set = true, 1)) : \
+     strcmp((argument), "--key-low") == 0 ? \
+        ((++(*(index)) >= (argc) || !simon32_integral_parse_u64((argv)[*(index)], &(options)->key_low)) ? \
+            -1 : ((options)->key_low_set = true, (options)->key_is_set = true, 1)) : \
+     strcmp((argument), "--tweak") == 0 ? \
+        ((++(*(index)) >= (argc) || !simon32_integral_parse_u64((argv)[*(index)], &(options)->tweak)) ? \
+            -1 : ((options)->tweak_set = true, (options)->key_is_set = true, 1)) : 0)
+#define SIMON32_INTEGRAL_VALIDATE_EXTRA_OPTIONS(options) \
+    (!(options)->key_is_set || ((options)->key_high_set && (options)->key_low_set && (options)->tweak_set))
+#define SIMON32_INTEGRAL_WRITE_SINGLE_KEY(output, options) \
+    fprintf((output), "0x%016" PRIx64 ",0x%016" PRIx64 ",0x%016" PRIx64, \
+            (options)->key_high, (options)->key_low, (options)->tweak)
+#define SIMON32_INTEGRAL_CSV_SAMPLE_HEADER "key_mode,key_high_hex,key_low_hex,tweak_hex,num_keys"
+#define SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE "single_configuration"
+#define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE "random_configurations"
+#define SIMON32_INTEGRAL_SAMPLE_SINGULAR "configuration"
+#define SIMON32_INTEGRAL_SAMPLE_PLURAL "configurations"
+#define SIMON32_INTEGRAL_INIT_SCHEDULE(schedule, options, random_state) \
+    chilow32_exact_init_key((schedule), \
+                            (options)->key_is_set ? (options)->key_high : simon32_integral_splitmix64_next((random_state)), \
+                            (options)->key_is_set ? (options)->key_low : simon32_integral_splitmix64_next((random_state)), \
+                            (options)->key_is_set ? (options)->tweak : simon32_integral_splitmix64_next((random_state)), \
+                            (options)->rounds)
 
-static void chilow32_integral_usage(const char* program) {
-    fprintf(stderr,
-            "Usage: %s --rounds <1-8> (--key-high <hex64> --key-low <hex64> --tweak <hex64> | --num-keys <n> [--seed <u64>]) --cube-mask <hex32> [options]\n"
-            "\n"
-            "Options:\n"
-            "  --rounds <n>       Number of complete ChiLow-32 decryption rounds (1-8).\n"
-            "  --key-high <hex>   High 64 bits of one 128-bit master key.\n"
-            "  --key-low <hex>    Low 64 bits of one 128-bit master key.\n"
-            "  --tweak <hex>      One 64-bit tweak for single-triple mode.\n"
-            "  --num-keys <n>     Sample n independent key/tweak triples.\n"
-            "  --seed <u64>       Reproducible seed for multi-key triple sampling.\n"
-            "  --cube-base <hex>  Fixed cube coordinates (default: 0).\n"
-            "  --cube-mask <hex>  Free cube coordinates.\n"
-            "  --backend <name>   Evaluation backend: cpu or gpu (default: cpu).\n"
-            "  --verbose          Print every sampled key/tweak triple and output XOR.\n"
-            "  --dry-run          Print the planned experiment without evaluating it.\n"
-            "  --help             Show this message.\n",
-            program);
-}
+#define simon32_exact_key_t chilow32_exact_key_t
+#define SIMON32_EXACT_BLOCK_BITS CHILOW32_EXACT_BLOCK_BITS
+#define simon32_exact_rounds_supported chilow32_exact_rounds_supported
+#define simon32_exact_hamming_weight chilow32_exact_hamming_weight
+#define simon32_exact_required_spectrum_bytes chilow32_exact_required_spectrum_bytes
+#define simon32_exact_domain_size chilow32_exact_domain_size
+#define simon32_exact_cube_output_xor chilow32_exact_cube_output_xor
+#define simon32_exact_cube_output_histogram chilow32_exact_cube_output_histogram
+#define simon32_exact_gpu_cube_output_xor chilow32_exact_gpu_cube_output_xor
+#define simon32_exact_gpu_cube_divisibility chilow32_integral_gpu_cube_divisibility
 
-static int chilow32_integral_parse_backend(const char* text, fwht_backend_t* backend) {
-    if (strcmp(text, "cpu") == 0) *backend = FWHT_BACKEND_CPU;
-    else if (strcmp(text, "gpu") == 0) *backend = FWHT_BACKEND_GPU;
-    else return 0;
-    return 1;
-}
+#include "simon32_integral.c"
 
-static int chilow32_integral_parse_options(int argc,
-                                            char** argv,
-                                            chilow32_integral_options_t* options) {
-    int index;
-
-    memset(options, 0, sizeof(*options));
-    options->backend = FWHT_BACKEND_CPU;
-    for (index = 1; index < argc; ++index) {
-        const char* argument = argv[index];
-        if (strcmp(argument, "--help") == 0) {
-            chilow32_integral_usage(argv[0]);
-            return -1;
-        }
-        if (strcmp(argument, "--verbose") == 0) {
-            options->verbose = true;
-            continue;
-        }
-        if (strcmp(argument, "--dry-run") == 0) {
-            options->dry_run = true;
-            continue;
-        }
-        if (index + 1 >= argc) {
-            return 0;
-        }
-        if (strcmp(argument, "--rounds") == 0) {
-            size_t rounds;
-            if (!chilow32_cli_parse_size(argv[++index], &rounds) || rounds > UINT32_MAX) return 0;
-            options->rounds = (unsigned int)rounds;
-            options->rounds_set = true;
-        } else if (strcmp(argument, "--key-high") == 0) {
-            if (!chilow32_cli_parse_u64(argv[++index], &options->key_high)) return 0;
-            options->key_high_set = true;
-        } else if (strcmp(argument, "--key-low") == 0) {
-            if (!chilow32_cli_parse_u64(argv[++index], &options->key_low)) return 0;
-            options->key_low_set = true;
-        } else if (strcmp(argument, "--tweak") == 0) {
-            if (!chilow32_cli_parse_u64(argv[++index], &options->tweak)) return 0;
-            options->tweak_set = true;
-        } else if (strcmp(argument, "--seed") == 0) {
-            if (!chilow32_cli_parse_u64(argv[++index], &options->seed)) return 0;
-            options->seed_set = true;
-        } else if (strcmp(argument, "--cube-base") == 0) {
-            uint64_t value;
-            if (!chilow32_cli_parse_u64(argv[++index], &value) || value > UINT32_MAX) return 0;
-            options->cube_base = (uint32_t)value;
-        } else if (strcmp(argument, "--cube-mask") == 0) {
-            uint64_t value;
-            if (!chilow32_cli_parse_u64(argv[++index], &value) || value > UINT32_MAX) return 0;
-            options->cube_mask = (uint32_t)value;
-            options->cube_mask_set = true;
-        } else if (strcmp(argument, "--backend") == 0) {
-            if (!chilow32_integral_parse_backend(argv[++index], &options->backend)) return 0;
-        } else if (strcmp(argument, "--num-keys") == 0) {
-            if (!chilow32_cli_parse_size(argv[++index], &options->key_count) || options->key_count == 0u) return 0;
-            options->key_count_set = true;
-        } else {
-            return 0;
-        }
-    }
-    return 1;
-}
-
-int main(int argc, char** argv) {
-    chilow32_integral_options_t options;
-    const int parse_result = chilow32_integral_parse_options(argc, argv, &options);
-    const bool single_triple = options.key_high_set || options.key_low_set || options.tweak_set;
+static fwht_status_t chilow32_integral_gpu_cube_divisibility(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device) {
+    const size_t spectrum_length = chilow32_exact_domain_size();
+    const size_t expected_zero_words = (spectrum_length + 63u) / 64u;
+    const uint64_t cube_size = UINT64_C(1) << chilow32_exact_hamming_weight(cube_mask);
+    fwht_config_t config;
+    fwht_context_t* context;
+    double* raw_walsh;
     size_t key_index;
+    fwht_status_t status = FWHT_SUCCESS;
 
-    if (parse_result < 0) return 0;
-    if (parse_result == 0 || !options.rounds_set || !chilow32_exact_rounds_supported(options.rounds) ||
-        !options.cube_mask_set || (options.cube_base & options.cube_mask) != 0u ||
-        (single_triple && (!options.key_high_set || !options.key_low_set || !options.tweak_set)) ||
-        (single_triple && options.key_count_set) || (!single_triple && !options.key_count_set)) {
-        chilow32_integral_usage(argv[0]);
-        return 1;
+    if (schedules == NULL || key_count == 0u || out_output_xors == NULL ||
+        (track_count_v2 != 0 && (out_min_count_v2 == NULL || out_key_count_at_min_v2 == NULL)) ||
+        (track_zero_counts != 0 &&
+         (out_zero_count_survivors == NULL || zero_count_survivor_words != expected_zero_words))) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    if (!single_triple && !options.seed_set && !chilow32_cli_random_u64(&options.seed)) {
-        fputs("Error: unable to obtain a random seed.\n", stderr);
-        return 1;
+    raw_walsh = (double*)malloc(spectrum_length * sizeof(*raw_walsh));
+    if (raw_walsh == NULL) {
+        return FWHT_ERROR_OUT_OF_MEMORY;
     }
-    if (!single_triple && !options.seed_set) options.seed_set = true;
-    if (options.backend == FWHT_BACKEND_GPU && !fwht_has_gpu()) {
-        fputs("Error: the GPU backend is unavailable in this build.\n", stderr);
-        return 1;
+    config = fwht_default_config();
+    config.backend = FWHT_BACKEND_GPU;
+    config.gpu_device = gpu_device;
+    context = fwht_create_context(&config);
+    if (context == NULL) {
+        free(raw_walsh);
+        return FWHT_ERROR_BACKEND_UNAVAILABLE;
     }
-
-    printf("ChiLow-32 exact integral analysis\n");
-    printf("  rounds: %u\n", options.rounds);
-    printf("  cube base: 0x%08" PRIx32 "\n", options.cube_base);
-    printf("  cube mask: 0x%08" PRIx32 "\n", options.cube_mask);
-    printf("  cube dimension: %u\n", chilow32_exact_hamming_weight(options.cube_mask));
-    printf("  backend: %s\n", fwht_backend_name(options.backend));
-    if (single_triple) {
-        const chilow32_cli_parameters_t parameters = {options.key_high, options.key_low, options.tweak};
-        printf("  ");
-        chilow32_cli_print_parameters(&parameters);
-        printf("\n");
-    } else {
-        printf("  key/tweak triples: %zu independently sampled\n", options.key_count);
-        printf("  seed: 0x%016" PRIx64 "\n", options.seed);
-    }
-    if (options.dry_run) return 0;
-
-    for (key_index = 0u; key_index < (single_triple ? 1u : options.key_count); ++key_index) {
-        chilow32_cli_parameters_t parameters;
-        chilow32_exact_key_t schedule;
-        uint32_t output_xor;
-        fwht_status_t status;
-
-        if (single_triple) {
-            parameters.key_high = options.key_high;
-            parameters.key_low = options.key_low;
-            parameters.tweak = options.tweak;
-        } else {
-            chilow32_cli_derive_parameters(options.seed, key_index, &parameters);
-        }
-        if (!chilow32_exact_init_key(&schedule,
-                                     parameters.key_high,
-                                     parameters.key_low,
-                                     parameters.tweak,
-                                     options.rounds)) {
-            fputs("Error: integral evaluation failed.\n", stderr);
-            return 1;
-        }
-        if (options.backend == FWHT_BACKEND_GPU) {
-#ifdef USE_CUDA
-            status = chilow32_exact_gpu_cube_output_xor(&schedule,
-                                                         options.cube_base,
-                                                         options.cube_mask,
-                                                         &output_xor,
-                                                         0);
-#else
-            status = FWHT_ERROR_BACKEND_UNAVAILABLE;
-#endif
-        } else {
-            status = chilow32_exact_cube_output_xor(&schedule,
-                                                     options.cube_base,
-                                                     options.cube_mask,
-                                                     &output_xor);
-        }
+    simon32_integral_initialize_divisibility(track_count_v2 != 0 ? out_min_count_v2 : NULL,
+                                              track_count_v2 != 0 ? out_key_count_at_min_v2 : NULL,
+                                              track_zero_counts != 0 ? out_zero_count_survivors : NULL,
+                                              spectrum_length);
+    for (key_index = 0u; key_index < key_count; ++key_index) {
+        status = chilow32_exact_cube_output_histogram(schedules + key_index,
+                                                       cube_base,
+                                                       cube_mask,
+                                                       raw_walsh,
+                                                       spectrum_length);
         if (status != FWHT_SUCCESS) {
-            fprintf(stderr, "Error: %s\n", fwht_error_string(status));
-            return 1;
+            break;
         }
-        if (options.verbose) {
-            printf("  sample %zu: ", key_index + 1u);
-            chilow32_cli_print_parameters(&parameters);
-            printf(" output_xor=0x%08" PRIx32 "\n", output_xor);
-        } else {
-            printf("sample %zu output_xor=0x%08" PRIx32 "\n", key_index + 1u, output_xor);
+        status = fwht_transform_f64(context, raw_walsh, spectrum_length);
+        if (status != FWHT_SUCCESS) {
+            break;
         }
+        simon32_integral_update_divisibility(raw_walsh,
+                                             spectrum_length,
+                                             cube_size,
+                                             track_count_v2 != 0 ? out_min_count_v2 : NULL,
+                                             track_count_v2 != 0 ? out_key_count_at_min_v2 : NULL,
+                                             track_zero_counts != 0 ? out_zero_count_survivors : NULL,
+                                             out_output_xors + key_index);
     }
-    return 0;
+    fwht_destroy_context(context);
+    free(raw_walsh);
+    return status;
 }

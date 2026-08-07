@@ -11,7 +11,7 @@
 
 #include "../../src/fwht_internal.h"
 #include "chilow32_exact.h"
-#include "../../../ciphers/chilow/blackbox/src/chilow_cuda_common.h"
+#include "blackbox/src/chilow_cuda_common.h"
 
 #include <cuda_runtime.h>
 

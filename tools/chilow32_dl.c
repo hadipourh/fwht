@@ -1,9 +1,16 @@
 #include "chilow32_cli_common.h"
 #include "../ciphers/chilow/chilow32_exact.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <math.h>
 #include <string.h>
+
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <unistd.h>
+#endif
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -26,6 +33,7 @@ typedef struct {
     size_t key_count;
     size_t top_k;
     int num_threads;
+    int gpu_device;
     fwht_backend_t backend;
     bool rounds_set;
     bool key_high_set;
@@ -38,8 +46,12 @@ typedef struct {
     bool key_count_set;
     bool codebook;
     bool force;
+    bool unsafe_memory;
     bool dry_run;
+    bool allow_any_difference;
     bool verbose;
+    const char* csv_out_path;
+    bool csv_out_set;
 } chilow32_dl_options_t;
 
 static void chilow32_dl_usage(const char* program) {
@@ -58,11 +70,15 @@ static void chilow32_dl_usage(const char* program) {
             "  --output-mask <hex>       With an input difference, evaluate only that one DL pair.\n"
             "  --backend <name>          FWHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>             OpenMP thread count for host histogram construction.\n"
+            "  --gpu-device <n>          Logical CUDA device index for the GPU backend (default: 0).\n"
             "  --top <n>                 Number of strongest masks to print (default: 16).\n"
             "  --codebook                Materialize the relevant 16 GiB permutation codebook.\n"
+            "  --allow-any-difference    Bypass the Hamming-weight 1 or 2 guideline check.\n"
             "  --verbose                 Print every sampled key/tweak triple in RMS mode.\n"
+            "  --csv-out <path>          Save pinned multi-configuration values to CSV.\n"
             "  --dry-run                 Print the exact-memory plan without allocating it.\n"
             "  --force                   Permit the full 2^32-point spectrum allocation.\n"
+            "  --unsafe-memory           Permit full analysis beyond detected physical RAM.\n"
             "  --help                    Show this message.\n"
             "\n"
             "The pinned-pair form (--input-difference with --output-mask) uses O(1) memory and does not require --force.\n",
@@ -76,6 +92,26 @@ static int chilow32_dl_parse_backend(const char* text, fwht_backend_t* backend) 
     else if (strcmp(text, "gpu") == 0) *backend = FWHT_BACKEND_GPU;
     else return 0;
     return 1;
+}
+
+static uint64_t chilow32_dl_detect_physical_memory_bytes(void) {
+#if defined(__APPLE__)
+    uint64_t memory_bytes = 0u;
+    size_t size = sizeof(memory_bytes);
+
+    return sysctlbyname("hw.memsize", &memory_bytes, &size, NULL, 0) == 0
+        ? memory_bytes
+        : 0u;
+#elif defined(__linux__)
+    const long page_size = sysconf(_SC_PAGESIZE);
+    const long page_count = sysconf(_SC_PHYS_PAGES);
+
+    return page_size > 0 && page_count > 0
+        ? (uint64_t)page_size * (uint64_t)page_count
+        : 0u;
+#else
+    return 0u;
+#endif
 }
 
 static int chilow32_dl_parse_options(int argc, char** argv, chilow32_dl_options_t* options) {
@@ -98,8 +134,16 @@ static int chilow32_dl_parse_options(int argc, char** argv, chilow32_dl_options_
             options->force = true;
             continue;
         }
+        if (strcmp(argument, "--unsafe-memory") == 0) {
+            options->unsafe_memory = true;
+            continue;
+        }
         if (strcmp(argument, "--dry-run") == 0) {
             options->dry_run = true;
+            continue;
+        }
+        if (strcmp(argument, "--allow-any-difference") == 0) {
+            options->allow_any_difference = true;
             continue;
         }
         if (strcmp(argument, "--verbose") == 0) {
@@ -148,8 +192,15 @@ static int chilow32_dl_parse_options(int argc, char** argv, chilow32_dl_options_
             size_t value;
             if (!chilow32_cli_parse_size(argv[++index], &value) || value > INT_MAX) return 0;
             options->num_threads = (int)value;
+        } else if (strcmp(argument, "--gpu-device") == 0) {
+            size_t value;
+            if (!chilow32_cli_parse_size(argv[++index], &value) || value > INT_MAX) return 0;
+            options->gpu_device = (int)value;
         } else if (strcmp(argument, "--backend") == 0) {
             if (!chilow32_dl_parse_backend(argv[++index], &options->backend)) return 0;
+        } else if (strcmp(argument, "--csv-out") == 0) {
+            options->csv_out_path = argv[++index];
+            options->csv_out_set = true;
         } else return 0;
     }
     return 1;
@@ -159,20 +210,20 @@ static int chilow32_dl_validate_options(const chilow32_dl_options_t* options) {
     const bool single_triple = options->key_high_set || options->key_low_set || options->tweak_set;
     const bool pinned_pair = options->input_difference_set && options->output_mask_set;
     const bool full_spectrum = options->input_difference_set ^ options->output_difference_set;
+    const uint32_t fixed_difference = options->input_difference_set
+        ? options->input_difference
+        : options->output_difference;
 
     return options->rounds_set && chilow32_exact_rounds_supported(options->rounds) &&
         (pinned_pair || full_spectrum) &&
         ((!options->output_mask_set) == (!pinned_pair)) &&
         (!single_triple || (options->key_high_set && options->key_low_set && options->tweak_set)) &&
-        !(single_triple && options->key_count_set) && (single_triple || options->key_count_set);
-}
-
-static void chilow32_dl_normalize(double* values, size_t length) {
-    long long index;
-#ifdef _OPENMP
-    #pragma omp parallel for schedule(static) if (length >= (size_t)(1u << 20))
-#endif
-    for (index = 0; index < (long long)length; ++index) values[(size_t)index] *= 1.0 / 4294967296.0;
+        !(single_triple && options->key_count_set) && (single_triple || options->key_count_set) &&
+        (!options->seed_set || options->key_count_set) &&
+        (options->allow_any_difference ||
+         chilow32_exact_has_hamming_weight_one_or_two(fixed_difference)) &&
+        (options->backend != FWHT_BACKEND_OPENMP || fwht_has_openmp()) &&
+        (options->backend != FWHT_BACKEND_GPU || fwht_has_gpu());
 }
 
 static double chilow32_dl_pinned_coefficient(const chilow32_exact_key_t* schedule,
@@ -213,6 +264,41 @@ static void chilow32_dl_print_power(double value, char* output, size_t output_le
     else snprintf(output, output_length, "%c2^(%.6f)", value < 0.0 ? '-' : '+', log2(fabs(value)));
 }
 
+static void chilow32_dl_write_pinned_csv(const char* path,
+                                          const chilow32_dl_options_t* options,
+                                          const chilow32_cli_parameters_t* parameters,
+                                          const double* values,
+                                          size_t count) {
+    FILE* output;
+    size_t index;
+
+    output = fopen(path, "w");
+    if (output == NULL) {
+        fprintf(stderr, "Warning: cannot write CSV to '%s': %s\n", path, strerror(errno));
+        return;
+    }
+    fprintf(output,
+            "# type=differential-linear rounds=%u input_difference=0x%08" PRIx32
+            " output_mask=0x%08" PRIx32 " seed=0x%016" PRIx64 " configurations=%zu\n",
+            options->rounds,
+            options->input_difference,
+            options->output_mask,
+            options->seed,
+            count);
+    fputs("configuration_index,key_high_hex,key_low_hex,tweak_hex,value\n", output);
+    for (index = 0u; index < count; ++index) {
+        fprintf(output,
+                "%zu,0x%016" PRIx64 ",0x%016" PRIx64 ",0x%016" PRIx64 ",%.17g\n",
+                index,
+                parameters[index].key_high,
+                parameters[index].key_low,
+                parameters[index].tweak,
+                values[index]);
+    }
+    fclose(output);
+    fprintf(stderr, "  CSV saved: %s\n", path);
+}
+
 int main(int argc, char** argv) {
     chilow32_dl_options_t options;
     const int parse_result = chilow32_dl_parse_options(argc, argv, &options);
@@ -221,11 +307,14 @@ int main(int argc, char** argv) {
     const size_t spectrum_length = chilow32_exact_domain_size();
     const size_t spectrum_bytes = chilow32_exact_required_spectrum_bytes();
     const size_t codebook_bytes = chilow32_exact_required_codebook_bytes();
+    uint64_t total_bytes;
+    uint64_t physical_memory_bytes;
     size_t sample_count;
     size_t sample_index;
     double* spectrum = NULL;
     double* sum_squared = NULL;
     uint32_t* codebook = NULL;
+    fwht_context_t* context = NULL;
     chilow32_exact_context_t inverse_context;
     int inverse_context_ready = 0;
 
@@ -246,6 +335,9 @@ int main(int argc, char** argv) {
     if (options.num_threads > 0) omp_set_num_threads(options.num_threads);
 #endif
     sample_count = single_triple ? 1u : options.key_count;
+    total_bytes = (uint64_t)spectrum_bytes * (sample_count > 1u ? 2u : 1u) +
+        (options.codebook ? (uint64_t)codebook_bytes : 0u);
+    physical_memory_bytes = chilow32_dl_detect_physical_memory_bytes();
 
     printf("ChiLow-32 exact differential-linear analysis\n");
     printf("  rounds: %u\n", options.rounds);
@@ -276,6 +368,21 @@ int main(int argc, char** argv) {
     if (pinned_pair) {
         double sum_squared_value = 0.0;
         double single_coefficient = 0.0;
+        const bool save_csv = options.csv_out_set && sample_count > 1u;
+        chilow32_cli_parameters_t* sampled_parameters = NULL;
+        double* sampled_values = NULL;
+
+        if (save_csv) {
+            sampled_parameters = (chilow32_cli_parameters_t*)malloc(
+                sample_count * sizeof(*sampled_parameters));
+            sampled_values = (double*)malloc(sample_count * sizeof(*sampled_values));
+            if (sampled_parameters == NULL || sampled_values == NULL) {
+                fputs("Error: could not allocate pinned CSV output buffers.\n", stderr);
+                free(sampled_values);
+                free(sampled_parameters);
+                return 1;
+            }
+        }
         for (sample_index = 0u; sample_index < sample_count; ++sample_index) {
             chilow32_cli_parameters_t parameters;
             chilow32_exact_key_t schedule;
@@ -286,16 +393,22 @@ int main(int argc, char** argv) {
                 parameters.tweak = options.tweak;
             } else chilow32_cli_derive_parameters(options.seed, sample_index, &parameters);
             if (!chilow32_exact_init_key(&schedule, parameters.key_high, parameters.key_low,
-                                         parameters.tweak, options.rounds)) return 1;
+                                         parameters.tweak, options.rounds)) {
+                free(sampled_values);
+                free(sampled_parameters);
+                return 1;
+            }
             if (options.backend == FWHT_BACKEND_GPU) {
 #ifdef USE_CUDA
                 const fwht_status_t status = chilow32_exact_gpu_dl_pinned_coefficient(
-                    &schedule, options.input_difference, options.output_mask, &coefficient, 0);
+                    &schedule, options.input_difference, options.output_mask, &coefficient, options.gpu_device);
                 if (status != FWHT_SUCCESS) {
                     fprintf(stderr, "Error: %s\n", fwht_error_string(status));
                     return 1;
                 }
 #else
+                free(sampled_values);
+                free(sampled_parameters);
                 return 1;
 #endif
             } else {
@@ -305,6 +418,10 @@ int main(int argc, char** argv) {
             }
             sum_squared_value += coefficient * coefficient;
             single_coefficient = coefficient;
+            if (save_csv) {
+                sampled_parameters[sample_index] = parameters;
+                sampled_values[sample_index] = coefficient;
+            }
             if (options.verbose) {
                 char formatted[64];
                 chilow32_dl_print_power(coefficient, formatted, sizeof(formatted));
@@ -321,11 +438,31 @@ int main(int argc, char** argv) {
             chilow32_dl_print_power(result, formatted, sizeof(formatted));
             printf("%s: %s\n", sample_count == 1u ? "coefficient" : "RMS coefficient", formatted);
         }
+        if (save_csv) {
+            chilow32_dl_write_pinned_csv(options.csv_out_path,
+                                          &options,
+                                          sampled_parameters,
+                                          sampled_values,
+                                          sample_count);
+        } else if (options.csv_out_set) {
+            fputs("Note: --csv-out is only written in multi-configuration RMS mode (--num-keys > 1).\n",
+                  stderr);
+        }
+        free(sampled_values);
+        free(sampled_parameters);
         return 0;
     }
 
     if (!options.force) {
         fputs("Error: full-spectrum analysis requires --force after reviewing the memory plan.\n", stderr);
+        return 1;
+    }
+    if (!options.unsafe_memory && physical_memory_bytes != 0u && total_bytes > physical_memory_bytes) {
+        fprintf(stderr,
+                "Error: requested full-spectrum memory (%.2f GiB) exceeds detected physical memory (%.2f GiB).\n"
+                "Use --unsafe-memory only when intentional.\n",
+                (double)total_bytes / (1024.0 * 1024.0 * 1024.0),
+                (double)physical_memory_bytes / (1024.0 * 1024.0 * 1024.0));
         return 1;
     }
     spectrum = (double*)malloc(spectrum_bytes);
@@ -358,6 +495,22 @@ int main(int argc, char** argv) {
         return 1;
     }
     inverse_context_ready = options.output_difference_set;
+    if (options.backend != FWHT_BACKEND_GPU) {
+        fwht_config_t config = fwht_default_config();
+
+        config.backend = options.backend;
+        config.num_threads = options.num_threads;
+        config.gpu_device = options.gpu_device;
+        context = fwht_create_context(&config);
+        if (context == NULL) {
+            if (inverse_context_ready) chilow32_exact_context_release(&inverse_context);
+            free(codebook);
+            free(sum_squared);
+            free(spectrum);
+            fputs("Error: could not create the FWHT context.\n", stderr);
+            return 1;
+        }
+    }
 
     for (sample_index = 0u; sample_index < sample_count; ++sample_index) {
         chilow32_cli_parameters_t parameters;
@@ -374,10 +527,10 @@ int main(int argc, char** argv) {
 #ifdef USE_CUDA
             status = options.input_difference_set
                 ? chilow32_exact_gpu_dl_output_spectrum_from_input_difference(
-                    &schedule, options.input_difference, options.codebook, spectrum, spectrum_length, 0)
+                    &schedule, options.input_difference, options.codebook, spectrum, spectrum_length, options.gpu_device)
                 : chilow32_exact_gpu_dl_input_spectrum_from_output_difference(
                     &inverse_context, &schedule, options.output_difference, options.codebook,
-                    spectrum, spectrum_length, 0);
+                    spectrum, spectrum_length, options.gpu_device);
 #else
             status = FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif
@@ -385,28 +538,23 @@ int main(int argc, char** argv) {
             status = options.codebook
                 ? chilow32_exact_build_forward_codebook(&schedule, codebook, spectrum_length)
                 : FWHT_SUCCESS;
-            if (status == FWHT_SUCCESS) status = chilow32_exact_fill_dl_output_histogram_from_input_difference(
-                &schedule, options.input_difference, codebook, spectrum, spectrum_length);
+            if (status == FWHT_SUCCESS) status = chilow32_exact_dl_output_spectrum_from_input_difference(
+                &schedule, options.input_difference, codebook, context, spectrum, spectrum_length);
         } else {
             status = options.codebook
                 ? chilow32_exact_build_inverse_codebook(&inverse_context, &schedule, codebook, spectrum_length)
                 : FWHT_SUCCESS;
-            if (status == FWHT_SUCCESS) status = chilow32_exact_fill_dl_input_histogram_from_output_difference(
-                &inverse_context, &schedule, options.output_difference, codebook, spectrum, spectrum_length);
-        }
-        if (status == FWHT_SUCCESS && options.backend != FWHT_BACKEND_GPU) {
-            status = fwht_f64_backend(spectrum, spectrum_length, options.backend);
+            if (status == FWHT_SUCCESS) status = chilow32_exact_dl_input_spectrum_from_output_difference(
+                &inverse_context, &schedule, options.output_difference, codebook, context, spectrum, spectrum_length);
         }
         if (status != FWHT_SUCCESS) {
             fprintf(stderr, "Error: %s\n", fwht_error_string(status));
+            fwht_destroy_context(context);
             if (inverse_context_ready) chilow32_exact_context_release(&inverse_context);
             free(codebook);
             free(sum_squared);
             free(spectrum);
             return 1;
-        }
-        if (options.backend != FWHT_BACKEND_GPU) {
-            chilow32_dl_normalize(spectrum, spectrum_length);
         }
         if (sum_squared != NULL) chilow32_exact_accumulate_squared_values(sum_squared, spectrum, spectrum_length);
         if (options.verbose) {
@@ -420,6 +568,7 @@ int main(int argc, char** argv) {
         chilow32_dl_entry_t* entries = (chilow32_dl_entry_t*)calloc(options.top_k, sizeof(*entries));
         size_t mask;
         if (entries == NULL) {
+            fwht_destroy_context(context);
             if (inverse_context_ready) chilow32_exact_context_release(&inverse_context);
             free(codebook);
             free(sum_squared);
@@ -435,6 +584,7 @@ int main(int argc, char** argv) {
         }
         free(entries);
     }
+    fwht_destroy_context(context);
     if (inverse_context_ready) chilow32_exact_context_release(&inverse_context);
     free(codebook);
     free(sum_squared);

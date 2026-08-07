@@ -1,6 +1,6 @@
 #include "chilow32_exact.h"
 
-#include "../../../ciphers/chilow/blackbox/src/chilow_core.h"
+#include "blackbox/src/chilow_core.h"
 
 #include <math.h>
 #include <stddef.h>
@@ -644,3 +644,113 @@ void chilow32_exact_finish_rms(double* out_rms,
         out_rms[(size_t)index] = sqrt(sum_squared[(size_t)index] / (double)key_count);
     }
 }
+
+#ifndef USE_CUDA
+fwht_status_t chilow32_exact_gpu_cube_output_xor(const chilow32_exact_key_t* schedule,
+                                                  uint32_t cube_base,
+                                                  uint32_t cube_mask,
+                                                  uint32_t* out_output_xor,
+                                                  int gpu_device) {
+    (void)schedule;
+    (void)cube_base;
+    (void)cube_mask;
+    (void)out_output_xor;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t chilow32_exact_gpu_linear_input_spectrum_from_output_mask(
+    const chilow32_exact_key_t* schedule,
+    uint32_t output_mask,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+    (void)schedule;
+    (void)output_mask;
+    (void)use_codebook;
+    (void)spectrum;
+    (void)spectrum_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t chilow32_exact_gpu_linear_output_spectrum_from_input_mask(
+    const chilow32_exact_context_t* inverse_context,
+    const chilow32_exact_key_t* schedule,
+    uint32_t input_mask,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+    (void)inverse_context;
+    (void)schedule;
+    (void)input_mask;
+    (void)use_codebook;
+    (void)spectrum;
+    (void)spectrum_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t chilow32_exact_gpu_linear_pinned_correlation(
+    const chilow32_exact_key_t* schedule,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_correlation,
+    int gpu_device) {
+    (void)schedule;
+    (void)input_mask;
+    (void)output_mask;
+    (void)out_correlation;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t chilow32_exact_gpu_dl_output_spectrum_from_input_difference(
+    const chilow32_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+    (void)schedule;
+    (void)input_difference;
+    (void)use_codebook;
+    (void)spectrum;
+    (void)spectrum_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t chilow32_exact_gpu_dl_input_spectrum_from_output_difference(
+    const chilow32_exact_context_t* inverse_context,
+    const chilow32_exact_key_t* schedule,
+    uint32_t output_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+    (void)inverse_context;
+    (void)schedule;
+    (void)output_difference;
+    (void)use_codebook;
+    (void)spectrum;
+    (void)spectrum_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t chilow32_exact_gpu_dl_pinned_coefficient(const chilow32_exact_key_t* schedule,
+                                                        uint32_t input_difference,
+                                                        uint32_t output_mask,
+                                                        double* out_coefficient,
+                                                        int gpu_device) {
+    (void)schedule;
+    (void)input_difference;
+    (void)output_mask;
+    (void)out_coefficient;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+#endif

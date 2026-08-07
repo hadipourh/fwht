@@ -1,6 +1,6 @@
 #include "chilow32_exact.h"
 
-#include "../../../ciphers/chilow/blackbox/src/chilow_core.h"
+#include "blackbox/src/chilow_core.h"
 
 #include <stdint.h>
 #include <stdio.h>
