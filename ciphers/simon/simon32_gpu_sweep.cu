@@ -1781,10 +1781,14 @@ simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_len
 
     status = fwht_cuda_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
+        fprintf(stderr, "Simon32 GPU context: unable to select CUDA device %d (%s).\n",
+                gpu_device, fwht_error_string(status));
         return NULL;
     }
 
-    if (cudaGetDeviceProperties(&props, gpu_device) != cudaSuccess) {
+    const cudaError_t device_properties_status = cudaGetDeviceProperties(&props, gpu_device);
+    if (device_properties_status != cudaSuccess) {
+        simon32_gpu_report(device_properties_status, __FILE__, __LINE__);
         return NULL;
     }
 
