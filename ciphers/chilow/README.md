@@ -145,10 +145,10 @@ The integral command also accepts `--v2-csv-output`, `--zero-csv-output`, and
 reports. It supports `--cube-mask-sweep`, CPU/OpenMP/GPU backends, and
 `--gpu-device` with the same triple sampling semantics.
 
-`--cube-mask-sweep-3-active` evaluates all $\binom{32}{3}=4960$ cubes with
-three active input positions. Each cube contains eight points. In this mode,
-`--cube-base` is a fixed-coordinate template: its bits are retained for the 29
-inactive coordinates of each cube and cleared where a coordinate is active.
+`--cube-mask-sweep-active K` evaluates all $\binom{32}{K}$ cubes with exactly
+`K` active input positions, for $1 \le K \le 32$. Each cube contains $2^K$
+points. In this mode, `--cube-base` is a fixed-coordinate template: its bits
+are retained for inactive coordinates and cleared where a coordinate is active.
 Omit `--cube-base` to fix every inactive coordinate to zero. Combine it with
 `--zero-tweak` to hold every sampled tweak at zero; otherwise, each sampled
 configuration derives a deterministic key and tweak triple.
@@ -158,7 +158,7 @@ configuration derives a deterministic key and tweak triple.
   --rounds 6 \
   --num-keys 50 --seed 0x1234 \
   --zero-tweak \
-  --cube-mask-sweep-3-active \
+  --cube-mask-sweep-active 3 \
   --cube-base 0xa5a5a5a5 \
   --backend gpu --gpu-device 0
 ```
