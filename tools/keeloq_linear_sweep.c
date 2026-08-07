@@ -24,6 +24,7 @@ typedef struct {
     size_t chunk_size;
     fwht_backend_t backend;
     int num_threads;
+    int gpu_device;
     speck32_sweep_discovery_mode_t discovery_mode;
     keeloq_linear_sweep_mode_t mode;
     bool key_is_set;
@@ -71,6 +72,7 @@ static void keeloq_linear_sweep_print_usage(const char* program) {
             "  --chunk-size <n>      Fixed masks to keep in memory at once. Default: auto.\n"
             "  --backend <name>      WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>         OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
+            "  --gpu-device <n>      CUDA device index for --backend gpu (default: 0).\n"
             "  --discovery-mode <m>  Key aggregation: rms or stable (default: rms).\n"
             "  --codebook            Precompute one codebook per key and reuse it across the chunk.\n"
             "  --dry-run             Print the planned analysis and memory estimate, then exit.\n"
@@ -118,7 +120,7 @@ static void keeloq_linear_sweep_print_plan(const keeloq_linear_sweep_options_t* 
         printf("  OpenMP threads: %d\n", options->num_threads);
     }
     if (fwht_has_gpu()) {
-        printf("  GPU device: 0 (fixed)\n");
+        printf("  GPU device: %d\n", options->gpu_device);
     }
     printf("  total fixed masks: %zu\n", selector_count);
     if (options->key_is_set) {
@@ -556,6 +558,13 @@ static int keeloq_linear_sweep_parse_options(int argc,
             }
             continue;
         }
+        if (strcmp(arg, "--gpu-device") == 0) {
+            if (++index >= argc || !speck32_sweep_parse_nonnegative_int(argv[index], &options->gpu_device)) {
+                fprintf(stderr, "Error: --gpu-device expects a non-negative integer.\n");
+                return -1;
+            }
+            continue;
+        }
         if (strcmp(arg, "--discovery-mode") == 0) {
             if (++index >= argc ||
                 !speck32_sweep_parse_discovery_mode(argv[index], &options->discovery_mode)) {
@@ -639,8 +648,10 @@ static fwht_status_t keeloq_linear_sweep_build_codebook(
 
     if (use_gpu) {
         return forward
-            ? keeloq_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length, 0)
-            : keeloq_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length, 0);
+            ? keeloq_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length,
+                                                       options->gpu_device)
+            : keeloq_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length,
+                                                       options->gpu_device);
     }
     return forward
         ? keeloq_exact_build_forward_codebook(schedule, codebook, codebook_length)
@@ -836,7 +847,7 @@ static int keeloq_linear_sweep_run_gpu(const keeloq_linear_sweep_options_t* opti
     gpu_context = keeloq_exact_gpu_context_create(spectrum_length,
                                                     options->chunk_size,
                                                     options->top_k,
-                                                    0);
+                                                    options->gpu_device);
     if (gpu_context == NULL) {
         fputs("Error: unable to create the KEELOQ GPU sweep context.\n", stderr);
         goto cleanup;
@@ -1281,6 +1292,7 @@ int main(int argc, char** argv) {
     config = fwht_default_config();
     config.backend = options.backend;
     config.num_threads = options.num_threads;
+    config.gpu_device = options.gpu_device;
     ctx = fwht_create_context(&config);
     if (ctx == NULL) {
         fprintf(stderr, "Error: unable to create the FWHT context.\n");

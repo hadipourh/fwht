@@ -244,6 +244,9 @@ fwht_status_t fwht_f64_backend(double* data, size_t n, fwht_backend_t backend);
 fwht_status_t fwht_gpu_set_block_size(unsigned int block_size);
 unsigned int  fwht_gpu_get_block_size(void);
 
+/* Select the CUDA device used by one-shot GPU APIs in the calling thread. */
+fwht_status_t fwht_gpu_select_device(int device_id);
+
 /*
  * Lightweight profiling support for the CUDA backend.
  * Enable to collect host-to-device, kernel, and device-to-host timings.

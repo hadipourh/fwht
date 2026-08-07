@@ -1623,11 +1623,13 @@ static fwht_status_t fwht_context_ensure_gpu_capacity(fwht_context_t* ctx,
                                                       size_t batch_size) {
     fwht_gpu_context_t* next_ctx;
     fwht_status_t status;
-    const int selected_device = 0;
+    int selected_device;
 
     if (ctx == NULL) {
         return FWHT_ERROR_NULL_POINTER;
     }
+
+    selected_device = ctx->config.gpu_device;
 
     status = fwht_cuda_select_device(selected_device);
     if (status != FWHT_SUCCESS) {

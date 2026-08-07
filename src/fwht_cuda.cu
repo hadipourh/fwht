@@ -1509,13 +1509,19 @@ bool fwht_gpu_chunked_enabled(void) {
     return g_fwht_chunked_enabled;
 }
 
+fwht_status_t fwht_gpu_select_device(int device_id) {
+    return fwht_cuda_select_device(device_id);
+}
+
 fwht_status_t fwht_cuda_select_device(int device_id) {
-    const int selected_device = 0;
+    const int selected_device = device_id;
     int device_count = 0;
     int current_device = 0;
     cudaError_t err;
 
-    (void)device_id;
+    if (selected_device < 0) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
 
     err = cudaGetDeviceCount(&device_count);
     if (err == cudaErrorNoDevice || device_count <= 0) {

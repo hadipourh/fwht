@@ -41,6 +41,7 @@ typedef struct {
     size_t key_count;
     size_t top_k;
     int threads;
+    int gpu_device;
     fwht_backend_t backend;
     bool has_key;
     bool has_key_count;
@@ -376,6 +377,7 @@ static void katan32_analysis_usage(const char* program, katan32_analysis_kind_t 
             "  --%s HEX32      %s\n"
             "  --backend NAME          auto, cpu, openmp, or gpu for full-spectrum and pinned queries.\n"
             "  --threads N             OpenMP worker count (0 uses the runtime default).\n"
+            "  --gpu-device N          CUDA device index for --backend gpu (default: 0).\n"
             "  --top N                 Results to print (default: 16).\n"
             "  --codebook              Precompute the needed 16 GiB codebook.\n"
             "  --allow-any-%s    Bypass the HW1/HW2 selector policy.\n"
@@ -452,6 +454,10 @@ static int katan32_analysis_parse(int argc,
             size_t threads;
             if (!katan32_analysis_parse_size(argv[index], &threads) || threads > INT_MAX) return -1;
             options->threads = (int)threads;
+        } else if (strcmp(argument, "--gpu-device") == 0) {
+            size_t gpu_device;
+            if (!katan32_analysis_parse_size(argv[index], &gpu_device) || gpu_device > INT_MAX) return -1;
+            options->gpu_device = (int)gpu_device;
         } else if (strcmp(argument, "--top") == 0) {
             if (!katan32_analysis_parse_size(argv[index], &options->top_k) || options->top_k == 0u) return -1;
         } else if (strcmp(argument, "--csv-out") == 0) {
@@ -606,13 +612,13 @@ static int katan32_analysis_run_pinned(const katan32_analysis_options_t* options
                                                             options->input_value,
                                                             options->output_value,
                                                             values,
-                                                            0)
+                                                            options->gpu_device)
             : katan32_exact_gpu_pinned_dl_coefficients(schedules,
                                                         key_count,
                                                         options->input_value,
                                                         options->output_value,
                                                         values,
-                                                        0);
+                                                        options->gpu_device);
         if (status != FWHT_SUCCESS) {
             fprintf(stderr, "Error: GPU pinned analysis failed: %s\n", fwht_error_string(status));
             free(schedules);
@@ -727,6 +733,7 @@ static int katan32_analysis_run_spectrum(const katan32_analysis_options_t* optio
     config = fwht_default_config();
     config.backend = options->backend;
     config.num_threads = options->threads;
+    config.gpu_device = options->gpu_device;
     context = fwht_create_context(&config);
     if (context == NULL) {
         free(codebook);
@@ -808,8 +815,10 @@ static fwht_status_t katan32_analysis_build_codebook(const katan32_analysis_opti
 
     if (use_gpu) {
         return forward
-            ? katan32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length, 0)
-            : katan32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length, 0);
+            ? katan32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length,
+                                                        options->gpu_device)
+            : katan32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length,
+                                                        options->gpu_device);
     }
     return forward
         ? katan32_exact_build_forward_codebook(schedule, codebook, codebook_length)

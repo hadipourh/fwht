@@ -35,6 +35,7 @@ struct simon32_exact_gpu_context {
     size_t spectrum_length;
     size_t max_chunk_size;
     size_t max_top_k;
+    int gpu_device;
 
     int sm_count;
     unsigned int max_grid_x;
@@ -1767,7 +1768,6 @@ simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_len
     fwht_status_t status;
     simon32_exact_gpu_context_t* ctx = NULL;
     cudaDeviceProp props;
-    (void)gpu_device;
 
     if (!simon32_is_power_of_2(spectrum_length) || spectrum_length == 0u) {
         return NULL;
@@ -1779,12 +1779,12 @@ simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_len
         return NULL;
     }
 
-    status = fwht_cuda_select_device(0);
+    status = fwht_cuda_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return NULL;
     }
 
-    if (cudaGetDeviceProperties(&props, 0) != cudaSuccess) {
+    if (cudaGetDeviceProperties(&props, gpu_device) != cudaSuccess) {
         return NULL;
     }
 
@@ -1796,6 +1796,7 @@ simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_len
     ctx->spectrum_length = spectrum_length;
     ctx->max_chunk_size = max_chunk_size;
     ctx->max_top_k = max_top_k;
+    ctx->gpu_device = gpu_device;
     ctx->sm_count = props.multiProcessorCount;
     ctx->max_grid_x = (props.maxGridSize[0] > 0)
         ? static_cast<unsigned int>(props.maxGridSize[0])
@@ -1936,7 +1937,7 @@ static fwht_status_t simon32_gpu_linear_sweep_chunk_mode(simon32_exact_gpu_conte
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
-    status = fwht_cuda_select_device(0);
+    status = fwht_cuda_select_device(ctx->gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2207,7 +2208,7 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
         return FWHT_ERROR_INVALID_SIZE;
     }
 
-    status = fwht_cuda_select_device(0);
+    status = fwht_cuda_select_device(ctx->gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2475,7 +2476,7 @@ static fwht_status_t simon32_gpu_boomerang_linear_sweep_chunk_mode(
 
     n = static_cast<uint64_t>(ctx->spectrum_length);
     grid_x = simon32_choose_grid_x(ctx, n, 32u, 512u);
-    status = fwht_cuda_select_device(0);
+    status = fwht_cuda_select_device(ctx->gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2752,10 +2753,12 @@ size_t fwht_simon32_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t 
     cudaDeviceProp props;
     unsigned int stage_blocks;
     size_t candidate_count;
+    int gpu_device;
 
     if (selector_count == 0u || v2_top_k == 0u || v2_top_k > kV2TopKMax ||
-        fwht_cuda_select_device(0) != FWHT_SUCCESS ||
-        cudaGetDeviceProperties(&props, 0) != cudaSuccess) {
+        cudaGetDevice(&gpu_device) != cudaSuccess ||
+        fwht_cuda_select_device(gpu_device) != FWHT_SUCCESS ||
+        cudaGetDeviceProperties(&props, gpu_device) != cudaSuccess) {
         return 0u;
     }
     stage_blocks = std::max(128u, static_cast<unsigned int>(props.multiProcessorCount * 8));
@@ -2789,8 +2792,6 @@ fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_
     long long* d_scalar_sum = NULL;
     double sum_squared = 0.0;
 
-    (void)gpu_device;
-
     if (master_keys == NULL) {
         return FWHT_ERROR_NULL_POINTER;
     }
@@ -2802,7 +2803,7 @@ fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_
     }
 
     if (ctx != NULL) {
-        status = fwht_cuda_select_device(0);
+        status = fwht_cuda_select_device(ctx->gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -2823,7 +2824,7 @@ fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_
         d_round_keys = ctx->d_round_keys;
         d_scalar_sum = ctx->d_scalar_sum;
     } else {
-        status = fwht_cuda_select_device(0);
+        status = fwht_cuda_select_device(gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }

@@ -36,6 +36,7 @@ struct keeloq_exact_gpu_context {
     size_t spectrum_length;
     size_t max_chunk_size;
     size_t max_top_k;
+    int gpu_device;
 
     int sm_count;
     unsigned int max_grid_x;
@@ -1653,7 +1654,6 @@ keeloq_exact_gpu_context_t* fwht_keeloq_gpu_context_create(size_t spectrum_lengt
     fwht_status_t status;
     keeloq_exact_gpu_context_t* ctx = NULL;
     cudaDeviceProp props;
-    (void)gpu_device;
 
     if (!keeloq_is_power_of_2(spectrum_length) || spectrum_length == 0u) {
         return NULL;
@@ -1665,12 +1665,12 @@ keeloq_exact_gpu_context_t* fwht_keeloq_gpu_context_create(size_t spectrum_lengt
         return NULL;
     }
 
-    status = fwht_cuda_select_device(0);
+    status = fwht_cuda_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return NULL;
     }
 
-    if (cudaGetDeviceProperties(&props, 0) != cudaSuccess) {
+    if (cudaGetDeviceProperties(&props, gpu_device) != cudaSuccess) {
         return NULL;
     }
 
@@ -1682,6 +1682,7 @@ keeloq_exact_gpu_context_t* fwht_keeloq_gpu_context_create(size_t spectrum_lengt
     ctx->spectrum_length = spectrum_length;
     ctx->max_chunk_size = max_chunk_size;
     ctx->max_top_k = max_top_k;
+    ctx->gpu_device = gpu_device;
     ctx->sm_count = props.multiProcessorCount;
     ctx->max_grid_x = (props.maxGridSize[0] > 0)
         ? static_cast<unsigned int>(props.maxGridSize[0])
@@ -1822,7 +1823,7 @@ static fwht_status_t keeloq_gpu_linear_sweep_chunk_mode(keeloq_exact_gpu_context
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
-    status = fwht_cuda_select_device(0);
+    status = fwht_cuda_select_device(ctx->gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2093,7 +2094,7 @@ static fwht_status_t keeloq_gpu_dl_sweep_chunk_mode(keeloq_exact_gpu_context_t* 
         return FWHT_ERROR_INVALID_SIZE;
     }
 
-    status = fwht_cuda_select_device(0);
+    status = fwht_cuda_select_device(ctx->gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2436,10 +2437,12 @@ size_t fwht_keeloq_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v
     cudaDeviceProp props;
     unsigned int stage_blocks;
     size_t candidate_count;
+    int gpu_device;
 
     if (selector_count == 0u || v2_top_k == 0u || v2_top_k > kV2TopKMax ||
-        fwht_cuda_select_device(0) != FWHT_SUCCESS ||
-        cudaGetDeviceProperties(&props, 0) != cudaSuccess) {
+        cudaGetDevice(&gpu_device) != cudaSuccess ||
+        fwht_cuda_select_device(gpu_device) != FWHT_SUCCESS ||
+        cudaGetDeviceProperties(&props, gpu_device) != cudaSuccess) {
         return 0u;
     }
     stage_blocks = std::max(128u, static_cast<unsigned int>(props.multiProcessorCount * 8));
@@ -2473,8 +2476,6 @@ fwht_status_t fwht_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t*
     long long* d_scalar_sum = NULL;
     double sum_squared = 0.0;
 
-    (void)gpu_device;
-
     if (master_keys == NULL) {
         return FWHT_ERROR_NULL_POINTER;
     }
@@ -2486,7 +2487,7 @@ fwht_status_t fwht_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t*
     }
 
     if (ctx != NULL) {
-        status = fwht_cuda_select_device(0);
+        status = fwht_cuda_select_device(ctx->gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -2507,7 +2508,7 @@ fwht_status_t fwht_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t*
         d_round_keys = ctx->d_round_keys;
         d_scalar_sum = ctx->d_scalar_sum;
     } else {
-        status = fwht_cuda_select_device(0);
+        status = fwht_cuda_select_device(gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }

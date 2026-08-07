@@ -19,6 +19,7 @@ typedef struct {
     size_t chunk_size;
     fwht_backend_t backend;
     int num_threads;
+    int gpu_device;
     speck32_sweep_discovery_mode_t discovery_mode;
     bool key_is_set;
     bool key_count_is_set;
@@ -56,6 +57,7 @@ static void simon32_bl_sweep_print_usage(const char* program) {
             "  --chunk-size <n>              Fixed (input, output) pairs in memory at once. Default: auto.\n"
             "  --backend <name>              WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>                 OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
+            "  --gpu-device <n>              CUDA device index for --backend gpu (default: 0).\n"
             "  --discovery-mode <m>          Key aggregation: rms or stable (default: rms).\n"
             "  --codebook                    Precompute a forward codebook per key and chunk. Adds about 16 GiB.\n"
             "  --dry-run                     Print the planned analysis and memory estimate, then exit.\n"
@@ -156,6 +158,8 @@ static int simon32_bl_sweep_parse_options(int argc,
             if (++index >= argc || !speck32_sweep_parse_backend(argv[index], &options->backend)) goto invalid_backend;
         } else if (strcmp(argument, "--threads") == 0) {
             if (++index >= argc || !speck32_sweep_parse_nonnegative_int(argv[index], &options->num_threads)) goto invalid_threads;
+        } else if (strcmp(argument, "--gpu-device") == 0) {
+            if (++index >= argc || !speck32_sweep_parse_nonnegative_int(argv[index], &options->gpu_device)) goto invalid_gpu_device;
         } else if (strcmp(argument, "--discovery-mode") == 0) {
             if (++index >= argc || !speck32_sweep_parse_discovery_mode(argv[index], &options->discovery_mode)) goto invalid_discovery;
         } else if (strcmp(argument, "--codebook") == 0) {
@@ -183,6 +187,7 @@ invalid_top: fprintf(stderr, "Error: --top expects an integer in [1, 128].\n"); 
 invalid_chunk: fprintf(stderr, "Error: --chunk-size expects a positive integer.\n"); return -1;
 invalid_backend: fprintf(stderr, "Error: --backend expects auto, cpu, openmp, or gpu.\n"); return -1;
 invalid_threads: fprintf(stderr, "Error: --threads expects a non-negative integer.\n"); return -1;
+invalid_gpu_device: fprintf(stderr, "Error: --gpu-device expects a non-negative integer.\n"); return -1;
 invalid_discovery: fprintf(stderr, "Error: --discovery-mode expects rms or stable.\n"); return -1;
     }
 
@@ -377,7 +382,10 @@ static int simon32_bl_sweep_run_gpu(const simon32_bl_sweep_options_t* options,
     simon32_exact_top_entry_t* entries = NULL;
     int result = 1;
 
-    context = simon32_exact_gpu_context_create(spectrum_length, options->chunk_size, options->top_k, 0);
+    context = simon32_exact_gpu_context_create(spectrum_length,
+                                                options->chunk_size,
+                                                options->top_k,
+                                                options->gpu_device);
     entries = (simon32_exact_top_entry_t*)malloc(options->chunk_size * options->top_k * sizeof(*entries));
     if (context == NULL || entries == NULL) {
         fputs("Error: unable to allocate the SIMON GPU boomerang-linear control state.\n", stderr);
@@ -505,7 +513,8 @@ int main(int argc, char** argv) {
         }
         goto cleanup;
     }
-    config = fwht_default_config(); config.backend = options.backend; config.num_threads = options.num_threads;
+    config = fwht_default_config(); config.backend = options.backend;
+    config.num_threads = options.num_threads; config.gpu_device = options.gpu_device;
     context = fwht_create_context(&config);
     if (context == NULL) { fputs("Error: unable to create the FWHT context.\n", stderr); goto cleanup; }
     for (size_t chunk_start = 0u; chunk_start < pair_count; chunk_start += options.chunk_size) {

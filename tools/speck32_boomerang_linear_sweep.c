@@ -13,6 +13,7 @@ typedef struct {
     size_t top_k;
     fwht_backend_t backend;
     int num_threads;
+    int gpu_device;
     speck32_sweep_discovery_mode_t discovery_mode;
     bool key_is_set;
     bool key_count_is_set;
@@ -38,6 +39,7 @@ static void speck32_bl_sweep_print_usage(const char* program) {
             "  --top <n>                   Results to write (default: 5).\n"
             "  --backend <name>            auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>               OpenMP threads for CPU/OpenMP (default: 0).\n"
+            "  --gpu-device <n>            CUDA device index for --backend gpu (default: 0).\n"
             "  --discovery-mode <m>        rms or stable (default: rms).\n"
             "  --codebook                  Precompute one forward codebook per key.\n"
             "  --dry-run                   Print the plan without allocating full-domain buffers.\n"
@@ -99,6 +101,8 @@ static int speck32_bl_sweep_parse_options(int argc,
             if (++argument_index >= argc || !speck32_sweep_parse_backend(argv[argument_index], &options->backend)) goto invalid_backend;
         } else if (strcmp(argument, "--threads") == 0) {
             if (++argument_index >= argc || !speck32_sweep_parse_nonnegative_int(argv[argument_index], &options->num_threads)) goto invalid_threads;
+        } else if (strcmp(argument, "--gpu-device") == 0) {
+            if (++argument_index >= argc || !speck32_sweep_parse_nonnegative_int(argv[argument_index], &options->gpu_device)) goto invalid_gpu_device;
         } else if (strcmp(argument, "--discovery-mode") == 0) {
             if (++argument_index >= argc || !speck32_sweep_parse_discovery_mode(argv[argument_index], &options->discovery_mode)) goto invalid_discovery;
         } else if (strcmp(argument, "--codebook") == 0) {
@@ -124,6 +128,7 @@ invalid_path: fputs("Error: --csv-output expects a path.\n", stderr); return -1;
 invalid_top: fputs("Error: --top expects an integer in [1, 128].\n", stderr); return -1;
 invalid_backend: fputs("Error: --backend expects auto, cpu, openmp, or gpu.\n", stderr); return -1;
 invalid_threads: fputs("Error: --threads expects a non-negative integer.\n", stderr); return -1;
+invalid_gpu_device: fputs("Error: --gpu-device expects a non-negative integer.\n", stderr); return -1;
 invalid_discovery: fputs("Error: --discovery-mode expects rms or stable.\n", stderr); return -1;
     }
 
@@ -220,7 +225,10 @@ static int speck32_bl_sweep_run_gpu(const speck32_bl_sweep_options_t* options,
     speck32_sweep_top_entry_t collected_entries[128];
     fwht_status_t status;
 
-    context = speck32_exact_gpu_context_create(spectrum_length, 1u, options->top_k, 0);
+    context = speck32_exact_gpu_context_create(spectrum_length,
+                                                1u,
+                                                options->top_k,
+                                                options->gpu_device);
     entries = (speck32_exact_top_entry_t*)malloc(options->top_k * sizeof(*entries));
     if (context == NULL || entries == NULL) {
         fputs("Error: unable to allocate GPU boomerang-linear control state.\n", stderr);
@@ -331,6 +339,7 @@ int main(int argc, char** argv) {
         fwht_config_t config = fwht_default_config();
         config.backend = options.backend;
         config.num_threads = options.num_threads;
+        config.gpu_device = options.gpu_device;
         context = fwht_create_context(&config);
     }
     if (context == NULL) goto cleanup;

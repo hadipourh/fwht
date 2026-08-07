@@ -84,6 +84,7 @@ typedef struct {
     size_t key_count;
     fwht_backend_t backend;
     int num_threads;
+    int gpu_device;
     keeloq_dl_mode_t mode;
     bool key_is_set;
     bool key_count_is_set;
@@ -124,6 +125,7 @@ static void print_usage(const char* program) {
             "                            Uses O(1) memory and does not require --force.\n"
             "  --backend <name>          WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>             OpenMP thread count for CPU/OpenMP backend (default: 0 = auto).\n"
+            "  --gpu-device <n>          CUDA device index for --backend gpu (default: 0).\n"
             "  --top <n>                 Print the strongest n nontrivial masks by absolute value (default: 16).\n"
             "  --codebook                Precompute the needed codebook instead of streaming. Adds about 16 GiB.\n"
             "  --allow-any-difference    Bypass the Hamming-weight 1 or 2 guideline check.\n"
@@ -716,6 +718,13 @@ static int parse_options(int argc, char** argv, keeloq_dl_options_t* options) {
             }
             continue;
         }
+        if (strcmp(arg, "--gpu-device") == 0) {
+            if (++index >= argc || !parse_nonnegative_int(argv[index], &options->gpu_device)) {
+                fprintf(stderr, "Error: --gpu-device expects a non-negative integer.\n");
+                return -1;
+            }
+            continue;
+        }
         if (strcmp(arg, "--top") == 0) {
             if (++index >= argc || !parse_unsigned_size(argv[index], &options->top_k) || options->top_k == 0u) {
                 fprintf(stderr, "Error: --top expects a positive integer.\n");
@@ -1026,8 +1035,10 @@ static fwht_status_t keeloq_dl_build_codebook(const keeloq_dl_options_t* options
 
     if (use_gpu) {
         return forward
-            ? keeloq_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length, 0)
-            : keeloq_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length, 0);
+            ? keeloq_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length,
+                                                       options->gpu_device)
+            : keeloq_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length,
+                                                       options->gpu_device);
     }
     return forward
         ? keeloq_exact_build_forward_codebook(schedule, codebook, codebook_length)
@@ -1149,6 +1160,7 @@ int main(int argc, char** argv) {
     config = fwht_default_config();
     config.backend = options.backend;
     config.num_threads = options.num_threads;
+    config.gpu_device = options.gpu_device;
     ctx = fwht_create_context(&config);
     if (ctx == NULL) {
         fprintf(stderr, "Error: unable to create the FWHT context.\n");

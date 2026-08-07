@@ -69,6 +69,7 @@ static void print_usage(const char *prog) {
             "  --input <file>          Read values from text file (whitespace or comma separated).\n"
             "  --values <list>         Comma/space separated list of inline values.\n"
             "  --backend <name>        Backend: auto (default), cpu, cpu-safe, openmp, gpu.\n"
+            "  --gpu-device <n>        CUDA device index for GPU execution (default: 0).\n"
             "  --dtype <i32|f64>       Choose int32 (default) or float64 transforms.\n"
             "  --batch-size <n>        Interpret input as n equal-length transforms.\n"
             "  --input-format <mode>   bool (default), signed, or float (float requires --dtype f64).\n"
@@ -446,6 +447,22 @@ static fwht_backend_t parse_backend(const char *arg) {
     return (fwht_backend_t)-1;
 }
 
+static int parse_nonnegative_int(const char *text, int *out_value) {
+    char *end = NULL;
+    long parsed;
+
+    if (text == NULL || out_value == NULL) {
+        return 0;
+    }
+    errno = 0;
+    parsed = strtol(text, &end, 10);
+    if (errno != 0 || end == text || *end != '\0' || parsed < 0 || parsed > INT_MAX) {
+        return 0;
+    }
+    *out_value = (int)parsed;
+    return 1;
+}
+
 #ifdef USE_CUDA
 static void print_gpu_metrics(void) {
     fwht_gpu_metrics_t metrics = fwht_gpu_get_last_metrics();
@@ -571,6 +588,8 @@ int main(int argc, char **argv) {
     int safe_flag = 0;
     int gpu_profile = 0;
     int gpu_block_size = 0;
+    int gpu_device = 0;
+    int gpu_device_set = 0;
     cli_mode_t mode = MODE_WHT;
     const char* sbox_lat_path = NULL;
     const char* sbox_component_path = NULL;
@@ -615,6 +634,19 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "Error: unknown backend '%s'.\n", arg + 10);
                 return 1;
             }
+        } else if (strcmp(arg, "--gpu-device") == 0) {
+            if (i + 1 >= argc || !parse_nonnegative_int(argv[i + 1], &gpu_device)) {
+                fprintf(stderr, "Error: --gpu-device requires a non-negative integer.\n");
+                return 1;
+            }
+            ++i;
+            gpu_device_set = 1;
+        } else if (strncmp(arg, "--gpu-device=", 13) == 0) {
+            if (!parse_nonnegative_int(arg + 13, &gpu_device)) {
+                fprintf(stderr, "Error: --gpu-device requires a non-negative integer.\n");
+                return 1;
+            }
+            gpu_device_set = 1;
         } else if (strcmp(arg, "--dtype") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: --dtype requires a value.\n");
@@ -733,6 +765,10 @@ int main(int argc, char **argv) {
         }
     }
 
+#ifndef USE_CUDA
+    (void)gpu_device_set;
+#endif
+
     if (precision < 0 || precision > MAX_PRECISION) {
         fprintf(stderr, "Error: precision must be between 0 and %d.\n", MAX_PRECISION);
         return 1;
@@ -828,6 +864,18 @@ int main(int argc, char **argv) {
         }
         pack_boolean_bits = 1;
     }
+
+#ifdef USE_CUDA
+    if (gpu_device_set) {
+        fwht_status_t st = fwht_gpu_select_device(gpu_device);
+        if (st != FWHT_SUCCESS) {
+            fprintf(stderr, "Error: unable to select CUDA device %d (%s).\n",
+                    gpu_device, fwht_error_string(st));
+            exit_code = 1;
+            goto cleanup;
+        }
+    }
+#endif
 
     if (mode == MODE_SBOX) {
         if (batch_size != 1) {

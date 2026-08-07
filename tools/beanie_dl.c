@@ -88,6 +88,7 @@ typedef struct {
     unsigned int rounds_r2;
     fwht_backend_t backend;
     int num_threads;
+    int gpu_device;
     beanie_dl_mode_t mode;
     bool key_is_set;
     bool key_count_is_set;
@@ -145,6 +146,7 @@ static void print_usage(const char* program) {
             "                               (input-difference, output-mask) pair without the FWHT.\n"
             "  --backend <name>             WHT/pinned backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>                OpenMP thread count for CPU/OpenMP backend (default: 0 = auto).\n"
+            "  --gpu-device <n>             CUDA device index for --backend gpu (default: 0).\n"
             "  --top <n>                    Print the strongest n masks by absolute value (default: 16).\n"
             "  --codebook                   Precompute the needed codebook instead of streaming.\n"
             "  --allow-any-difference       Bypass the Hamming-weight 1 or 2 guideline check.\n"
@@ -828,6 +830,13 @@ static int parse_options(int argc, char** argv, beanie_dl_options_t* options) {
             }
             continue;
         }
+        if (strcmp(arg, "--gpu-device") == 0) {
+            if (++index >= argc || !parse_nonnegative_int(argv[index], &options->gpu_device)) {
+                fprintf(stderr, "Error: --gpu-device expects a non-negative integer.\n");
+                return -1;
+            }
+            continue;
+        }
         if (strcmp(arg, "--top") == 0) {
             if (++index >= argc || !parse_unsigned_size(argv[index], &options->top_k)
                     || options->top_k == 0u) {
@@ -1113,7 +1122,7 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
                                                      options->output_mask,
                                                      value_output,
                                                      rms_output,
-                                                     0) != FWHT_SUCCESS) {
+                                                     options->gpu_device) != FWHT_SUCCESS) {
             fprintf(stderr, "Error: GPU pinned differential-linear computation failed.\n");
             free(master_keys_buf);
             free(values);
@@ -1367,6 +1376,7 @@ int main(int argc, char** argv) {
     config = fwht_default_config();
     config.backend = options.backend;
     config.num_threads = options.num_threads;
+    config.gpu_device = options.gpu_device;
     ctx = fwht_create_context(&config);
     if (ctx == NULL) {
         fprintf(stderr, "Error: unable to create the FWHT context.\n");

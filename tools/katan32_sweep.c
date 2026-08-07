@@ -32,6 +32,7 @@ typedef struct {
     size_t chunk_size;
     unsigned int selector_max_weight;
     int threads;
+    int gpu_device;
     fwht_backend_t backend;
     bool has_key;
     bool has_key_count;
@@ -937,7 +938,7 @@ static void katan32_sweep_usage(const char* program, katan32_sweep_kind_t kind) 
             "Usage: %s --rounds N [--start-round S] (--key HEX80 | --num-keys N [--seed U64]) "
             "--csv-output PATH [options]\n\n"
             "Options: --fixed-side input|output (linear only), --selector-weight 1|1-2, --top N, --zc-csv-output PATH, --v2-top N, --v2-csv-output PATH, --chunk-size N, --threads N, --codebook, "
-            "--backend auto|cpu|openmp|gpu, --discovery-mode rms|stable, --dry-run, --force, --unsafe-memory.\n"
+            "--backend auto|cpu|openmp|gpu, --gpu-device N, --discovery-mode rms|stable, --dry-run, --force, --unsafe-memory.\n"
             "Stable ranks mean(abs(coefficient)) minus sampleStdDev(abs(coefficient)).\n"
             "Runs write all-tested-key zero correlations to <csv-output>_zc.csv and top 2-adic Walsh-numerator candidates "
             "to <csv-output>_v2_top.csv unless their output options override those paths. GPU runs retain raw spectra on device, "
@@ -1000,6 +1001,10 @@ static int katan32_sweep_parse(int argc,
             size_t threads;
             if (!katan32_sweep_parse_size(argv[index], &threads) || threads > INT_MAX) return -1;
             options->threads = (int)threads;
+        } else if (strcmp(argument, "--gpu-device") == 0) {
+            size_t gpu_device;
+            if (!katan32_sweep_parse_size(argv[index], &gpu_device) || gpu_device > INT_MAX) return -1;
+            options->gpu_device = (int)gpu_device;
         } else if (strcmp(argument, "--fixed-side") == 0 && kind == KATAN32_SWEEP_LINEAR) {
             if (strcmp(argv[index], "input") == 0) options->fixed_input = true;
             else if (strcmp(argv[index], "output") == 0) options->fixed_input = false;
@@ -1044,8 +1049,10 @@ static fwht_status_t katan32_sweep_build_codebook(const katan32_sweep_options_t*
 
     if (use_gpu) {
         return forward
-            ? katan32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length, 0)
-            : katan32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length, 0);
+            ? katan32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length,
+                                                        options->gpu_device)
+            : katan32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length,
+                                                        options->gpu_device);
     }
     return forward
         ? katan32_exact_build_forward_codebook(schedule, codebook, codebook_length)
@@ -1233,7 +1240,7 @@ int main(int argc, char** argv) {
         gpu_context = katan32_exact_gpu_context_create(spectrum_length,
                                                         options.chunk_size,
                                                         options.top_k,
-                                                        0);
+                                                        options.gpu_device);
         if (gpu_context == NULL) {
             fprintf(stderr,
                     "Unable to create the KATAN32 GPU sweep context; check CUDA availability and device memory.\n");
@@ -1405,6 +1412,7 @@ gpu_cleanup:
     config = fwht_default_config();
     config.backend = options.backend;
     config.num_threads = options.threads;
+    config.gpu_device = options.gpu_device;
     context = fwht_create_context(&config);
     if (context == NULL) { free(v2_entries); free(key_count_at_min_v2); free(min_walsh_v2); free(zero_survivors); free(codebook); free(stable_m2_abs); free(stable_mean_abs); free(sum_squared); free(spectrum); free(default_v2_csv_output); free(default_zc_csv_output); return 1; }
     output = fopen(options.csv_output, "w");

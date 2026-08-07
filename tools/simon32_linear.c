@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -79,6 +80,7 @@ typedef struct {
     uint32_t pinned_mask;       /* output mask for pinned-pair mode */
     size_t top_k;
     size_t key_count;
+    int gpu_device;
     simon32_linear_mode_t mode;
     bool key_is_set;
     bool key_count_is_set;
@@ -118,6 +120,7 @@ static void print_usage(const char* program) {
             "                       Uses O(1) memory and does not require --force.\n"
             "  --top <n>            Print the strongest n masks by absolute correlation (default: 16).\n"
             "  --codebook           Precompute the needed codebook instead of streaming. Adds about 16 GiB.\n"
+            "  --gpu-device <n>     CUDA device index for automatic GPU paths (default: 0).\n"
             "  --allow-any-mask     Bypass the Hamming-weight 1 or 2 guideline check.\n"
             "  --verbose            In pinned-pair RMS mode, also print each per-key correlation.\n"
             "  --csv-out <path>     Save per-key values to a CSV file for plotting.\n"
@@ -621,6 +624,15 @@ static int parse_options(int argc, char** argv, simon32_linear_options_t* option
             }
             continue;
         }
+        if (strcmp(arg, "--gpu-device") == 0) {
+            size_t gpu_device;
+            if (++index >= argc || !parse_unsigned_size(argv[index], &gpu_device) || gpu_device > INT_MAX) {
+                fprintf(stderr, "Error: --gpu-device expects a non-negative integer.\n");
+                return -1;
+            }
+            options->gpu_device = (int)gpu_device;
+            continue;
+        }
         if (strcmp(arg, "--codebook") == 0) {
             options->use_codebook = true;
             continue;
@@ -904,14 +916,17 @@ static int run_pinned_linear(const simon32_linear_options_t* options) {
     return 0;
 }
 
-static fwht_status_t simon32_linear_build_codebook(const simon32_exact_key_t* schedule,
+static fwht_status_t simon32_linear_build_codebook(const simon32_linear_options_t* options,
+                                                    const simon32_exact_key_t* schedule,
                                                     uint32_t* codebook,
                                                     size_t codebook_length,
                                                     bool forward) {
     if (fwht_has_gpu()) {
         return forward
-            ? simon32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length, 0)
-            : simon32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length, 0);
+            ? simon32_exact_gpu_build_forward_codebook(schedule, codebook, codebook_length,
+                                                        options->gpu_device)
+            : simon32_exact_gpu_build_inverse_codebook(schedule, codebook, codebook_length,
+                                                        options->gpu_device);
     }
     return forward
         ? simon32_exact_build_forward_codebook(schedule, codebook, codebook_length)
@@ -947,6 +962,13 @@ int main(int argc, char** argv) {
         print_usage(argv[0]);
         return 1;
     }
+
+#ifdef USE_CUDA
+    if (fwht_has_gpu() && fwht_gpu_select_device(options.gpu_device) != FWHT_SUCCESS) {
+        fprintf(stderr, "Error: unable to select CUDA device %d.\n", options.gpu_device);
+        return 1;
+    }
+#endif
 
     if (!prepare_random_key_seed(&options)) {
         return 1;
@@ -1040,7 +1062,8 @@ int main(int argc, char** argv) {
         }
 
         if (options.use_codebook) {
-            status = simon32_linear_build_codebook(&schedule,
+            status = simon32_linear_build_codebook(&options,
+                                                    &schedule,
                                                     codebook,
                                                     spectrum_length,
                                                     options.mode != SIMON32_LINEAR_FIXED_INPUT_MASK);

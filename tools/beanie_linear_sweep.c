@@ -30,6 +30,7 @@ typedef struct {
     unsigned int rounds_r2;
     fwht_backend_t backend;
     int num_threads;
+    int gpu_device;
     beanie_sweep_discovery_mode_t discovery_mode;
     beanie_linear_sweep_mode_t mode;
     bool key_is_set;
@@ -172,6 +173,7 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "  --chunk-size <n>       Fixed masks to keep in memory at once. Default: auto.\n"
             "  --backend <name>       WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>          OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
+            "  --gpu-device <n>       CUDA device index for --backend gpu (default: 0).\n"
             "  --discovery-mode <m>   Key aggregation: rms or stable (default: rms).\n"
             "  --codebook             Precompute one codebook per key and reuse it across the chunk.\n"
             "  --dry-run              Print the planned analysis and memory estimate, then exit.\n"
@@ -231,7 +233,7 @@ static void beanie_linear_sweep_print_plan(const beanie_linear_sweep_options_t* 
     if (!options->ushape_mode) printf("  rounds: %u\n", options->rounds);
     printf("  transform backend: %s\n", fwht_backend_name(options->backend));
     if (options->num_threads > 0) printf("  OpenMP threads: %d\n", options->num_threads);
-    if (fwht_has_gpu()) printf("  GPU device: 0 (fixed)\n");
+    if (fwht_has_gpu()) printf("  GPU device: %d\n", options->gpu_device);
     printf("  total fixed masks: %zu\n", selector_count);
     if (options->key_is_set) {
         beanie_sweep_format_u128_hex(options->key_K, k_buf, sizeof(k_buf));
@@ -838,6 +840,14 @@ static int beanie_linear_sweep_parse_options(int argc,
             }
             continue;
         }
+        if (strcmp(arg, "--gpu-device") == 0) {
+            if (++index >= argc ||
+                !beanie_sweep_parse_nonnegative_int(argv[index], &options->gpu_device)) {
+                fprintf(stderr, "Error: --gpu-device expects a non-negative integer.\n");
+                return -1;
+            }
+            continue;
+        }
         if (strcmp(arg, "--discovery-mode") == 0) {
             if (++index >= argc ||
                 !beanie_sweep_parse_discovery_mode(argv[index], &options->discovery_mode)) {
@@ -1201,7 +1211,7 @@ int main(int argc, char** argv) {
         }
 
         gpu_ctx = beanie_exact_gpu_context_create(spectrum_length, options.chunk_size,
-                                                   options.top_k, 0);
+                                                   options.top_k, options.gpu_device);
         if (gpu_ctx == NULL) {
             fprintf(stderr,
                     "Error: unable to create the BEANIE GPU context."
@@ -1460,6 +1470,7 @@ int main(int argc, char** argv) {
     config = fwht_default_config();
     config.backend = options.backend;
     config.num_threads = options.num_threads;
+    config.gpu_device = options.gpu_device;
     ctx = fwht_create_context(&config);
     if (ctx == NULL) {
         fprintf(stderr, "Error: unable to create the FWHT context.\n");
