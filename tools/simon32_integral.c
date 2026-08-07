@@ -88,6 +88,10 @@
 #define SIMON32_INTEGRAL_SAMPLE_PLURAL "keys"
 #endif
 
+#ifndef SIMON32_INTEGRAL_PROGRESS_LABEL
+#define SIMON32_INTEGRAL_PROGRESS_LABEL "key"
+#endif
+
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -1071,6 +1075,15 @@ static void simon32_integral_print_plan(const simon32_integral_options_t* option
     }
 }
 
+static void simon32_integral_print_configuration_progress(size_t key_index,
+                                                           size_t key_count) {
+    fprintf(stderr,
+            "[%s %zu/%zu]\n",
+            SIMON32_INTEGRAL_PROGRESS_LABEL,
+            key_index + 1u,
+            key_count);
+}
+
 static uint32_t simon32_integral_sweep_cube_mask(unsigned int inactive_bit) {
     return UINT32_MAX ^ (UINT32_C(1) << inactive_bit);
 }
@@ -1308,6 +1321,7 @@ int main(int argc, char** argv) {
             uint32_t output_xor;
             fwht_status_t status;
 
+            simon32_integral_print_configuration_progress(key_index, key_count);
             if (!SIMON32_INTEGRAL_INIT_SCHEDULE(&schedule, &options, &random_state)) {
                 fprintf(stderr, "Error: unable to initialize the %s key schedule.\n",
                     SIMON32_INTEGRAL_CIPHER_NAME);

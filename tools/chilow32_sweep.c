@@ -18,6 +18,12 @@ typedef enum {
     CHILOW32_SWEEP_DL
 } chilow32_sweep_kind_t;
 
+static const char* chilow32_sweep_progress_label(chilow32_sweep_kind_t kind,
+                                                   bool fixed_input_side) {
+    if (kind == CHILOW32_SWEEP_DL) return "input-difference";
+    return fixed_input_side ? "input" : "output";
+}
+
 typedef struct {
     chilow32_cli_parameters_t parameters;
     uint64_t seed;
@@ -791,6 +797,13 @@ int main(int argc, char** argv) {
         const size_t active_selector_count = selector_count - selector_start < options.chunk_size
             ? selector_count - selector_start
             : options.chunk_size;
+
+        fprintf(stderr,
+                "[%s %zu-%zu/%zu]\n",
+                chilow32_sweep_progress_label(kind, options.fixed_input_side),
+                selector_start + 1u,
+                selector_start + active_selector_count,
+                selector_count);
         if (need_zc) memset(zero_survivors, 0xff, active_selector_count * zero_bytes);
         if (need_v2) {
             memset(min_walsh_v2,
@@ -939,11 +952,6 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            fprintf(stderr,
-                    "[%zu/%zu] 0x%08" PRIx32 "\n",
-                    selector_start + local_index + 1u,
-                    selector_count,
-                    selector);
         }
     }
     if (need_v2) {

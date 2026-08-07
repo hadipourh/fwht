@@ -53,6 +53,7 @@ static fwht_status_t chilow32_integral_gpu_cube_divisibility(
 #define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE "random_configurations"
 #define SIMON32_INTEGRAL_SAMPLE_SINGULAR "configuration"
 #define SIMON32_INTEGRAL_SAMPLE_PLURAL "configurations"
+#define SIMON32_INTEGRAL_PROGRESS_LABEL "configuration"
 #define SIMON32_INTEGRAL_INIT_SCHEDULE(schedule, options, random_state) \
     chilow32_exact_init_key((schedule), \
                             (options)->key_is_set ? (options)->key_high : simon32_integral_splitmix64_next((random_state)), \
@@ -118,6 +119,7 @@ static fwht_status_t chilow32_integral_gpu_cube_divisibility(
                                               track_zero_counts != 0 ? out_zero_count_survivors : NULL,
                                               spectrum_length);
     for (key_index = 0u; key_index < key_count; ++key_index) {
+        simon32_integral_print_configuration_progress(key_index, key_count);
         status = chilow32_exact_cube_output_histogram(schedules + key_index,
                                                        cube_base,
                                                        cube_mask,
