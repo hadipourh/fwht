@@ -385,6 +385,11 @@ ifeq ($(HAS_CUDA),1)
 	endif
 endif
 
+# CPU-only builds export CUDA fallback symbols that CUDA builds replace. Keep
+# their objects separate so switching NO_CUDA cannot reuse incompatible files.
+BUILD_VARIANT := $(if $(USE_CUDA),cuda,cpu)
+BUILD_PLATFORM_STAMP = $(BUILD_DIR)/.platform-$(BUILD_PLATFORM)-$(BUILD_VARIANT)
+
 EXAMPLE_TARGETS = $(EXAMPLE_BIN) $(EXAMPLE2_BIN) $(EXAMPLE3_BIN)
 ifeq ($(USE_CUDA),1)
 EXAMPLE_TARGETS += $(EXAMPLE4_BIN)
@@ -414,7 +419,7 @@ FORCE:
 
 $(BUILD_PLATFORM_STAMP): FORCE | directories
 	@set -e; \
-	other_stamps=$$(find $(BUILD_DIR) -maxdepth 1 -name '.platform-*' ! -name '.platform-$(BUILD_PLATFORM)' -print); \
+	other_stamps=$$(find $(BUILD_DIR) -maxdepth 1 -name '.platform-*' ! -name '.platform-$(BUILD_PLATFORM)-$(BUILD_VARIANT)' -print); \
 	legacy_artifacts=; \
 	if [ ! -f "$(BUILD_PLATFORM_STAMP)" ]; then \
 		legacy_artifacts=$$(find $(BUILD_DIR) -maxdepth 1 ! -name '.platform-*' ! -path '$(BUILD_DIR)' -print -quit); \
