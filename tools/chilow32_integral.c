@@ -20,7 +20,8 @@ static fwht_status_t chilow32_integral_gpu_cube_divisibility(
 #define SIMON32_INTEGRAL_KEY_USAGE \
     "  --key-high <hex64>    High 64 bits of one 128-bit master key.\n" \
     "  --key-low <hex64>     Low 64 bits of one 128-bit master key.\n" \
-    "  --tweak <hex64>       One 64-bit tweak for a single configuration.\n"
+    "  --tweak <hex64>       One 64-bit tweak for a single configuration.\n" \
+    "  --zero-tweak          Keep the tweak at zero while sampling keys.\n"
 #define SIMON32_INTEGRAL_SINGLE_KEY_EXAMPLE \
     "--key-high 0xfedcba9876543210 --key-low 0x7766554433221100 --tweak 0x0011223344556677"
 #define SIMON32_INTEGRAL_KEY_SYNOPSIS \
@@ -31,7 +32,8 @@ static fwht_status_t chilow32_integral_gpu_cube_divisibility(
     uint64_t tweak; \
     bool key_high_set; \
     bool key_low_set; \
-    bool tweak_set;
+    bool tweak_set; \
+    bool zero_tweak;
 #define SIMON32_INTEGRAL_PARSE_KEY(text, options) ((void)(text), (void)(options), 0)
 #define SIMON32_INTEGRAL_PARSE_EXTRA_OPTION(argument, argc, argv, index, options) \
     (strcmp((argument), "--key-high") == 0 ? \
@@ -42,23 +44,35 @@ static fwht_status_t chilow32_integral_gpu_cube_divisibility(
             -1 : ((options)->key_low_set = true, (options)->key_is_set = true, 1)) : \
      strcmp((argument), "--tweak") == 0 ? \
         ((++(*(index)) >= (argc) || !simon32_integral_parse_u64((argv)[*(index)], &(options)->tweak)) ? \
-            -1 : ((options)->tweak_set = true, (options)->key_is_set = true, 1)) : 0)
+            -1 : ((options)->tweak_set = true, (options)->key_is_set = true, 1)) : \
+     strcmp((argument), "--zero-tweak") == 0 ? ((options)->zero_tweak = true, 1) : 0)
 #define SIMON32_INTEGRAL_VALIDATE_EXTRA_OPTIONS(options) \
+    (!(options)->zero_tweak || (!(options)->key_is_set && (options)->key_count_is_set)) && \
     (!(options)->key_is_set || ((options)->key_high_set && (options)->key_low_set && (options)->tweak_set))
 #define SIMON32_INTEGRAL_WRITE_SINGLE_KEY(output, options) \
     fprintf((output), "0x%016" PRIx64 ",0x%016" PRIx64 ",0x%016" PRIx64, \
             (options)->key_high, (options)->key_low, (options)->tweak)
+#define SIMON32_INTEGRAL_WRITE_RANDOM_KEY(output, options) \
+    fputs((options)->zero_tweak ? ",,0x0000000000000000," : ",,,", (output))
 #define SIMON32_INTEGRAL_CSV_SAMPLE_HEADER "key_mode,key_high_hex,key_low_hex,tweak_hex,num_keys"
 #define SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE "single_configuration"
-#define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE "random_configurations"
+#define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE(options) \
+    ((options)->zero_tweak ? "random_keys_zero_tweak" : "random_configurations")
 #define SIMON32_INTEGRAL_SAMPLE_SINGULAR "configuration"
 #define SIMON32_INTEGRAL_SAMPLE_PLURAL "configurations"
 #define SIMON32_INTEGRAL_PROGRESS_LABEL "configuration"
+#define SIMON32_INTEGRAL_PRINT_SAMPLE_PLAN_EXTRA(output, options) \
+    do { \
+        if ((options)->zero_tweak) { \
+            fprintf((output), "  tweak: fixed 0x0000000000000000\n"); \
+        } \
+    } while (0)
 #define SIMON32_INTEGRAL_INIT_SCHEDULE(schedule, options, random_state) \
     chilow32_exact_init_key((schedule), \
                             (options)->key_is_set ? (options)->key_high : simon32_integral_splitmix64_next((random_state)), \
                             (options)->key_is_set ? (options)->key_low : simon32_integral_splitmix64_next((random_state)), \
-                            (options)->key_is_set ? (options)->tweak : simon32_integral_splitmix64_next((random_state)), \
+                            (options)->key_is_set ? (options)->tweak : \
+                                ((options)->zero_tweak ? UINT64_C(0) : simon32_integral_splitmix64_next((random_state))), \
                             (options)->rounds)
 
 #define simon32_exact_key_t chilow32_exact_key_t

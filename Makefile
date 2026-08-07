@@ -150,6 +150,8 @@ CHILOW32_MODULE_SRC = $(CHILOW32_CIPHER_DIR)/chilow32_exact.c
 CHILOW32_TEST_SRC = $(CHILOW32_CIPHER_DIR)/test_chilow32_exact.c
 CHILOW32_INTEGRAL_BIN = $(BUILD_DIR)/chilow32_integral
 CHILOW32_INTEGRAL_SRC = $(TOOLS_DIR)/chilow32_integral.c
+CHILOW32_INTEGRAL_TEST_BIN = $(BUILD_DIR)/test_chilow32_integral
+CHILOW32_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_chilow32_integral.c
 CHILOW32_LINEAR_BIN = $(BUILD_DIR)/chilow32_linear
 CHILOW32_LINEAR_SRC = $(TOOLS_DIR)/chilow32_linear.c
 CHILOW32_LINEAR_SWEEP_BIN = $(BUILD_DIR)/chilow32_linear_sweep
@@ -860,6 +862,13 @@ test-chilow32: directories lib
 	$(CC) $(CFLAGS) $(CHILOW32_TEST_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Running ChiLow-32 exact adapter self-test..."
 	@$(CHILOW32_TEST_BIN)
+
+.PHONY: test-chilow32-integral
+test-chilow32-integral: directories lib
+	@echo "Building ChiLow-32 integral option self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(CHILOW32_INTEGRAL_TEST_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_INTEGRAL_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running ChiLow-32 integral option self-test..."
+	@$(CHILOW32_INTEGRAL_TEST_BIN)
 
 chilow32-integral: directories lib
 	@echo "Building ChiLow-32 exact integral tool..."

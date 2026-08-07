@@ -62,7 +62,8 @@ static int beanie_integral_init_key_le64(beanie_exact_ushape_key_t* schedule,
 #define SIMON32_INTEGRAL_CSV_SAMPLE_HEADER \
     "key_tweak_mode,key_tweak_tuple_seed,num_configurations"
 #define SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE "single_configuration"
-#define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE "sampled_configurations"
+#define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE(options) \
+    ((void)(options), "sampled_configurations")
 #define SIMON32_INTEGRAL_SAMPLE_SINGULAR "configuration"
 #define SIMON32_INTEGRAL_SAMPLE_PLURAL "configurations"
 #define SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options) \

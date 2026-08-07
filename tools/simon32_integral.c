@@ -60,6 +60,11 @@
     fprintf((output), "0x%016" PRIx64, (options)->key)
 #endif
 
+#ifndef SIMON32_INTEGRAL_WRITE_RANDOM_KEY
+#define SIMON32_INTEGRAL_WRITE_RANDOM_KEY(output, options) \
+    ((void)(options), fputc(',', (output)))
+#endif
+
 #ifndef SIMON32_INTEGRAL_INIT_SCHEDULE
 #define SIMON32_INTEGRAL_INIT_SCHEDULE(schedule, options, random_state) \
     simon32_exact_init_key_le64((schedule), \
@@ -77,7 +82,7 @@
 #endif
 
 #ifndef SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE
-#define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE "random_keys"
+#define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE(options) ((void)(options), "random_keys")
 #endif
 
 #ifndef SIMON32_INTEGRAL_SAMPLE_SINGULAR
@@ -90,6 +95,11 @@
 
 #ifndef SIMON32_INTEGRAL_PROGRESS_LABEL
 #define SIMON32_INTEGRAL_PROGRESS_LABEL "key"
+#endif
+
+#ifndef SIMON32_INTEGRAL_PRINT_SAMPLE_PLAN_EXTRA
+#define SIMON32_INTEGRAL_PRINT_SAMPLE_PLAN_EXTRA(output, options) \
+    ((void)(output), (void)(options))
 #endif
 
 #include <errno.h>
@@ -802,12 +812,12 @@ static int simon32_integral_write_v2_csv(const char* output_path,
         fprintf(output, "%u,", options->rounds);
         SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options);
         fprintf(output, "%s,", options->key_is_set ? SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE :
-                SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE);
+            SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE(options));
         if (options->key_is_set) {
             SIMON32_INTEGRAL_WRITE_SINGLE_KEY(output, options);
             fputc(',', output);
         } else {
-            fputc(',', output);
+            SIMON32_INTEGRAL_WRITE_RANDOM_KEY(output, options);
         }
         if (options->key_count_is_set) {
             fprintf(output, "%zu,0x%016" PRIx64 ",", options->key_count, options->seed);
@@ -862,12 +872,12 @@ static int simon32_integral_write_zero_csv(const char* output_path,
         fprintf(output, "%u,", options->rounds);
         SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options);
         fprintf(output, "%s,", options->key_is_set ? SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE :
-                SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE);
+            SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE(options));
         if (options->key_is_set) {
             SIMON32_INTEGRAL_WRITE_SINGLE_KEY(output, options);
             fputc(',', output);
         } else {
-            fputc(',', output);
+            SIMON32_INTEGRAL_WRITE_RANDOM_KEY(output, options);
         }
         if (options->key_count_is_set) {
             fprintf(output, "%zu,0x%016" PRIx64 ",", options->key_count, options->seed);
@@ -1038,6 +1048,7 @@ static void simon32_integral_print_plan(const simon32_integral_options_t* option
     } else {
         printf("  tested " SIMON32_INTEGRAL_SAMPLE_PLURAL ": %zu\n", options->key_count);
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
+        SIMON32_INTEGRAL_PRINT_SAMPLE_PLAN_EXTRA(stdout, options);
         printf("  " SIMON32_INTEGRAL_SAMPLE_SINGULAR
                "-difference rows: %zu\n", options->key_count - 1u);
         printf("  property: affine constant-parity kernel over the tested "

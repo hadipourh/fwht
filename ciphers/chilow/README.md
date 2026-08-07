@@ -34,7 +34,9 @@ Single-triple analyses require all three values:
 
 In `--num-keys N` mode, each sample derives a new 128-bit key and a new 64-bit
 tweak from the seed. The same deterministic set of $N$ triples is used within
-one command, and `--seed` makes the experiment reproducible.
+one command, and `--seed` makes the experiment reproducible. Add `--zero-tweak`
+to sample only new 128-bit keys while fixing every tweak to zero; this mode
+consumes two SplitMix64 values per configuration.
 
 Pinned multi-configuration linear and differential-linear runs accept
 `--csv-out PATH`. Their rows retain `key_high_hex`, `key_low_hex`, and
