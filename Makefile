@@ -144,6 +144,16 @@ SPECK32_BOOMERANG_LINEAR_SWEEP_TEST_SRC = $(TEST_DIR)/test_speck32_boomerang_lin
 SPECK32_INTEGRAL_SRC = $(TOOLS_DIR)/speck32_integral.c
 SPECK32_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_speck32_sweep_csv
 SPECK32_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_speck32_sweep_csv.c
+CHILOW32_CIPHER_DIR = ciphers/chilow
+CHILOW32_TEST_BIN = $(BUILD_DIR)/test_chilow32_exact
+CHILOW32_MODULE_SRC = $(CHILOW32_CIPHER_DIR)/chilow32_exact.c
+CHILOW32_TEST_SRC = $(CHILOW32_CIPHER_DIR)/test_chilow32_exact.c
+CHILOW32_INTEGRAL_BIN = $(BUILD_DIR)/chilow32_integral
+CHILOW32_INTEGRAL_SRC = $(TOOLS_DIR)/chilow32_integral.c
+CHILOW32_LINEAR_BIN = $(BUILD_DIR)/chilow32_linear
+CHILOW32_LINEAR_SRC = $(TOOLS_DIR)/chilow32_linear.c
+CHILOW32_DL_BIN = $(BUILD_DIR)/chilow32_dl
+CHILOW32_DL_SRC = $(TOOLS_DIR)/chilow32_dl.c
 KATAN32_CIPHER_DIR = ciphers/katan
 KATAN32_TEST_BIN = $(BUILD_DIR)/test_katan32_exact
 KATAN32_LINEAR_BIN = $(BUILD_DIR)/katan32_linear
@@ -287,7 +297,7 @@ CORE_CUDA_OBJS = $(patsubst $(SRC_DIR)/%.cu,$(BUILD_DIR)/%.o,$(CORE_CUDA_SRCS))
 CIPHER_CUDA_OBJS = $(patsubst ciphers/%.cu,$(BUILD_DIR)/ciphers/%.o,$(CIPHER_CUDA_SRCS))
 CUDA_SRCS = $(CORE_CUDA_SRCS) $(CIPHER_CUDA_SRCS)
 CUDA_OBJS = $(CORE_CUDA_OBJS) $(CIPHER_CUDA_OBJS)
-CIPHER_CPU_SUPPORT_SRCS = $(BEANIE_MODULE_SRC) $(KATAN32_MODULE_SRC) $(RC532_MODULE_SRC) $(SIMON32_MODULE_SRC) $(SPECK32_MODULE_SRC) $(KEELOQ_MODULE_SRC)
+CIPHER_CPU_SUPPORT_SRCS = $(BEANIE_MODULE_SRC) $(CHILOW32_MODULE_SRC) $(KATAN32_MODULE_SRC) $(RC532_MODULE_SRC) $(SIMON32_MODULE_SRC) $(SPECK32_MODULE_SRC) $(KEELOQ_MODULE_SRC)
 CIPHER_CPU_SUPPORT_OBJS = $(patsubst ciphers/%.c,$(BUILD_DIR)/ciphers/%.o,$(CIPHER_CPU_SUPPORT_SRCS))
 
 # Test files
@@ -378,7 +388,7 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv test-speck32-boomerang-linear-sweep speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep speck32-boomerang-linear-sweep test-katan32 test-katan32-sweep-csv test-katan32-integral katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep katan32-integral test-rc532 test-rc532-sweep-csv test-rc532-integral rc532-linear rc532-linear-sweep rc532-dl rc532-dl-sweep rc532-integral test-smallpresent test-smallpresent-comparison-sweep smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep smallpresent-comparison-sweep test-simon32 test-simon32-boomerang-linear-sweep simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-boomerang-linear-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq test-keeloq-integral keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep keeloq-integral test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie test-beanie-integral beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv test-speck32-boomerang-linear-sweep speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep speck32-boomerang-linear-sweep test-chilow32 chilow32-linear chilow32-dl chilow32-integral test-katan32 test-katan32-sweep-csv test-katan32-integral katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep katan32-integral test-rc532 test-rc532-sweep-csv test-rc532-integral rc532-linear rc532-linear-sweep rc532-dl rc532-dl-sweep rc532-integral test-smallpresent test-smallpresent-comparison-sweep smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep smallpresent-comparison-sweep test-simon32 test-simon32-boomerang-linear-sweep simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-boomerang-linear-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq test-keeloq-integral keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep keeloq-integral test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie test-beanie-integral beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -828,6 +838,27 @@ speck32-integral: directories lib
 	$(CC) $(CFLAGS) $(SPECK32_INTEGRAL_SRC) $(SPECK32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SPECK32_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(SPECK32_INTEGRAL_BIN) --help"
 
+test-chilow32: directories lib
+	@echo "Building ChiLow-32 exact adapter self-test..."
+	$(CC) $(CFLAGS) $(CHILOW32_TEST_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running ChiLow-32 exact adapter self-test..."
+	@$(CHILOW32_TEST_BIN)
+
+chilow32-integral: directories lib
+	@echo "Building ChiLow-32 exact integral tool..."
+	$(CC) $(CFLAGS) $(CHILOW32_INTEGRAL_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_INTEGRAL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(CHILOW32_INTEGRAL_BIN) --help"
+
+chilow32-linear: directories lib
+	@echo "Building ChiLow-32 exact linear-analysis tool..."
+	$(CC) $(CFLAGS) $(CHILOW32_LINEAR_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_LINEAR_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(CHILOW32_LINEAR_BIN) --help"
+
+chilow32-dl: directories lib
+	@echo "Building ChiLow-32 exact differential-linear tool..."
+	$(CC) $(CFLAGS) $(CHILOW32_DL_SRC) $(CHILOW32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(CHILOW32_DL_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(CHILOW32_DL_BIN) --help"
+
 test-simon32: directories lib
 	@echo "Building Simon32 exact self-test..."
 	$(CC) $(CFLAGS) $(SIMON32_TEST_SRC) $(SIMON32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(SIMON32_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -1121,6 +1152,10 @@ help:
 	@echo "  speck32-linear - Build the Speck32 exact linear-analysis tool"
 	@echo "  speck32-dl - Build the Speck32 exact differential-linear tool"
 	@echo "  speck32-boomerang-linear-sweep - Build the Speck32 exact boomerang-linear sweep"
+	@echo "  test-chilow32 - Build and run the ChiLow-32 exact self-test"
+	@echo "  chilow32-linear - Build the ChiLow-32 exact linear-analysis tool"
+	@echo "  chilow32-dl - Build the ChiLow-32 exact differential-linear tool"
+	@echo "  chilow32-integral - Build the ChiLow-32 exact cube/integral tool"
 	@echo "  test-katan32 - Build and run the KATAN32 exact self-test"
 	@echo "  katan32-linear - Build the KATAN32 exact linear-analysis tool"
 	@echo "  katan32-dl - Build the KATAN32 exact differential-linear tool"

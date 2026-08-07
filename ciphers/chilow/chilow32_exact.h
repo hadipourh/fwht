@@ -1,0 +1,183 @@
+#ifndef LIBFWHT_CIPHERS_CHILOW_CHILOW32_EXACT_H
+#define LIBFWHT_CIPHERS_CHILOW_CHILOW32_EXACT_H
+
+#include <stdint.h>
+
+#include "fwht.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define CHILOW32_EXACT_BLOCK_BITS 32u
+#define CHILOW32_EXACT_KEY_BITS 128u
+#define CHILOW32_EXACT_TWEAK_BITS 64u
+#define CHILOW32_EXACT_MAX_ROUNDS 8u
+
+typedef struct {
+    uint32_t linear_matrix[32];
+    uint32_t initial_key_xor;
+    uint32_t round_injections[CHILOW32_EXACT_MAX_ROUNDS];
+    unsigned int rounds;
+} chilow32_exact_key_t;
+
+typedef struct {
+    uint32_t inverse_linear_matrix[32];
+    uint32_t* chi_inverse_15;
+    uint32_t* chi_inverse_17;
+} chilow32_exact_context_t;
+
+int chilow32_exact_rounds_supported(unsigned int rounds);
+int chilow32_exact_context_init(chilow32_exact_context_t* context);
+void chilow32_exact_context_release(chilow32_exact_context_t* context);
+int chilow32_exact_init_key(chilow32_exact_key_t* schedule,
+                             uint64_t key_high,
+                             uint64_t key_low,
+                             uint64_t tweak,
+                             unsigned int rounds);
+uint32_t chilow32_exact_decrypt_block(const chilow32_exact_key_t* schedule,
+                                      uint32_t ciphertext);
+uint32_t chilow32_exact_encrypt_block(const chilow32_exact_context_t* context,
+                                      const chilow32_exact_key_t* schedule,
+                                      uint32_t plaintext);
+
+unsigned int chilow32_exact_hamming_weight(uint32_t value);
+int chilow32_exact_has_hamming_weight_one_or_two(uint32_t value);
+size_t chilow32_exact_hamming_weight_one_two_count(void);
+size_t chilow32_exact_enumerate_hamming_weight_one_two(uint32_t* out_values,
+                                                        size_t capacity);
+
+size_t chilow32_exact_domain_size(void);
+size_t chilow32_exact_required_codebook_bytes(void);
+size_t chilow32_exact_required_spectrum_bytes(void);
+
+fwht_status_t chilow32_exact_cube_output_xor(const chilow32_exact_key_t* schedule,
+                                              uint32_t cube_base,
+                                              uint32_t cube_mask,
+                                              uint32_t* out_output_xor);
+fwht_status_t chilow32_exact_cube_output_histogram(const chilow32_exact_key_t* schedule,
+                                                    uint32_t cube_base,
+                                                    uint32_t cube_mask,
+                                                    double* out_histogram,
+                                                    size_t histogram_length);
+fwht_status_t chilow32_exact_gpu_cube_output_xor(const chilow32_exact_key_t* schedule,
+                                                  uint32_t cube_base,
+                                                  uint32_t cube_mask,
+                                                  uint32_t* out_output_xor,
+                                                  int gpu_device);
+fwht_status_t chilow32_exact_build_forward_codebook(const chilow32_exact_key_t* schedule,
+                                                     uint32_t* codebook,
+                                                     size_t codebook_length);
+fwht_status_t chilow32_exact_build_inverse_codebook(const chilow32_exact_context_t* context,
+                                                     const chilow32_exact_key_t* schedule,
+                                                     uint32_t* codebook,
+                                                     size_t codebook_length);
+fwht_status_t chilow32_exact_fill_linear_input_truth_table(const chilow32_exact_key_t* schedule,
+                                                            uint32_t output_mask,
+                                                            const uint32_t* forward_codebook,
+                                                            double* truth_table,
+                                                            size_t truth_table_length);
+fwht_status_t chilow32_exact_fill_linear_output_truth_table(const chilow32_exact_context_t* context,
+                                                             const chilow32_exact_key_t* schedule,
+                                                             uint32_t input_mask,
+                                                             const uint32_t* inverse_codebook,
+                                                             double* truth_table,
+                                                             size_t truth_table_length);
+fwht_status_t chilow32_exact_linear_input_spectrum_from_output_mask(
+    const chilow32_exact_key_t* schedule,
+    uint32_t output_mask,
+    const uint32_t* forward_codebook,
+    fwht_context_t* context,
+    double* spectrum,
+    size_t spectrum_length);
+fwht_status_t chilow32_exact_linear_output_spectrum_from_input_mask(
+    const chilow32_exact_context_t* inverse_context,
+    const chilow32_exact_key_t* schedule,
+    uint32_t input_mask,
+    const uint32_t* inverse_codebook,
+    fwht_context_t* context,
+    double* spectrum,
+    size_t spectrum_length);
+fwht_status_t chilow32_exact_gpu_linear_input_spectrum_from_output_mask(
+    const chilow32_exact_key_t* schedule,
+    uint32_t output_mask,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device);
+fwht_status_t chilow32_exact_gpu_linear_output_spectrum_from_input_mask(
+    const chilow32_exact_context_t* inverse_context,
+    const chilow32_exact_key_t* schedule,
+    uint32_t input_mask,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device);
+fwht_status_t chilow32_exact_gpu_linear_pinned_correlation(
+    const chilow32_exact_key_t* schedule,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_correlation,
+    int gpu_device);
+fwht_status_t chilow32_exact_fill_dl_output_histogram_from_input_difference(
+    const chilow32_exact_key_t* schedule,
+    uint32_t input_difference,
+    const uint32_t* forward_codebook,
+    double* histogram,
+    size_t histogram_length);
+fwht_status_t chilow32_exact_fill_dl_input_histogram_from_output_difference(
+    const chilow32_exact_context_t* context,
+    const chilow32_exact_key_t* schedule,
+    uint32_t output_difference,
+    const uint32_t* inverse_codebook,
+    double* histogram,
+    size_t histogram_length);
+fwht_status_t chilow32_exact_dl_output_spectrum_from_input_difference(
+    const chilow32_exact_key_t* schedule,
+    uint32_t input_difference,
+    const uint32_t* forward_codebook,
+    fwht_context_t* context,
+    double* spectrum,
+    size_t spectrum_length);
+fwht_status_t chilow32_exact_dl_input_spectrum_from_output_difference(
+    const chilow32_exact_context_t* inverse_context,
+    const chilow32_exact_key_t* schedule,
+    uint32_t output_difference,
+    const uint32_t* inverse_codebook,
+    fwht_context_t* context,
+    double* spectrum,
+    size_t spectrum_length);
+fwht_status_t chilow32_exact_gpu_dl_output_spectrum_from_input_difference(
+    const chilow32_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device);
+fwht_status_t chilow32_exact_gpu_dl_input_spectrum_from_output_difference(
+    const chilow32_exact_context_t* inverse_context,
+    const chilow32_exact_key_t* schedule,
+    uint32_t output_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device);
+fwht_status_t chilow32_exact_gpu_dl_pinned_coefficient(
+    const chilow32_exact_key_t* schedule,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    double* out_coefficient,
+    int gpu_device);
+void chilow32_exact_accumulate_squared_values(double* sum_squared,
+                                              const double* values,
+                                              size_t length);
+void chilow32_exact_finish_rms(double* out_rms,
+                               const double* sum_squared,
+                               size_t length,
+                               size_t key_count);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif
