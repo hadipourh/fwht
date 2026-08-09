@@ -150,7 +150,7 @@ typedef struct {
 } katan32_exact_aux_v2_entry_t;
 
 /* The device reduction stores a public entry plus a validity flag. */
-#define KATAN32_EXACT_GPU_AUX_REDUCTION_BLOCKS 65535u
+#define KATAN32_EXACT_GPU_AUX_REDUCTION_BLOCKS 8192u
 #define KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES 16u
 
 size_t katan32_exact_gpu_auxiliary_metadata_bytes(size_t selector_count);

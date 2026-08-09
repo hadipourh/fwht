@@ -242,6 +242,7 @@ KEELOQ_DL_BIN = $(BUILD_DIR)/keeloq_dl
 KEELOQ_DL_SWEEP_BIN = $(BUILD_DIR)/keeloq_dl_sweep
 KEELOQ_INTEGRAL_BIN = $(BUILD_DIR)/keeloq_integral
 KEELOQ_INTEGRAL_TEST_BIN = $(BUILD_DIR)/test_keeloq_integral
+KEELOQ_LOW_DATA_SLIDE_BIN = $(BUILD_DIR)/keeloq_low_data_slide
 KEELOQ_MODULE_SRC = $(KEELOQ_CIPHER_DIR)/keeloq_exact.c
 KEELOQ_TEST_SRC = $(KEELOQ_CIPHER_DIR)/test_keeloq_exact.c
 KEELOQ_LINEAR_SRC = $(TOOLS_DIR)/keeloq_linear.c
@@ -250,6 +251,7 @@ KEELOQ_DL_SRC = $(TOOLS_DIR)/keeloq_dl.c
 KEELOQ_DL_SWEEP_SRC = $(TOOLS_DIR)/keeloq_dl_sweep.c
 KEELOQ_INTEGRAL_SRC = $(TOOLS_DIR)/keeloq_integral.c
 KEELOQ_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_keeloq_integral.c
+KEELOQ_LOW_DATA_SLIDE_SRC = $(TOOLS_DIR)/keeloq_low_data_slide.c
 BYTE2_CIPHER_DIR = ciphers/byte2
 BYTE2_TEST_BIN = $(BUILD_DIR)/test_byte2_exact
 BYTE2_LINEAR_BIN = $(BUILD_DIR)/byte2_linear
@@ -292,6 +294,8 @@ BEANIE_INTEGRAL_SRC = $(TOOLS_DIR)/beanie_integral.c
 BEANIE_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_beanie_integral.c
 BEANIE_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_beanie_sweep_csv
 BEANIE_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_beanie_sweep_csv.c
+BEANIE_GPU_USHAPE_TEST_BIN = $(BUILD_DIR)/test_beanie_gpu_ushape
+BEANIE_GPU_USHAPE_TEST_SRC = $(TEST_DIR)/test_beanie_gpu_ushape.c
 
 # Source files (CPU)
 SRCS = $(wildcard $(SRC_DIR)/*.c)
@@ -400,7 +404,7 @@ endif
 # ============================================================================
 # Build Targets
 # ============================================================================
-.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv test-speck32-boomerang-linear-sweep speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep speck32-boomerang-linear-sweep test-chilow32 chilow32-linear chilow32-dl chilow32-integral test-katan32 test-katan32-sweep-csv test-katan32-integral katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep katan32-integral test-rc532 test-rc532-sweep-csv test-rc532-integral rc532-linear rc532-linear-sweep rc532-dl rc532-dl-sweep rc532-integral test-smallpresent test-smallpresent-comparison-sweep smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep smallpresent-comparison-sweep test-simon32 test-simon32-boomerang-linear-sweep simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-boomerang-linear-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq test-keeloq-integral keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep keeloq-integral test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie test-beanie-integral beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
+.PHONY: all clean test install lib static shared directories bench thread-bench cli tune-backend ffht-bench fftw-bench resync-lib platform-sanity test-sweep-topk test-speck32 test-speck32-sweep-csv test-speck32-boomerang-linear-sweep speck32-linear speck32-linear-sweep speck32-dl speck32-dl-sweep speck32-boomerang-linear-sweep test-chilow32 chilow32-linear chilow32-dl chilow32-integral test-katan32 test-katan32-sweep-csv test-katan32-integral katan32-linear katan32-linear-sweep katan32-dl katan32-dl-sweep katan32-integral test-rc532 test-rc532-sweep-csv test-rc532-integral rc532-linear rc532-linear-sweep rc532-dl rc532-dl-sweep rc532-integral test-smallpresent test-smallpresent-comparison-sweep smallpresent-linear smallpresent-linear-sweep smallpresent-dl smallpresent-dl-sweep smallpresent-comparison-sweep test-simon32 test-simon32-boomerang-linear-sweep simon32-linear simon32-linear-sweep simon32-dl simon32-dl-sweep simon32-boomerang-linear-sweep simon32-integral test-simon32-integral test-simon32-sweep-csv test-keeloq test-keeloq-integral test-keeloq-low-data keeloq-linear keeloq-linear-sweep keeloq-dl keeloq-dl-sweep keeloq-integral keeloq-low-data-slide test-byte2 byte2-linear byte2-linear-sweep byte2-dl byte2-dl-sweep test-byte4 byte4-linear byte4-linear-sweep byte4-dl byte4-dl-sweep test-beanie test-beanie-integral test-beanie-gpu-ushape beanie-linear beanie-linear-sweep beanie-dl beanie-dl-sweep test-beanie-sweep-csv FORCE
 
 ifeq ($(RUN_TESTS),1)
 all: directories lib test
@@ -985,6 +989,14 @@ test-keeloq-integral: directories lib
 	@echo "Running KeeLoq integral CLI self-test..."
 	@$(KEELOQ_INTEGRAL_TEST_BIN)
 
+keeloq-low-data-slide: directories lib
+	@echo "Building KeeLoq low-data slide measurement harness..."
+	$(CC) $(CFLAGS) $(KEELOQ_LOW_DATA_SLIDE_SRC) $(KEELOQ_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KEELOQ_LOW_DATA_SLIDE_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Run with: $(KEELOQ_LOW_DATA_SLIDE_BIN) --help"
+
+test-keeloq-low-data: keeloq-low-data-slide keeloq-integral
+	@bash tests/test_keeloq_low_data.sh
+
 test-byte2: directories lib
 	@echo "Building byte2 exact self-test..."
 	$(CC) $(CFLAGS) $(BYTE2_TEST_SRC) $(BYTE2_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE2_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -1085,6 +1097,16 @@ test-beanie-sweep-csv: directories lib
 	$(CC) $(CFLAGS) -Wno-unused-function $(BEANIE_SWEEP_CSV_TEST_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Running BEANIE sweep CSV self-test..."
 	@$(BEANIE_SWEEP_CSV_TEST_BIN)
+
+test-beanie-gpu-ushape: directories lib
+ifeq ($(USE_CUDA),1)
+	@echo "Building BEANIE GPU U-shape identity test..."
+	$(CC) $(CFLAGS) $(BEANIE_GPU_USHAPE_TEST_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_GPU_USHAPE_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running BEANIE GPU U-shape identity test..."
+	@$(BEANIE_GPU_USHAPE_TEST_BIN)
+else
+	@echo "Skipping BEANIE GPU U-shape identity test (USE_CUDA=0)."
+endif
 
 # Build and run GPU callback tests
 test-gpu-callbacks: directories lib

@@ -55,9 +55,9 @@ int main(void) {
             2u * katan32_exact_domain_size() +
                 ((katan32_exact_domain_size() + 63u) / 64u) * sizeof(uint64_t) ||
         katan32_exact_gpu_auxiliary_reduction_bytes(7u) !=
-            (size_t)KATAN32_EXACT_GPU_AUX_REDUCTION_BLOCKS *
+            7u * ((size_t)KATAN32_EXACT_GPU_AUX_REDUCTION_BLOCKS + 1u) *
                 KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES +
-                KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES + 7u * sizeof(uint32_t)) {
+                7u * sizeof(uint32_t)) {
         fputs("GPU auxiliary memory accounting mismatch\n", stderr);
         fclose(output);
         return 1;

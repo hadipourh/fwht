@@ -427,14 +427,21 @@ size_t katan32_exact_gpu_auxiliary_metadata_bytes(size_t selector_count) {
 }
 
 size_t katan32_exact_gpu_auxiliary_reduction_bytes(size_t v2_top_k) {
-    const size_t stage_bytes = (size_t)KATAN32_EXACT_GPU_AUX_REDUCTION_BLOCKS *
-        KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES;
-    const size_t result_bytes = KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES;
+    const size_t candidates_per_rank = (size_t)KATAN32_EXACT_GPU_AUX_REDUCTION_BLOCKS + 1u;
+    size_t candidate_count;
+    size_t candidate_bytes;
 
-    if (v2_top_k > (SIZE_MAX - stage_bytes - result_bytes) / sizeof(uint32_t)) {
+    if (v2_top_k == 0u || v2_top_k > SIZE_MAX / candidates_per_rank) {
         return 0u;
     }
-    return stage_bytes + result_bytes + v2_top_k * sizeof(uint32_t);
+    candidate_count = v2_top_k * candidates_per_rank;
+    if (candidate_count > SIZE_MAX / KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES ||
+        v2_top_k > (SIZE_MAX - candidate_count *
+            KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES) / sizeof(uint32_t)) {
+        return 0u;
+    }
+    candidate_bytes = candidate_count * KATAN32_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES;
+    return candidate_bytes + v2_top_k * sizeof(uint32_t);
 }
 
 fwht_status_t katan32_exact_build_forward_codebook(const katan32_exact_key_t* schedule,

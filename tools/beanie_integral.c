@@ -120,7 +120,7 @@ static void beanie_integral_print_usage(const char* program) {
             "  --v2-top <n>          Candidates in the divisibility CSV (default: 256).\n"
             "  --zero-csv-output <p> All-key zero-component CSV.\n"
             "  --report-output <p>   Constant-parity kernel-basis report.\n"
-            "  --backend <name>      cpu, openmp, or gpu (default: openmp).\n"
+            "  --backend <name>      cpu, openmp, or gpu (default: gpu when available).\n"
             "  --threads <n>         OpenMP thread count.\n"
             "  --gpu-device <n>      CUDA device index (default: 0).\n"
             "  --dry-run             Print the cube plan without evaluating it.\n"
@@ -177,8 +177,8 @@ static int beanie_integral_program_main(int argc, char** argv) {
         if (strcmp(argv[index], "--backend") == 0) {
             if (++index >= argc ||
                 (strcmp(argv[index], "cpu") != 0 && strcmp(argv[index], "openmp") != 0 &&
-                 strcmp(argv[index], "gpu") != 0)) {
-                fputs("Error: BEANIE U-shape integral analysis supports --backend cpu, openmp, or gpu.\n", stderr);
+                 strcmp(argv[index], "gpu") != 0 && strcmp(argv[index], "auto") != 0)) {
+                fputs("Error: --backend expects auto, cpu, openmp, or gpu.\n", stderr);
                 free(engine_argv);
                 return 1;
             }
@@ -196,7 +196,7 @@ static int beanie_integral_program_main(int argc, char** argv) {
     }
     if (!has_backend) {
         engine_argv[engine_argc++] = "--backend";
-        engine_argv[engine_argc++] = "openmp";
+        engine_argv[engine_argc++] = "auto";
     }
     engine_argv[engine_argc++] = "--rounds";
     engine_argv[engine_argc++] = argv[0];
@@ -215,7 +215,6 @@ static int beanie_integral_program_main(int argc, char** argv) {
     free(engine_argv);
     return exit_code;
 }
-
 #ifndef BEANIE_INTEGRAL_NO_ENTRYPOINT
 int main(int argc, char** argv) {
     return beanie_integral_program_main(argc, argv);
