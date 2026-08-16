@@ -169,6 +169,40 @@ int speck32_exact_init_key_le64(speck32_exact_key_t* schedule,
     return speck32_exact_init_key(schedule, master_key_bytes, rounds);
 }
 
+int speck32_exact_init_key_window(speck32_exact_key_t* schedule,
+                                  const uint8_t master_key[SPECK32_EXACT_KEY_BYTES],
+                                  unsigned int start_round,
+                                  unsigned int rounds) {
+    speck32_exact_key_t full_schedule;
+
+    if (schedule == NULL || master_key == NULL ||
+        !speck32_exact_rounds_supported(rounds) ||
+        start_round > SPECK32_EXACT_MAX_ROUNDS - rounds ||
+        !speck32_exact_init_key(&full_schedule, master_key, start_round + rounds)) {
+        return 0;
+    }
+
+    memset(schedule, 0, sizeof(*schedule));
+    schedule->rounds = rounds;
+    memcpy(schedule->round_keys,
+           full_schedule.round_keys + start_round,
+           rounds * sizeof(schedule->round_keys[0]));
+    return 1;
+}
+
+int speck32_exact_init_key_window_le64(speck32_exact_key_t* schedule,
+                                       uint64_t master_key,
+                                       unsigned int start_round,
+                                       unsigned int rounds) {
+    uint8_t master_key_bytes[SPECK32_EXACT_KEY_BYTES];
+    unsigned int index;
+
+    for (index = 0; index < SPECK32_EXACT_KEY_BYTES; ++index) {
+        master_key_bytes[index] = (uint8_t)((master_key >> (8u * index)) & 0xFFu);
+    }
+    return speck32_exact_init_key_window(schedule, master_key_bytes, start_round, rounds);
+}
+
 uint32_t speck32_exact_encrypt_block(const speck32_exact_key_t* schedule, uint32_t plaintext) {
     uint16_t y;
     uint16_t x;
@@ -913,6 +947,22 @@ extern fwht_status_t fwht_speck32_gpu_cube_output_xor(const speck32_exact_key_t*
                                                        uint32_t cube_mask,
                                                        uint32_t* out_output_xor,
                                                        int gpu_device);
+extern fwht_status_t fwht_speck32_gpu_dl_output_spectrum_from_input_difference(
+    const speck32_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device);
+extern fwht_status_t fwht_speck32_gpu_dl_window_topk(
+    const speck32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    speck32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries,
+    int gpu_device);
 extern fwht_status_t fwht_speck32_gpu_cube_divisibility(
     const speck32_exact_key_t* schedules,
     size_t key_count,
@@ -987,6 +1037,62 @@ fwht_status_t speck32_exact_gpu_cube_divisibility(
     (void)out_zero_count_survivors;
     (void)zero_count_survivor_words;
     (void)out_output_xors;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t speck32_exact_gpu_dl_output_spectrum_from_input_difference(
+    const speck32_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_speck32_gpu_dl_output_spectrum_from_input_difference(schedule,
+                                                                      input_difference,
+                                                                      use_codebook,
+                                                                      spectrum,
+                                                                      spectrum_length,
+                                                                      gpu_device);
+#else
+    (void)schedule;
+    (void)input_difference;
+    (void)use_codebook;
+    (void)spectrum;
+    (void)spectrum_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t speck32_exact_gpu_dl_window_topk(
+    const speck32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    speck32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_speck32_gpu_dl_window_topk(schedules,
+                                           key_count,
+                                           input_difference,
+                                           use_codebook,
+                                           discovery_mode,
+                                           top_k,
+                                           out_top_entries,
+                                           gpu_device);
+#else
+    (void)schedules;
+    (void)key_count;
+    (void)input_difference;
+    (void)use_codebook;
+    (void)discovery_mode;
+    (void)top_k;
+    (void)out_top_entries;
     (void)gpu_device;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif

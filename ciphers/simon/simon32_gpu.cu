@@ -20,6 +20,12 @@ constexpr unsigned int kSimon32CubeThreads = 256u;
 constexpr unsigned int kSimon32CubeMaxBlocks = 4096u;
 constexpr uint64_t kSimon32DomainSize = UINT64_C(1) << SIMON32_EXACT_BLOCK_BITS;
 constexpr uint8_t kSimon32IntegralV2Unseen = UINT8_C(0xfe);
+constexpr double kSimon32Normalization = 1.0 / 4294967296.0;
+
+static fwht_status_t simon32_gpu_report(cudaError_t error, const char* file, int line) {
+    fprintf(stderr, "Simon32 GPU error at %s:%d: %s\n", file, line, cudaGetErrorString(error));
+    return FWHT_ERROR_CUDA;
+}
 
 __device__ __forceinline__ uint16_t simon32_gpu_rotl16_device(uint16_t value, unsigned int amount) {
     amount &= 15u;
@@ -64,6 +70,17 @@ __device__ __forceinline__ uint32_t simon32_gpu_decrypt_device(const uint16_t* r
     return static_cast<uint32_t>(y) | (static_cast<uint32_t>(x) << 16u);
 }
 
+__device__ __forceinline__ uint64_t simon32_gpu_expand_zero_bit(uint64_t compressed_value,
+                                                                  unsigned int zero_bit_index) {
+    const uint64_t lower_mask = zero_bit_index == 0u
+        ? 0u
+        : ((UINT64_C(1) << zero_bit_index) - 1u);
+    const uint64_t lower = compressed_value & lower_mask;
+    const uint64_t upper = compressed_value & ~lower_mask;
+
+    return lower | (upper << 1u);
+}
+
 template <bool Inverse>
 __global__ void simon32_gpu_codebook_kernel(const uint16_t* round_keys,
                                              unsigned int rounds,
@@ -77,6 +94,48 @@ __global__ void simon32_gpu_codebook_kernel(const uint16_t* round_keys,
         codebook[static_cast<size_t>(index)] = Inverse
             ? simon32_gpu_decrypt_device(round_keys, rounds, point)
             : simon32_gpu_encrypt_device(round_keys, rounds, point);
+        index += stride;
+    }
+}
+
+template <bool UseCodebook>
+__global__ void simon32_gpu_dl_full_histogram_kernel(const uint16_t* round_keys,
+                                                      unsigned int rounds,
+                                                      const uint32_t* codebook,
+                                                      uint32_t input_difference,
+                                                      double* histogram) {
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    if (input_difference == 0u) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            histogram[0] = static_cast<double>(kSimon32DomainSize);
+        }
+        return;
+    }
+
+    const unsigned int split_bit = static_cast<unsigned int>(__ffs(static_cast<int>(input_difference)) - 1);
+    while (pair_index < (kSimon32DomainSize >> 1u)) {
+        const uint64_t left_index = simon32_gpu_expand_zero_bit(pair_index, split_bit);
+        const uint64_t right_index = left_index ^ static_cast<uint64_t>(input_difference);
+        const uint32_t left = UseCodebook
+            ? codebook[static_cast<size_t>(left_index)]
+            : simon32_gpu_encrypt_device(round_keys, rounds, static_cast<uint32_t>(left_index));
+        const uint32_t right = UseCodebook
+            ? codebook[static_cast<size_t>(right_index)]
+            : simon32_gpu_encrypt_device(round_keys, rounds, static_cast<uint32_t>(right_index));
+
+        atomicAdd(histogram + static_cast<size_t>(left ^ right), 2.0);
+        pair_index += stride;
+    }
+}
+
+__global__ void simon32_gpu_scale_kernel(double* spectrum) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < kSimon32DomainSize) {
+        spectrum[static_cast<size_t>(index)] *= kSimon32Normalization;
         index += stride;
     }
 }
@@ -306,6 +365,136 @@ cleanup:
     if (d_round_keys != NULL) {
         cudaFree(d_round_keys);
     }
+    return status;
+}
+
+static fwht_status_t simon32_gpu_dl_output_spectrum_from_input_difference(
+    const simon32_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+    fwht_status_t status;
+    cudaError_t error;
+    cudaDeviceProp properties;
+    cudaStream_t stream = NULL;
+    uint16_t* d_round_keys = NULL;
+    uint32_t* d_codebook = NULL;
+    double* d_spectrum = NULL;
+    const uint64_t needed_blocks =
+        (kSimon32DomainSize + kSimon32CodebookThreads - 1u) / kSimon32CodebookThreads;
+    unsigned int grid_size;
+
+    if (schedule == NULL || spectrum == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    if (!simon32_exact_rounds_supported(schedule->rounds) ||
+        spectrum_length != static_cast<size_t>(kSimon32DomainSize) ||
+        (use_codebook != 0 && use_codebook != 1)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    error = cudaGetDeviceProperties(&properties, gpu_device);
+    if (error != cudaSuccess) {
+        return simon32_gpu_report(error, __FILE__, __LINE__);
+    }
+    grid_size = needed_blocks > static_cast<uint64_t>(properties.maxGridSize[0])
+        ? static_cast<unsigned int>(properties.maxGridSize[0])
+        : static_cast<unsigned int>(needed_blocks);
+    if (grid_size == 0u) {
+        grid_size = 1u;
+    }
+
+    error = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
+    if (error != cudaSuccess) {
+        return simon32_gpu_report(error, __FILE__, __LINE__);
+    }
+    error = cudaMalloc(reinterpret_cast<void**>(&d_round_keys),
+                       schedule->rounds * sizeof(*d_round_keys));
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_spectrum),
+                           spectrum_length * sizeof(*d_spectrum));
+    }
+    if (error != cudaSuccess) {
+        status = error == cudaErrorMemoryAllocation
+            ? FWHT_ERROR_OUT_OF_MEMORY
+            : simon32_gpu_report(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    error = cudaMemcpyAsync(d_round_keys,
+                            schedule->round_keys,
+                            schedule->rounds * sizeof(*d_round_keys),
+                            cudaMemcpyHostToDevice,
+                            stream);
+    if (error != cudaSuccess) {
+        status = simon32_gpu_report(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    if (use_codebook != 0) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_codebook),
+                           spectrum_length * sizeof(*d_codebook));
+        if (error != cudaSuccess) {
+            status = error == cudaErrorMemoryAllocation
+                ? FWHT_ERROR_OUT_OF_MEMORY
+                : simon32_gpu_report(error, __FILE__, __LINE__);
+            goto cleanup;
+        }
+        simon32_gpu_codebook_kernel<false><<<grid_size, kSimon32CodebookThreads, 0, stream>>>(
+            d_round_keys, schedule->rounds, d_codebook, kSimon32DomainSize);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) {
+            status = simon32_gpu_report(error, __FILE__, __LINE__);
+            goto cleanup;
+        }
+    }
+    error = cudaMemsetAsync(d_spectrum, 0, spectrum_length * sizeof(*d_spectrum), stream);
+    if (error != cudaSuccess) {
+        status = simon32_gpu_report(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    if (use_codebook != 0) {
+        simon32_gpu_dl_full_histogram_kernel<true><<<grid_size, kSimon32CodebookThreads, 0, stream>>>(
+            d_round_keys, schedule->rounds, d_codebook, input_difference, d_spectrum);
+    } else {
+        simon32_gpu_dl_full_histogram_kernel<false><<<grid_size, kSimon32CodebookThreads, 0, stream>>>(
+            d_round_keys, schedule->rounds, NULL, input_difference, d_spectrum);
+    }
+    error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        status = simon32_gpu_report(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    status = fwht_batch_f64_cuda_device_async(d_spectrum, spectrum_length, 1u, stream);
+    if (status != FWHT_SUCCESS) {
+        goto cleanup;
+    }
+    simon32_gpu_scale_kernel<<<grid_size, kSimon32CodebookThreads, 0, stream>>>(d_spectrum);
+    error = cudaGetLastError();
+    if (error != cudaSuccess) {
+        status = simon32_gpu_report(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    error = cudaMemcpyAsync(spectrum,
+                            d_spectrum,
+                            spectrum_length * sizeof(*spectrum),
+                            cudaMemcpyDeviceToHost,
+                            stream);
+    if (error != cudaSuccess) {
+        status = simon32_gpu_report(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    error = cudaStreamSynchronize(stream);
+    status = error == cudaSuccess ? FWHT_SUCCESS : simon32_gpu_report(error, __FILE__, __LINE__);
+
+cleanup:
+    if (d_spectrum != NULL) cudaFree(d_spectrum);
+    if (d_codebook != NULL) cudaFree(d_codebook);
+    if (d_round_keys != NULL) cudaFree(d_round_keys);
+    if (stream != NULL) cudaStreamDestroy(stream);
     return status;
 }
 
@@ -612,6 +801,21 @@ fwht_status_t fwht_simon32_gpu_build_forward_codebook(const simon32_exact_key_t*
                                                        size_t codebook_length,
                                                        int gpu_device) {
     return simon32_gpu_build_codebook(schedule, codebook, codebook_length, gpu_device, false);
+}
+
+fwht_status_t fwht_simon32_gpu_dl_output_spectrum_from_input_difference(
+    const simon32_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+    return simon32_gpu_dl_output_spectrum_from_input_difference(schedule,
+                                                                 input_difference,
+                                                                 use_codebook,
+                                                                 spectrum,
+                                                                 spectrum_length,
+                                                                 gpu_device);
 }
 
 fwht_status_t fwht_simon32_gpu_build_inverse_codebook(const simon32_exact_key_t* schedule,

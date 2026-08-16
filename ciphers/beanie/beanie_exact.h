@@ -16,16 +16,17 @@ extern "C" {
 #define BEANIE_EXACT_BLOCK_BYTES 4u
 #define BEANIE_EXACT_KEY_BYTES 32u
 #define BEANIE_EXACT_TWEAKEY_HALF_BYTES 16u
-/* Two rounds require round_keys[0..2], which the expansion generates directly.
+/* One round requires round_keys[0..1], which the expansion generates directly.
     The schedule XOR combinations are only defined up to round_keys[9], capping
     the supported reduced-round range at 9. */
-#define BEANIE_EXACT_MIN_ROUNDS 2u
+#define BEANIE_EXACT_MIN_ROUNDS 1u
 #define BEANIE_EXACT_MAX_ROUNDS 9u
 #define BEANIE_EXACT_MAX_ROUND_KEYS (BEANIE_EXACT_MAX_ROUNDS + 1u)
 
 typedef struct {
     uint32_t round_keys[BEANIE_EXACT_MAX_ROUND_KEYS];
     unsigned int rounds;
+    int has_final_round;
 } beanie_exact_key_t;
 
 int beanie_exact_rounds_supported(unsigned int rounds);
@@ -36,6 +37,17 @@ int beanie_exact_init_key_kt(beanie_exact_key_t* schedule,
                              const uint8_t key_K[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
                              const uint8_t tweak_T[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
                              unsigned int rounds);
+int beanie_exact_init_key_window(beanie_exact_key_t* schedule,
+                                 const uint8_t master_key[BEANIE_EXACT_KEY_BYTES],
+                                 unsigned int total_rounds,
+                                 unsigned int start_round,
+                                 unsigned int rounds);
+int beanie_exact_init_key_window_kt(beanie_exact_key_t* schedule,
+                                    const uint8_t key_K[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                    const uint8_t tweak_T[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                    unsigned int total_rounds,
+                                    unsigned int start_round,
+                                    unsigned int rounds);
 
 uint32_t beanie_exact_encrypt_block(const beanie_exact_key_t* schedule, uint32_t plaintext);
 uint32_t beanie_exact_decrypt_block(const beanie_exact_key_t* schedule, uint32_t ciphertext);
@@ -189,6 +201,13 @@ fwht_status_t beanie_exact_dl_input_spectrum_from_output_difference(const beanie
                                                                      fwht_context_t* ctx,
                                                                      double* spectrum,
                                                                      size_t spectrum_length);
+fwht_status_t beanie_exact_gpu_dl_output_spectrum_from_input_difference(
+    const beanie_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device);
 
 void beanie_exact_accumulate_squared_values(double* sum_squared,
                                             const double* values,
@@ -198,12 +217,19 @@ void beanie_exact_finish_rms(double* out_rms,
                              size_t length,
                              size_t key_count);
 
+typedef enum {
+    BEANIE_EXACT_CORRELATION_SIGN_POSITIVE = 0,
+    BEANIE_EXACT_CORRELATION_SIGN_NEGATIVE = 1,
+    BEANIE_EXACT_CORRELATION_SIGN_MIXED = 2
+} beanie_exact_correlation_sign_t;
+
 typedef struct {
     uint32_t mask;
     double value;
     double score;
     double mean_abs;
     double stddev_abs;
+    uint8_t sign;
 } beanie_exact_top_entry_t;
 
 typedef struct {
@@ -217,6 +243,16 @@ typedef enum {
     BEANIE_EXACT_DISCOVERY_RMS = 0,
     BEANIE_EXACT_DISCOVERY_STABLE = 1
 } beanie_exact_discovery_mode_t;
+
+fwht_status_t beanie_exact_gpu_dl_window_topk(
+    const beanie_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    beanie_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    int gpu_device);
 
 /* The device reduction stores a public entry plus a validity flag. */
 #define BEANIE_EXACT_GPU_AUX_REDUCTION_BLOCKS 65535u

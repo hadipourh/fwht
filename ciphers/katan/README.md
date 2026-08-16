@@ -25,7 +25,7 @@ Files:
 
 ## Build
 
-From `code/fwht`:
+From `code/libfwht`:
 
 ```sh
 make test-katan32 NO_CUDA=1

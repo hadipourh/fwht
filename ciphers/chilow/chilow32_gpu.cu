@@ -15,6 +15,7 @@
 
 #include <cuda_runtime.h>
 
+#include <float.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -24,7 +25,14 @@ namespace {
 constexpr uint64_t kChilow32DomainSize = UINT64_C(1) << 32u;
 constexpr unsigned int kThreadsPerBlock = 256u;
 constexpr unsigned int kGridBlocks = 4096u;
+constexpr unsigned int kTopKMax = 128u;
 constexpr double kNormalization = 1.0 / 4294967296.0;
+
+struct Chilow32GpuCandidate {
+    uint32_t mask;
+    double value;
+    double score;
+};
 
 struct Chilow32GpuResources {
     cudaStream_t stream = nullptr;
@@ -33,6 +41,12 @@ struct Chilow32GpuResources {
     uint32_t* inverse_17 = nullptr;
     uint32_t* codebook = nullptr;
     double* spectrum = nullptr;
+    double* rms_accum = nullptr;
+    float* stable_mean_abs = nullptr;
+    float* stable_m2_abs = nullptr;
+    uint8_t* sign_states = nullptr;
+    Chilow32GpuCandidate* top_stage = nullptr;
+    chilow32_exact_top_entry_t* top_entries = nullptr;
     uint8_t* min_count_v2 = nullptr;
     uint8_t* key_count_at_min_v2 = nullptr;
     uint64_t* zero_count_survivors = nullptr;
@@ -41,6 +55,12 @@ struct Chilow32GpuResources {
     uint32_t* scalar_xor = nullptr;
 
     ~Chilow32GpuResources() {
+        if (top_entries != nullptr) (void)cudaFree(top_entries);
+        if (top_stage != nullptr) (void)cudaFree(top_stage);
+        if (sign_states != nullptr) (void)cudaFree(sign_states);
+        if (stable_m2_abs != nullptr) (void)cudaFree(stable_m2_abs);
+        if (stable_mean_abs != nullptr) (void)cudaFree(stable_mean_abs);
+        if (rms_accum != nullptr) (void)cudaFree(rms_accum);
         if (scalar_xor != nullptr) (void)cudaFree(scalar_xor);
         if (scalar_sum != nullptr) (void)cudaFree(scalar_sum);
         if (output_xors != nullptr) (void)cudaFree(output_xors);
@@ -282,6 +302,408 @@ __global__ void chilow32_normalize_kernel(double* spectrum) {
     }
 }
 
+__global__ void chilow32_accumulate_rms_kernel(double* sum_squared, const double* spectrum) {
+    uint64_t value = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    while (value < kChilow32DomainSize) {
+        const double normalized = spectrum[value] * kNormalization;
+        sum_squared[value] += normalized * normalized;
+        value += stride;
+    }
+}
+
+__global__ void chilow32_accumulate_stable_kernel(float* mean_abs,
+                                                    float* m2_abs,
+                                                    const double* spectrum,
+                                                    size_t sample_count) {
+    uint64_t value = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    while (value < kChilow32DomainSize) {
+        const float absolute_value = static_cast<float>(fabs(spectrum[value]) * kNormalization);
+        const float delta = absolute_value - mean_abs[value];
+        const float next_mean = mean_abs[value] + delta / static_cast<float>(sample_count);
+
+        mean_abs[value] = next_mean;
+        m2_abs[value] += delta * (absolute_value - next_mean);
+        value += stride;
+    }
+}
+
+__global__ void chilow32_accumulate_signs_kernel(uint8_t* sign_states,
+                                                   const double* spectrum,
+                                                   size_t sample_count) {
+    uint64_t byte_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint64_t byte_count = kChilow32DomainSize / 4u;
+
+    while (byte_index < byte_count) {
+        uint8_t packed = sample_count == 1u ? 0u : sign_states[byte_index];
+
+        for (unsigned int offset = 0u; offset < 4u; ++offset) {
+            const double value = spectrum[byte_index * 4u + offset];
+            const uint8_t observed = value > 0.0
+                ? CHILOW32_EXACT_CORRELATION_SIGN_POSITIVE
+                : value < 0.0 ? CHILOW32_EXACT_CORRELATION_SIGN_NEGATIVE
+                              : CHILOW32_EXACT_CORRELATION_SIGN_MIXED;
+            const unsigned int shift = offset * 2u;
+            const uint8_t previous = static_cast<uint8_t>((packed >> shift) & 0x3u);
+            const uint8_t combined = sample_count == 1u || previous == observed
+                ? observed
+                : CHILOW32_EXACT_CORRELATION_SIGN_MIXED;
+
+            packed = static_cast<uint8_t>((packed & ~(0x3u << shift)) | (combined << shift));
+        }
+        sign_states[byte_index] = packed;
+        byte_index += stride;
+    }
+}
+
+__global__ void chilow32_finalize_rms_kernel(double* scores,
+                                               const double* sum_squared,
+                                               size_t key_count) {
+    uint64_t value = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    while (value < kChilow32DomainSize) {
+        scores[value] = sqrt(sum_squared[value] / static_cast<double>(key_count));
+        value += stride;
+    }
+}
+
+__global__ void chilow32_finalize_stable_kernel(double* scores,
+                                                  const float* mean_abs,
+                                                  const float* m2_abs,
+                                                  size_t key_count) {
+    uint64_t value = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    while (value < kChilow32DomainSize) {
+        const double mean = static_cast<double>(mean_abs[value]);
+        const double variance = m2_abs[value] > 0.0f
+            ? static_cast<double>(m2_abs[value]) / static_cast<double>(key_count - 1u)
+            : 0.0;
+        scores[value] = fmax(0.0, mean - sqrt(variance));
+        value += stride;
+    }
+}
+
+__device__ __forceinline__ bool chilow32_gpu_candidate_better(double left_score,
+                                                                uint32_t left_mask,
+                                                                double right_score,
+                                                                uint32_t right_mask) {
+    return left_score > right_score || (left_score == right_score && left_mask < right_mask);
+}
+
+__device__ __forceinline__ void chilow32_gpu_topk_insert(double score,
+                                                           double value,
+                                                           uint32_t mask,
+                                                           double* scores,
+                                                           double* values,
+                                                           uint32_t* masks,
+                                                           unsigned int top_k) {
+    if (top_k == 0u || !chilow32_gpu_candidate_better(score, mask, scores[top_k - 1u], masks[top_k - 1u])) {
+        return;
+    }
+    scores[top_k - 1u] = score;
+    values[top_k - 1u] = value;
+    masks[top_k - 1u] = mask;
+    for (int index = static_cast<int>(top_k) - 1; index > 0; --index) {
+        if (!chilow32_gpu_candidate_better(scores[index], masks[index],
+                                           scores[index - 1], masks[index - 1])) {
+            break;
+        }
+        const double saved_score = scores[index - 1];
+        const double saved_value = values[index - 1];
+        const uint32_t saved_mask = masks[index - 1];
+
+        scores[index - 1] = scores[index];
+        values[index - 1] = values[index];
+        masks[index - 1] = masks[index];
+        scores[index] = saved_score;
+        values[index] = saved_value;
+        masks[index] = saved_mask;
+    }
+}
+
+__device__ __forceinline__ void chilow32_gpu_block_sort(double* scores,
+                                                          double* values,
+                                                          uint32_t* masks) {
+    const unsigned int index = threadIdx.x;
+
+    for (unsigned int size = 2u; size <= kThreadsPerBlock; size <<= 1u) {
+        for (unsigned int stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            const unsigned int partner = index ^ stride;
+            if (partner > index) {
+                const bool descending = (index & size) == 0u;
+                const bool partner_better = chilow32_gpu_candidate_better(
+                    scores[partner], masks[partner], scores[index], masks[index]);
+                const bool index_better = chilow32_gpu_candidate_better(
+                    scores[index], masks[index], scores[partner], masks[partner]);
+                if ((descending && partner_better) || (!descending && index_better)) {
+                    const double saved_score = scores[index];
+                    const double saved_value = values[index];
+                    const uint32_t saved_mask = masks[index];
+
+                    scores[index] = scores[partner];
+                    values[index] = values[partner];
+                    masks[index] = masks[partner];
+                    scores[partner] = saved_score;
+                    values[partner] = saved_value;
+                    masks[partner] = saved_mask;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void chilow32_topk_stage_kernel(const double* values,
+                                            size_t top_k,
+                                            Chilow32GpuCandidate* stage,
+                                            int direct_score) {
+    __shared__ double candidate_scores[kThreadsPerBlock];
+    __shared__ double candidate_values[kThreadsPerBlock];
+    __shared__ uint32_t candidate_masks[kThreadsPerBlock];
+    __shared__ unsigned int candidate_count;
+    __shared__ double filter_threshold;
+    __shared__ uint32_t filter_mask;
+    __shared__ double fallback_scores[kTopKMax];
+    __shared__ double fallback_values[kTopKMax];
+    __shared__ uint32_t fallback_masks[kTopKMax];
+    __shared__ int lock_flag;
+    const unsigned int count = static_cast<unsigned int>(top_k);
+    const double sentinel = direct_score != 0 ? -DBL_MAX : -1.0;
+    const uint64_t first_value = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    double local_score = sentinel;
+    double local_value = 0.0;
+    uint32_t local_mask = UINT32_MAX;
+
+    if (count == 0u || count > kTopKMax) return;
+    for (uint64_t value_index = first_value; value_index < kChilow32DomainSize;
+         value_index += stride) {
+        const double value = values[value_index];
+        const double score = direct_score != 0 ? value : fabs(value);
+        const uint32_t mask = static_cast<uint32_t>(value_index);
+
+        if (value_index != 0u &&
+            chilow32_gpu_candidate_better(score, mask, local_score, local_mask)) {
+            local_score = score;
+            local_value = value;
+            local_mask = mask;
+        }
+    }
+    candidate_scores[threadIdx.x] = local_score;
+    candidate_values[threadIdx.x] = local_value;
+    candidate_masks[threadIdx.x] = local_mask;
+    __syncthreads();
+    chilow32_gpu_block_sort(candidate_scores, candidate_values, candidate_masks);
+
+    if (threadIdx.x == 0u) {
+        filter_threshold = candidate_scores[count - 1u];
+        filter_mask = candidate_masks[count - 1u];
+        candidate_count = 0u;
+    }
+    __syncthreads();
+    for (uint64_t value_index = first_value; value_index < kChilow32DomainSize;
+         value_index += stride) {
+        const double value = values[value_index];
+        const double score = direct_score != 0 ? value : fabs(value);
+        if (value_index != 0u &&
+            (chilow32_gpu_candidate_better(score, static_cast<uint32_t>(value_index),
+                                            filter_threshold, filter_mask) ||
+             (score == filter_threshold && static_cast<uint32_t>(value_index) == filter_mask))) {
+            const unsigned int position = atomicAdd(&candidate_count, 1u);
+            if (position < kThreadsPerBlock) {
+                candidate_scores[position] = score;
+                candidate_values[position] = value;
+                candidate_masks[position] = static_cast<uint32_t>(value_index);
+            }
+        }
+    }
+    __syncthreads();
+    if (candidate_count <= kThreadsPerBlock) {
+        for (unsigned int index = candidate_count + threadIdx.x;
+             index < kThreadsPerBlock;
+             index += blockDim.x) {
+            candidate_scores[index] = sentinel;
+            candidate_values[index] = 0.0;
+            candidate_masks[index] = UINT32_MAX;
+        }
+        __syncthreads();
+        chilow32_gpu_block_sort(candidate_scores, candidate_values, candidate_masks);
+    } else {
+        for (unsigned int index = threadIdx.x; index < count; index += blockDim.x) {
+            fallback_scores[index] = sentinel;
+            fallback_values[index] = 0.0;
+            fallback_masks[index] = UINT32_MAX;
+        }
+        if (threadIdx.x == 0u) lock_flag = 0;
+        __syncthreads();
+        for (uint64_t value_index = first_value; value_index < kChilow32DomainSize;
+             value_index += stride) {
+            const double value = values[value_index];
+            const double score = direct_score != 0 ? value : fabs(value);
+            if (value_index != 0u &&
+                (chilow32_gpu_candidate_better(score, static_cast<uint32_t>(value_index),
+                                                filter_threshold, filter_mask) ||
+                 (score == filter_threshold && static_cast<uint32_t>(value_index) == filter_mask))) {
+                while (atomicCAS(&lock_flag, 0, 1) != 0) {
+                }
+                chilow32_gpu_topk_insert(score,
+                                          value,
+                                          static_cast<uint32_t>(value_index),
+                                          fallback_scores,
+                                          fallback_values,
+                                          fallback_masks,
+                                          count);
+                __threadfence_block();
+                atomicExch(&lock_flag, 0);
+            }
+        }
+        __syncthreads();
+        for (unsigned int index = threadIdx.x; index < count; index += blockDim.x) {
+            candidate_scores[index] = fallback_scores[index];
+            candidate_values[index] = fallback_values[index];
+            candidate_masks[index] = fallback_masks[index];
+        }
+    }
+    __syncthreads();
+    const size_t output_base = static_cast<size_t>(blockIdx.x) * top_k;
+    for (unsigned int index = threadIdx.x; index < count; index += blockDim.x) {
+        stage[output_base + index].mask = candidate_masks[index];
+        stage[output_base + index].value = candidate_values[index];
+        stage[output_base + index].score = candidate_scores[index];
+    }
+}
+
+__global__ void chilow32_topk_merge_kernel(const Chilow32GpuCandidate* stage,
+                                            size_t top_k,
+                                            chilow32_exact_top_entry_t* out_entries) {
+    __shared__ double top_scores[kTopKMax];
+    __shared__ double top_values[kTopKMax];
+    __shared__ uint32_t top_masks[kTopKMax];
+    __shared__ int lock_flag;
+    __shared__ double filter_threshold;
+    __shared__ uint32_t filter_mask;
+    const unsigned int count = static_cast<unsigned int>(top_k);
+    const size_t candidate_count = static_cast<size_t>(kGridBlocks) * top_k;
+    double local_score = -DBL_MAX;
+    double local_value = 0.0;
+    uint32_t local_mask = UINT32_MAX;
+
+    if (count == 0u || count > kTopKMax) return;
+    for (unsigned int index = threadIdx.x; index < count; index += blockDim.x) {
+        top_scores[index] = -DBL_MAX;
+        top_values[index] = 0.0;
+        top_masks[index] = UINT32_MAX;
+    }
+    if (threadIdx.x == 0u) lock_flag = 0;
+    __syncthreads();
+    for (size_t index = threadIdx.x; index < candidate_count; index += blockDim.x) {
+        const Chilow32GpuCandidate candidate = stage[index];
+        if (chilow32_gpu_candidate_better(candidate.score,
+                                          candidate.mask,
+                                          local_score,
+                                          local_mask)) {
+            local_score = candidate.score;
+            local_value = candidate.value;
+            local_mask = candidate.mask;
+        }
+    }
+    while (atomicCAS(&lock_flag, 0, 1) != 0) {
+    }
+    chilow32_gpu_topk_insert(local_score,
+                              local_value,
+                              local_mask,
+                              top_scores,
+                              top_values,
+                              top_masks,
+                              count);
+    __threadfence_block();
+    atomicExch(&lock_flag, 0);
+    __syncthreads();
+    if (threadIdx.x == 0u) {
+        filter_threshold = top_scores[count - 1u];
+        filter_mask = top_masks[count - 1u];
+        lock_flag = 0;
+    }
+    for (unsigned int index = threadIdx.x; index < count; index += blockDim.x) {
+        top_scores[index] = -DBL_MAX;
+        top_values[index] = 0.0;
+        top_masks[index] = UINT32_MAX;
+    }
+    __syncthreads();
+    for (size_t index = threadIdx.x; index < candidate_count; index += blockDim.x) {
+        const Chilow32GpuCandidate candidate = stage[index];
+        if (chilow32_gpu_candidate_better(candidate.score,
+                                          candidate.mask,
+                                          filter_threshold,
+                                          filter_mask) ||
+            (candidate.score == filter_threshold && candidate.mask == filter_mask)) {
+            while (atomicCAS(&lock_flag, 0, 1) != 0) {
+            }
+            chilow32_gpu_topk_insert(candidate.score,
+                                      candidate.value,
+                                      candidate.mask,
+                                      top_scores,
+                                      top_values,
+                                      top_masks,
+                                      count);
+            __threadfence_block();
+            atomicExch(&lock_flag, 0);
+        }
+    }
+    __syncthreads();
+    for (unsigned int index = threadIdx.x; index < count; index += blockDim.x) {
+        out_entries[index].mask = top_masks[index];
+        out_entries[index].value = top_values[index];
+        out_entries[index].score = top_scores[index];
+        out_entries[index].mean_abs = 0.0;
+        out_entries[index].stddev_abs = 0.0;
+        out_entries[index].sign = CHILOW32_EXACT_CORRELATION_SIGN_MIXED;
+    }
+}
+
+__global__ void chilow32_decorate_stable_top_entries_kernel(
+    chilow32_exact_top_entry_t* entries,
+    const float* mean_abs,
+    const float* m2_abs,
+    size_t top_k,
+    size_t key_count) {
+    const size_t entry_index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (entry_index < top_k) {
+        chilow32_exact_top_entry_t* entry = entries + entry_index;
+        const uint32_t mask = entry->mask;
+        const double mean = static_cast<double>(mean_abs[mask]);
+        const double variance = m2_abs[mask] > 0.0f
+            ? static_cast<double>(m2_abs[mask]) / static_cast<double>(key_count - 1u)
+            : 0.0;
+
+        entry->mean_abs = mean;
+        entry->stddev_abs = sqrt(variance);
+    }
+}
+
+__global__ void chilow32_decorate_top_entry_signs_kernel(chilow32_exact_top_entry_t* entries,
+                                                           const uint8_t* sign_states,
+                                                           size_t top_k) {
+    const size_t entry_index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (entry_index < top_k) {
+        const uint32_t mask = entries[entry_index].mask;
+        const uint8_t packed = sign_states[static_cast<size_t>(mask) / 4u];
+        const uint8_t sign = static_cast<uint8_t>((packed >> ((mask % 4u) * 2u)) & 0x3u);
+
+        entries[entry_index].sign = sign <= CHILOW32_EXACT_CORRELATION_SIGN_MIXED
+            ? sign
+            : CHILOW32_EXACT_CORRELATION_SIGN_MIXED;
+    }
+}
+
 __global__ void chilow32_linear_pinned_kernel(const ChilowCudaParams* params,
                                                unsigned int rounds,
                                                uint32_t input_mask,
@@ -475,11 +897,192 @@ static fwht_status_t chilow32_gpu_build_optional_codebook(Chilow32GpuResources* 
     if (use_codebook == 0) {
         return FWHT_SUCCESS;
     }
-    CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources->codebook),
-                                  kChilow32DomainSize * sizeof(*resources->codebook)));
+    if (resources->codebook == nullptr) {
+        CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources->codebook),
+                                      kChilow32DomainSize * sizeof(*resources->codebook)));
+    }
     chilow32_build_codebook_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources->stream>>>(
         resources->params, schedule->rounds, inverse, resources->codebook);
     CHILOW32_GPU_CHECK(cudaGetLastError());
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t chilow32_gpu_upload_forward_params(Chilow32GpuResources* resources,
+                                                         const chilow32_exact_key_t* schedule) {
+    ChilowCudaParams host_params{};
+
+    if (!chilow32_gpu_valid_schedule(schedule)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    chilow32_gpu_set_forward_params(&host_params, schedule);
+    CHILOW32_GPU_CHECK(cudaMemcpyAsync(resources->params,
+                                        &host_params,
+                                        sizeof(host_params),
+                                        cudaMemcpyHostToDevice,
+                                        resources->stream));
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t chilow32_gpu_reduce_topk(Chilow32GpuResources* resources,
+                                              const double* values,
+                                              size_t top_k,
+                                              int direct_score) {
+    chilow32_topk_stage_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources->stream>>>(
+        values, top_k, resources->top_stage, direct_score);
+    CHILOW32_GPU_CHECK(cudaGetLastError());
+    chilow32_topk_merge_kernel<<<1u, kThreadsPerBlock, 0, resources->stream>>>(
+        resources->top_stage, top_k, resources->top_entries);
+    CHILOW32_GPU_CHECK(cudaGetLastError());
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t chilow32_gpu_window_topk(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    chilow32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    chilow32_exact_top_entry_t* out_top_entries,
+    int gpu_device) {
+    Chilow32GpuResources resources;
+    const bool use_rms = discovery_mode == CHILOW32_EXACT_DISCOVERY_RMS && key_count > 1u;
+    const bool use_stable = discovery_mode == CHILOW32_EXACT_DISCOVERY_STABLE;
+    fwht_status_t status;
+
+    if (schedules == nullptr || out_top_entries == nullptr) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    if (key_count == 0u || top_k == 0u || top_k > kTopKMax ||
+        (use_codebook != 0 && use_codebook != 1) ||
+        (discovery_mode != CHILOW32_EXACT_DISCOVERY_RMS && !use_stable) ||
+        (use_stable && key_count < 2u) || !chilow32_gpu_valid_schedule(schedules)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    for (size_t key_index = 1u; key_index < key_count; ++key_index) {
+        if (!chilow32_gpu_valid_schedule(schedules + key_index) ||
+            schedules[key_index].rounds != schedules[0].rounds) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+    }
+    status = chilow32_gpu_prepare_params(&resources, schedules, nullptr, gpu_device);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.spectrum),
+                                  kChilow32DomainSize * sizeof(*resources.spectrum)));
+    CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.sign_states),
+                                  (kChilow32DomainSize / 4u) * sizeof(*resources.sign_states)));
+    CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.top_stage),
+                                  static_cast<size_t>(kGridBlocks) * top_k *
+                                      sizeof(*resources.top_stage)));
+    CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.top_entries),
+                                  top_k * sizeof(*resources.top_entries)));
+    if (use_rms) {
+        CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.rms_accum),
+                                      kChilow32DomainSize * sizeof(*resources.rms_accum)));
+        CHILOW32_GPU_CHECK(cudaMemsetAsync(resources.rms_accum,
+                                            0,
+                                            kChilow32DomainSize * sizeof(*resources.rms_accum),
+                                            resources.stream));
+    }
+    if (use_stable) {
+        CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.stable_mean_abs),
+                                      kChilow32DomainSize * sizeof(*resources.stable_mean_abs)));
+        CHILOW32_GPU_CHECK(cudaMalloc(reinterpret_cast<void**>(&resources.stable_m2_abs),
+                                      kChilow32DomainSize * sizeof(*resources.stable_m2_abs)));
+        CHILOW32_GPU_CHECK(cudaMemsetAsync(resources.stable_mean_abs,
+                                            0,
+                                            kChilow32DomainSize * sizeof(*resources.stable_mean_abs),
+                                            resources.stream));
+        CHILOW32_GPU_CHECK(cudaMemsetAsync(resources.stable_m2_abs,
+                                            0,
+                                            kChilow32DomainSize * sizeof(*resources.stable_m2_abs),
+                                            resources.stream));
+    }
+
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        status = chilow32_gpu_upload_forward_params(&resources, schedules + key_index);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        status = chilow32_gpu_build_optional_codebook(&resources,
+                                                       schedules + key_index,
+                                                       0,
+                                                       use_codebook);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        CHILOW32_GPU_CHECK(cudaMemsetAsync(resources.spectrum,
+                                            0,
+                                            kChilow32DomainSize * sizeof(*resources.spectrum),
+                                            resources.stream));
+        chilow32_dl_histogram_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources.stream>>>(
+            resources.params,
+            schedules[key_index].rounds,
+            input_difference,
+            0,
+            resources.codebook,
+            resources.spectrum);
+        CHILOW32_GPU_CHECK(cudaGetLastError());
+        status = fwht_batch_f64_cuda_device_async(resources.spectrum,
+                                                   static_cast<size_t>(kChilow32DomainSize),
+                                                   1u,
+                                                   resources.stream);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        chilow32_accumulate_signs_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources.stream>>>(
+            resources.sign_states, resources.spectrum, key_index + 1u);
+        if (use_rms) {
+            chilow32_accumulate_rms_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources.stream>>>(
+                resources.rms_accum, resources.spectrum);
+        } else if (use_stable) {
+            chilow32_accumulate_stable_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources.stream>>>(
+                resources.stable_mean_abs,
+                resources.stable_m2_abs,
+                resources.spectrum,
+                key_index + 1u);
+        } else {
+            chilow32_normalize_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources.stream>>>(
+                resources.spectrum);
+        }
+        CHILOW32_GPU_CHECK(cudaGetLastError());
+    }
+    if (use_rms) {
+        chilow32_finalize_rms_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources.stream>>>(
+            resources.spectrum, resources.rms_accum, key_count);
+        CHILOW32_GPU_CHECK(cudaGetLastError());
+    } else if (use_stable) {
+        chilow32_finalize_stable_kernel<<<kGridBlocks, kThreadsPerBlock, 0, resources.stream>>>(
+            resources.spectrum, resources.stable_mean_abs, resources.stable_m2_abs, key_count);
+        CHILOW32_GPU_CHECK(cudaGetLastError());
+    }
+    status = chilow32_gpu_reduce_topk(&resources,
+                                      resources.spectrum,
+                                      top_k,
+                                      use_rms || use_stable ? 1 : 0);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (use_stable) {
+        chilow32_decorate_stable_top_entries_kernel<<<1u, kThreadsPerBlock, 0, resources.stream>>>(
+            resources.top_entries,
+            resources.stable_mean_abs,
+            resources.stable_m2_abs,
+            top_k,
+            key_count);
+        CHILOW32_GPU_CHECK(cudaGetLastError());
+    }
+    chilow32_decorate_top_entry_signs_kernel<<<1u, kThreadsPerBlock, 0, resources.stream>>>(
+        resources.top_entries, resources.sign_states, top_k);
+    CHILOW32_GPU_CHECK(cudaGetLastError());
+    CHILOW32_GPU_CHECK(cudaMemcpyAsync(out_top_entries,
+                                        resources.top_entries,
+                                        top_k * sizeof(*out_top_entries),
+                                        cudaMemcpyDeviceToHost,
+                                        resources.stream));
+    CHILOW32_GPU_CHECK(cudaStreamSynchronize(resources.stream));
     return FWHT_SUCCESS;
 }
 
@@ -902,6 +1505,25 @@ fwht_status_t chilow32_exact_gpu_dl_output_spectrum_from_input_difference(
                                  spectrum,
                                  spectrum_length,
                                  gpu_device);
+}
+
+fwht_status_t chilow32_exact_gpu_dl_window_topk(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    chilow32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    chilow32_exact_top_entry_t* out_top_entries,
+    int gpu_device) {
+    return chilow32_gpu_window_topk(schedules,
+                                    key_count,
+                                    input_difference,
+                                    use_codebook,
+                                    discovery_mode,
+                                    top_k,
+                                    out_top_entries,
+                                    gpu_device);
 }
 
 fwht_status_t chilow32_exact_gpu_dl_input_spectrum_from_output_difference(

@@ -40,6 +40,12 @@ int chilow32_exact_init_key(chilow32_exact_key_t* schedule,
                              uint64_t key_low,
                              uint64_t tweak,
                              unsigned int rounds);
+int chilow32_exact_init_key_window(chilow32_exact_key_t* schedule,
+                                    uint64_t key_high,
+                                    uint64_t key_low,
+                                    uint64_t tweak,
+                                    unsigned int start_round,
+                                    unsigned int rounds);
 uint32_t chilow32_exact_decrypt_block(const chilow32_exact_key_t* schedule,
                                       uint32_t ciphertext);
 uint32_t chilow32_exact_encrypt_block(const chilow32_exact_context_t* context,
@@ -208,6 +214,36 @@ void chilow32_exact_finish_rms(double* out_rms,
                                const double* sum_squared,
                                size_t length,
                                size_t key_count);
+
+typedef enum {
+    CHILOW32_EXACT_CORRELATION_SIGN_POSITIVE = 0,
+    CHILOW32_EXACT_CORRELATION_SIGN_NEGATIVE = 1,
+    CHILOW32_EXACT_CORRELATION_SIGN_MIXED = 2
+} chilow32_exact_correlation_sign_t;
+
+typedef struct {
+    uint32_t mask;
+    double value;
+    double score;
+    double mean_abs;
+    double stddev_abs;
+    uint8_t sign;
+} chilow32_exact_top_entry_t;
+
+typedef enum {
+    CHILOW32_EXACT_DISCOVERY_RMS = 0,
+    CHILOW32_EXACT_DISCOVERY_STABLE = 1
+} chilow32_exact_discovery_mode_t;
+
+fwht_status_t chilow32_exact_gpu_dl_window_topk(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    chilow32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    chilow32_exact_top_entry_t* out_top_entries,
+    int gpu_device);
 
 #ifdef __cplusplus
 }

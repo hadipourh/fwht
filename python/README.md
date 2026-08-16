@@ -50,8 +50,8 @@ USE_CUDA=0 pip install pyfwht --no-binary :all:
 ### From Source
 
 ```bash
-git clone https://github.com/hadipourh/fwht
-cd fwht/python
+git clone https://github.com/hadipourh/fwht libfwht
+cd libfwht/python
 pip install -e .  # Auto-detects CUDA if nvcc is available
 
 # To enable GPU features with PyTorch (required for GPU DLPack API):

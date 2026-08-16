@@ -142,6 +142,33 @@ int chilow32_exact_init_key(chilow32_exact_key_t* schedule,
     return 1;
 }
 
+int chilow32_exact_init_key_window(chilow32_exact_key_t* schedule,
+                                    uint64_t key_high,
+                                    uint64_t key_low,
+                                    uint64_t tweak,
+                                    unsigned int start_round,
+                                    unsigned int rounds) {
+    chilow32_exact_key_t full_schedule;
+
+    if (schedule == NULL || !chilow32_exact_rounds_supported(rounds) ||
+        start_round > CHILOW32_EXACT_MAX_ROUNDS - rounds ||
+        !chilow32_exact_init_key(&full_schedule,
+                                 key_high,
+                                 key_low,
+                                 tweak,
+                                 start_round + rounds)) {
+        return 0;
+    }
+
+    memset(schedule, 0, sizeof(*schedule));
+    memcpy(schedule->linear_matrix, full_schedule.linear_matrix, sizeof(schedule->linear_matrix));
+    memcpy(schedule->round_injections,
+           full_schedule.round_injections + start_round,
+           rounds * sizeof(schedule->round_injections[0]));
+    schedule->rounds = rounds;
+    return 1;
+}
+
 uint32_t chilow32_exact_decrypt_block(const chilow32_exact_key_t* schedule,
                                       uint32_t ciphertext) {
     uint32_t state;
@@ -812,6 +839,26 @@ fwht_status_t chilow32_exact_gpu_dl_pinned_coefficient(const chilow32_exact_key_
     (void)input_difference;
     (void)output_mask;
     (void)out_coefficient;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t chilow32_exact_gpu_dl_window_topk(
+    const chilow32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    chilow32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    chilow32_exact_top_entry_t* out_top_entries,
+    int gpu_device) {
+    (void)schedules;
+    (void)key_count;
+    (void)input_difference;
+    (void)use_codebook;
+    (void)discovery_mode;
+    (void)top_k;
+    (void)out_top_entries;
     (void)gpu_device;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 }

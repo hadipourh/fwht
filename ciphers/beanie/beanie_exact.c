@@ -262,9 +262,20 @@ static void beanie_exact_load_u128_be(const uint8_t bytes[16], uint64_t* hi, uin
 
 static uint32_t beanie_exact_encrypt_with_keys(const uint32_t* round_keys,
                                                 unsigned int rounds,
+                                                int has_final_round,
                                                 uint32_t plaintext) {
     uint32_t state = plaintext;
     unsigned int round;
+
+    if (!has_final_round) {
+        for (round = 0u; round < rounds; ++round) {
+            state ^= round_keys[round];
+            state = beanie_exact_sbox(state);
+            state = beanie_exact_shift_rows(state);
+            state = beanie_exact_mix_columns(state);
+        }
+        return state;
+    }
 
     for (round = 0u; round < rounds - 1u; ++round) {
         state ^= round_keys[round];
@@ -283,9 +294,20 @@ static uint32_t beanie_exact_encrypt_with_keys(const uint32_t* round_keys,
 
 static uint32_t beanie_exact_decrypt_with_keys(const uint32_t* round_keys,
                                                 unsigned int rounds,
+                                                int has_final_round,
                                                 uint32_t ciphertext) {
     uint32_t state = ciphertext;
     int round;
+
+    if (!has_final_round) {
+        for (round = (int)rounds - 1; round >= 0; --round) {
+            state = beanie_exact_mix_columns(state);
+            state = beanie_exact_shift_rows(state);
+            state = beanie_exact_sbox_inv(state);
+            state ^= round_keys[round];
+        }
+        return state;
+    }
 
     state ^= round_keys[rounds];
     state = beanie_exact_shift_rows(state);
@@ -309,6 +331,9 @@ static fwht_status_t beanie_exact_validate_schedule(const beanie_exact_key_t* sc
         return FWHT_ERROR_NULL_POINTER;
     }
     if (!beanie_exact_rounds_supported(schedule->rounds)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (schedule->has_final_round != 0 && schedule->has_final_round != 1) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     return FWHT_SUCCESS;
@@ -369,6 +394,7 @@ int beanie_exact_init_key_kt(beanie_exact_key_t* schedule,
 
     memset(schedule, 0, sizeof(*schedule));
     schedule->rounds = rounds;
+    schedule->has_final_round = 1;
     beanie_exact_key_expansion(tweak_hi, tweak_lo, schedule->round_keys, rounds + 1u);
 
     return 1;
@@ -386,18 +412,66 @@ int beanie_exact_init_key(beanie_exact_key_t* schedule,
                                     rounds);
 }
 
+int beanie_exact_init_key_window_kt(beanie_exact_key_t* schedule,
+                                    const uint8_t key_K[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                    const uint8_t tweak_T[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                    unsigned int total_rounds,
+                                    unsigned int start_round,
+                                    unsigned int rounds) {
+    beanie_exact_key_t full_schedule;
+    const int has_final_round = start_round + rounds == total_rounds;
+    const unsigned int key_count = rounds + (has_final_round ? 1u : 0u);
+
+    if (schedule == NULL || key_K == NULL || tweak_T == NULL ||
+        !beanie_exact_rounds_supported(total_rounds) || rounds == 0u ||
+        start_round > total_rounds - rounds ||
+        !beanie_exact_init_key_kt(&full_schedule, key_K, tweak_T, total_rounds)) {
+        return 0;
+    }
+
+    memset(schedule, 0, sizeof(*schedule));
+    schedule->rounds = rounds;
+    schedule->has_final_round = has_final_round;
+    memcpy(schedule->round_keys,
+           full_schedule.round_keys + start_round,
+           key_count * sizeof(schedule->round_keys[0]));
+    return 1;
+}
+
+int beanie_exact_init_key_window(beanie_exact_key_t* schedule,
+                                 const uint8_t master_key[BEANIE_EXACT_KEY_BYTES],
+                                 unsigned int total_rounds,
+                                 unsigned int start_round,
+                                 unsigned int rounds) {
+    if (master_key == NULL) {
+        return 0;
+    }
+    return beanie_exact_init_key_window_kt(schedule,
+                                           master_key,
+                                           master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                                           total_rounds,
+                                           start_round,
+                                           rounds);
+}
+
 uint32_t beanie_exact_encrypt_block(const beanie_exact_key_t* schedule, uint32_t plaintext) {
     if (schedule == NULL || !beanie_exact_rounds_supported(schedule->rounds)) {
         return 0u;
     }
-    return beanie_exact_encrypt_with_keys(schedule->round_keys, schedule->rounds, plaintext);
+    return beanie_exact_encrypt_with_keys(schedule->round_keys,
+                                          schedule->rounds,
+                                          schedule->has_final_round,
+                                          plaintext);
 }
 
 uint32_t beanie_exact_decrypt_block(const beanie_exact_key_t* schedule, uint32_t ciphertext) {
     if (schedule == NULL || !beanie_exact_rounds_supported(schedule->rounds)) {
         return 0u;
     }
-    return beanie_exact_decrypt_with_keys(schedule->round_keys, schedule->rounds, ciphertext);
+    return beanie_exact_decrypt_with_keys(schedule->round_keys,
+                                          schedule->rounds,
+                                          schedule->has_final_round,
+                                          ciphertext);
 }
 
 static fwht_status_t beanie_exact_ushape_validate_schedule(const beanie_exact_ushape_key_t* schedule) {
@@ -1234,6 +1308,22 @@ extern fwht_status_t fwht_beanie_gpu_dl_pinned_coefficients(beanie_exact_gpu_con
                                                              double* out_values,
                                                              double* out_rms,
                                                              int gpu_device);
+extern fwht_status_t fwht_beanie_gpu_dl_output_spectrum_from_input_difference(
+    const beanie_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device);
+extern fwht_status_t fwht_beanie_gpu_dl_window_topk(
+    const beanie_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    beanie_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    int gpu_device);
 extern fwht_status_t fwht_beanie_gpu_linear_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds,
@@ -1353,6 +1443,62 @@ fwht_status_t beanie_exact_ushape_gpu_cube_divisibility(
     (void)out_zero_count_survivors;
     (void)zero_count_survivor_words;
     (void)out_output_xors;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t beanie_exact_gpu_dl_output_spectrum_from_input_difference(
+    const beanie_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_beanie_gpu_dl_output_spectrum_from_input_difference(schedule,
+                                                                     input_difference,
+                                                                     use_codebook,
+                                                                     spectrum,
+                                                                     spectrum_length,
+                                                                     gpu_device);
+#else
+    (void)schedule;
+    (void)input_difference;
+    (void)use_codebook;
+    (void)spectrum;
+    (void)spectrum_length;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t beanie_exact_gpu_dl_window_topk(
+    const beanie_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    beanie_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_beanie_gpu_dl_window_topk(schedules,
+                                          key_count,
+                                          input_difference,
+                                          use_codebook,
+                                          discovery_mode,
+                                          top_k,
+                                          out_top_entries,
+                                          gpu_device);
+#else
+    (void)schedules;
+    (void)key_count;
+    (void)input_difference;
+    (void)use_codebook;
+    (void)discovery_mode;
+    (void)top_k;
+    (void)out_top_entries;
     (void)gpu_device;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif

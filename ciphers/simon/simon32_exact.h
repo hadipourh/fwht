@@ -29,6 +29,14 @@ int simon32_exact_init_key(simon32_exact_key_t* schedule,
 int simon32_exact_init_key_le64(simon32_exact_key_t* schedule,
                                 uint64_t master_key,
                                 unsigned int rounds);
+int simon32_exact_init_key_window(simon32_exact_key_t* schedule,
+                                  const uint8_t master_key[SIMON32_EXACT_KEY_BYTES],
+                                  unsigned int start_round,
+                                  unsigned int rounds);
+int simon32_exact_init_key_window_le64(simon32_exact_key_t* schedule,
+                                       uint64_t master_key,
+                                       unsigned int start_round,
+                                       unsigned int rounds);
 
 uint32_t simon32_exact_encrypt_block(const simon32_exact_key_t* schedule, uint32_t plaintext);
 uint32_t simon32_exact_decrypt_block(const simon32_exact_key_t* schedule, uint32_t ciphertext);
@@ -137,6 +145,13 @@ fwht_status_t simon32_exact_dl_input_spectrum_from_output_difference(const simon
                                                                      fwht_context_t* ctx,
                                                                      double* spectrum,
                                                                      size_t spectrum_length);
+fwht_status_t simon32_exact_gpu_dl_output_spectrum_from_input_difference(
+    const simon32_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device);
 
 void simon32_exact_accumulate_squared_values(double* sum_squared,
                                              const double* values,
@@ -146,12 +161,19 @@ void simon32_exact_finish_rms(double* out_rms,
                               size_t length,
                               size_t key_count);
 
+typedef enum {
+    SIMON32_EXACT_CORRELATION_SIGN_POSITIVE = 0,
+    SIMON32_EXACT_CORRELATION_SIGN_NEGATIVE = 1,
+    SIMON32_EXACT_CORRELATION_SIGN_MIXED = 2
+} simon32_exact_correlation_sign_t;
+
 typedef struct {
     uint32_t mask;
     double value;
     double score;
     double mean_abs;
     double stddev_abs;
+    uint8_t sign;
 } simon32_exact_top_entry_t;
 
 typedef struct {
@@ -166,6 +188,16 @@ typedef enum {
     SIMON32_EXACT_DISCOVERY_RMS = 0,
     SIMON32_EXACT_DISCOVERY_STABLE = 1
 } simon32_exact_discovery_mode_t;
+
+fwht_status_t simon32_exact_gpu_dl_window_topk(
+    const simon32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    int gpu_device);
 
 typedef struct simon32_exact_gpu_context simon32_exact_gpu_context_t;
 

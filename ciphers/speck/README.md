@@ -12,7 +12,7 @@ Files:
 
 ## Build
 
-From `code/fwht`:
+From `code/libfwht`:
 
 ```bash
 make test-speck32 NO_CUDA=1

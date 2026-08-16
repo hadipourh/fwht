@@ -166,6 +166,60 @@ int main(void) {
                     return 1;
                 }
             }
+            {
+                chilow32_exact_key_t schedule;
+
+                if (chilow32_exact_init_key_window(&schedule,
+                                                   UINT64_C(0xfedcba9876543210),
+                                                   UINT64_C(0x7766554433221100),
+                                                   UINT64_C(0x0011223344556677),
+                                                   CHILOW32_EXACT_MAX_ROUNDS,
+                                                   1u) ||
+                    chilow32_exact_init_key_window(&schedule,
+                                                   UINT64_C(0xfedcba9876543210),
+                                                   UINT64_C(0x7766554433221100),
+                                                   UINT64_C(0x0011223344556677),
+                                                   0u,
+                                                   0u)) {
+                    fputs("invalid ChiLow-32 round window accepted\n", stderr);
+                    chilow32_exact_context_release(&context);
+                    chilow_data_environment_release(&environment);
+                    return 1;
+                }
+            }
+        }
+        for (unsigned int start_round = 0u;
+             start_round < CHILOW32_EXACT_MAX_ROUNDS;
+             ++start_round) {
+            for (unsigned int window_rounds = 1u;
+                 window_rounds <= CHILOW32_EXACT_MAX_ROUNDS - start_round;
+                 ++window_rounds) {
+                chilow32_exact_key_t window_schedule;
+                const uint32_t input = (uint32_t)(sample * UINT64_C(0x9e3779b9) +
+                                                  start_round * UINT64_C(0x7f4a7c15) +
+                                                  window_rounds);
+                const uint32_t expected = (uint32_t)chilow_data_forward_window(
+                    &environment, &plan, input, start_round, window_rounds);
+
+                if (!chilow32_exact_init_key_window(&window_schedule,
+                                                    key_high,
+                                                    key_low,
+                                                    tweak,
+                                                    start_round,
+                                                    window_rounds) ||
+                    !check_equal_u32("ChiLow-32 round window",
+                                     chilow32_exact_decrypt_block(&window_schedule, input),
+                                     expected) ||
+                    !check_equal_u32("ChiLow-32 inverse round window",
+                                     chilow32_exact_encrypt_block(&context,
+                                                                 &window_schedule,
+                                                                 expected),
+                                     input)) {
+                    chilow32_exact_context_release(&context);
+                    chilow_data_environment_release(&environment);
+                    return 1;
+                }
+            }
         }
     }
 

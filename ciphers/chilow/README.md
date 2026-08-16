@@ -11,7 +11,7 @@ not an exact-FWHT target; use the maintained blackbox tools for that variant.
 
 ## Build
 
-From `code/fwht`:
+From `code/libfwht`:
 
 ```bash
 make test-chilow32 NO_CUDA=1

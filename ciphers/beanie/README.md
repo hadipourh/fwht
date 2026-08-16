@@ -51,7 +51,7 @@ Ciphertext: ca02d424
 
 ## Build
 
-From `code/fwht`:
+From `code/libfwht`:
 
 ```bash
 make test-beanie NO_CUDA=1

@@ -20,6 +20,86 @@ static int check_true(const char* label, int condition) {
     return 1;
 }
 
+static int check_key_windows(const uint8_t master_key[BEANIE_EXACT_KEY_BYTES]) {
+    const uint32_t plaintext = UINT32_C(0x4a6f7921);
+    unsigned int total_rounds;
+
+    for (total_rounds = BEANIE_EXACT_MIN_ROUNDS;
+         total_rounds <= BEANIE_EXACT_MAX_ROUNDS;
+         ++total_rounds) {
+        unsigned int start_round;
+
+        for (start_round = 0u; start_round < total_rounds; ++start_round) {
+            unsigned int rounds;
+
+            for (rounds = 1u; rounds <= total_rounds - start_round; ++rounds) {
+                beanie_exact_key_t full;
+                beanie_exact_key_t prefix;
+                beanie_exact_key_t window;
+                beanie_exact_key_t suffix;
+                uint32_t state = plaintext;
+                const unsigned int end_round = start_round + rounds;
+                const int window_has_final_round = end_round == total_rounds;
+
+                if (!beanie_exact_init_key(&full, master_key, total_rounds) ||
+                    !beanie_exact_init_key_window(&window,
+                                                  master_key,
+                                                  total_rounds,
+                                                  start_round,
+                                                  rounds)) {
+                    fprintf(stderr, "key-window initialization failed at total=%u start=%u rounds=%u\n",
+                            total_rounds,
+                            start_round,
+                            rounds);
+                    return 0;
+                }
+                if (window.has_final_round != window_has_final_round ||
+                    memcmp(window.round_keys,
+                           full.round_keys + start_round,
+                           (rounds + (window_has_final_round ? 1u : 0u)) *
+                               sizeof(window.round_keys[0])) != 0) {
+                    fprintf(stderr, "key-window slice mismatch at total=%u start=%u rounds=%u\n",
+                            total_rounds,
+                            start_round,
+                            rounds);
+                    return 0;
+                }
+                if (start_round > 0u) {
+                    if (!beanie_exact_init_key_window(&prefix,
+                                                      master_key,
+                                                      total_rounds,
+                                                      0u,
+                                                      start_round)) {
+                        return 0;
+                    }
+                    state = beanie_exact_encrypt_block(&prefix, state);
+                }
+                state = beanie_exact_encrypt_block(&window, state);
+                if (end_round < total_rounds) {
+                    if (!beanie_exact_init_key_window(&suffix,
+                                                      master_key,
+                                                      total_rounds,
+                                                      end_round,
+                                                      total_rounds - end_round)) {
+                        return 0;
+                    }
+                    state = beanie_exact_encrypt_block(&suffix, state);
+                }
+                if (state != beanie_exact_encrypt_block(&full, plaintext) ||
+                    beanie_exact_decrypt_block(&window,
+                                               beanie_exact_encrypt_block(&window, plaintext)) != plaintext) {
+                    fprintf(stderr, "key-window execution mismatch at total=%u start=%u rounds=%u\n",
+                            total_rounds,
+                            start_round,
+                            rounds);
+                    return 0;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 int main(void) {
     /*
      * Test vectors produced by the upstream reference implementation
@@ -88,6 +168,9 @@ int main(void) {
     if (!check_equal_u32("BEANIE TV2 decrypt",
                          beanie_exact_decrypt_block(&key_from_bytes, tv2_ciphertext),
                          tv2_plaintext)) {
+        return 1;
+    }
+    if (!check_true("absolute key windows", check_key_windows(kReferenceKey))) {
         return 1;
     }
 

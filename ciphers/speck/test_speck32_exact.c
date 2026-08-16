@@ -48,6 +48,54 @@ static uint32_t cube_output_xor_reference(const speck32_exact_key_t* schedule,
     return output_xor;
 }
 
+static int check_key_windows(const uint8_t master_key[SPECK32_EXACT_KEY_BYTES]) {
+    const uint32_t plaintext = UINT32_C(0x4a6f7921);
+    unsigned int start_round;
+
+    for (start_round = 0u; start_round < SPECK32_EXACT_MAX_ROUNDS; ++start_round) {
+        unsigned int rounds;
+
+        for (rounds = 1u; rounds <= SPECK32_EXACT_MAX_ROUNDS - start_round; ++rounds) {
+            speck32_exact_key_t prefix;
+            speck32_exact_key_t total;
+            speck32_exact_key_t window;
+            uint32_t window_input = plaintext;
+            uint32_t window_output;
+
+            if (!speck32_exact_init_key(&total, master_key, start_round + rounds) ||
+                !speck32_exact_init_key_window(&window, master_key, start_round, rounds)) {
+                fprintf(stderr, "key-window initialization failed at start=%u rounds=%u\n",
+                        start_round,
+                        rounds);
+                return 0;
+            }
+            if (memcmp(window.round_keys,
+                       total.round_keys + start_round,
+                       rounds * sizeof(window.round_keys[0])) != 0) {
+                fprintf(stderr, "key-window slice mismatch at start=%u rounds=%u\n",
+                        start_round,
+                        rounds);
+                return 0;
+            }
+            if (start_round > 0u) {
+                if (!speck32_exact_init_key(&prefix, master_key, start_round)) {
+                    return 0;
+                }
+                window_input = speck32_exact_encrypt_block(&prefix, plaintext);
+            }
+            window_output = speck32_exact_encrypt_block(&window, window_input);
+            if (window_output != speck32_exact_encrypt_block(&total, plaintext) ||
+                speck32_exact_decrypt_block(&window, window_output) != window_input) {
+                fprintf(stderr, "key-window execution mismatch at start=%u rounds=%u\n",
+                        start_round,
+                        rounds);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
 int main(void) {
     static const uint8_t kReferenceKey[SPECK32_EXACT_KEY_BYTES] = {
         0x00, 0x01, 0x08, 0x09, 0x10, 0x11, 0x18, 0x19
@@ -83,6 +131,9 @@ int main(void) {
     if (!check_equal_u32("Speck32 decrypt",
                          speck32_exact_decrypt_block(&key_from_bytes, reference_ciphertext),
                          reference_plaintext)) {
+        return 1;
+    }
+    if (!check_true("absolute key windows", check_key_windows(kReferenceKey))) {
         return 1;
     }
 

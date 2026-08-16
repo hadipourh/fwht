@@ -29,6 +29,14 @@ int speck32_exact_init_key(speck32_exact_key_t* schedule,
 int speck32_exact_init_key_le64(speck32_exact_key_t* schedule,
                                 uint64_t master_key,
                                 unsigned int rounds);
+int speck32_exact_init_key_window(speck32_exact_key_t* schedule,
+                                  const uint8_t master_key[SPECK32_EXACT_KEY_BYTES],
+                                  unsigned int start_round,
+                                  unsigned int rounds);
+int speck32_exact_init_key_window_le64(speck32_exact_key_t* schedule,
+                                       uint64_t master_key,
+                                       unsigned int start_round,
+                                       unsigned int rounds);
 
 uint32_t speck32_exact_encrypt_block(const speck32_exact_key_t* schedule, uint32_t plaintext);
 uint32_t speck32_exact_decrypt_block(const speck32_exact_key_t* schedule, uint32_t ciphertext);
@@ -129,6 +137,19 @@ fwht_status_t speck32_exact_dl_input_spectrum_from_output_difference(const speck
                                                                      fwht_context_t* ctx,
                                                                      double* spectrum,
                                                                      size_t spectrum_length);
+fwht_status_t speck32_exact_gpu_dl_output_spectrum_from_input_difference(
+    const speck32_exact_key_t* schedule,
+    uint32_t input_difference,
+    int use_codebook,
+    double* spectrum,
+    size_t spectrum_length,
+    int gpu_device);
+
+typedef enum {
+    SPECK32_EXACT_CORRELATION_SIGN_POSITIVE = 0,
+    SPECK32_EXACT_CORRELATION_SIGN_NEGATIVE = 1,
+    SPECK32_EXACT_CORRELATION_SIGN_MIXED = 2
+} speck32_exact_correlation_sign_t;
 
 typedef struct {
     uint32_t mask;
@@ -136,6 +157,7 @@ typedef struct {
     double score;
     double mean_abs;
     double stddev_abs;
+    uint8_t sign;
 } speck32_exact_top_entry_t;
 
 typedef struct {
@@ -150,6 +172,16 @@ typedef enum {
     SPECK32_EXACT_DISCOVERY_RMS = 0,
     SPECK32_EXACT_DISCOVERY_STABLE = 1
 } speck32_exact_discovery_mode_t;
+
+fwht_status_t speck32_exact_gpu_dl_window_topk(
+    const speck32_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    speck32_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries,
+    int gpu_device);
 
 typedef struct speck32_exact_gpu_context speck32_exact_gpu_context_t;
 
