@@ -67,6 +67,10 @@ logs/
 results/
 nohup.out
 
+# Generated cipher analysis artifacts.
+ciphers/**/*.csv
+ciphers/**/*.txt
+
 # CUDA profiler output
 *.ncu-rep
 *.nsys-rep
