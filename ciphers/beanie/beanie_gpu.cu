@@ -96,8 +96,6 @@ constexpr double kBeanieNormalization = 1.0 / 4294967296.0;
 constexpr float kBeanieStableScale = 65536.0f;
 constexpr double kBeanieStableScaleInverse = 1.0 / 65536.0;
 constexpr uint8_t kBeanieDiscoveryV2Unseen = UINT8_C(0xfe);
-constexpr unsigned int kBeanieCubeThreads = 256u;
-constexpr unsigned int kBeanieCubeMaxBlocks = 4096u;
 
 static_assert(sizeof(BeanieGpuAuxCandidate) == BEANIE_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES,
               "BEANIE auxiliary memory accounting must match the reduction candidate size");
