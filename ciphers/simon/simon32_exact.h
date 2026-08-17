@@ -308,6 +308,15 @@ fwht_status_t simon32_exact_gpu_dl_pinned_coefficients(simon32_exact_gpu_context
                                                         double* out_values,
                                                         double* out_rms,
                                                         int gpu_device);
+fwht_status_t simon32_exact_gpu_linear_pinned_correlations(simon32_exact_gpu_context_t* ctx,
+                                                            unsigned int rounds,
+                                                            const uint64_t* master_keys,
+                                                            size_t key_count,
+                                                            uint32_t input_mask,
+                                                            uint32_t output_mask,
+                                                            double* out_values,
+                                                            double* out_rms,
+                                                            int gpu_device);
 
 #ifdef __cplusplus
 }
