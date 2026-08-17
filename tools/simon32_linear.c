@@ -379,6 +379,23 @@ static void format_abs_power_of_two(double value, char* buffer, size_t buffer_si
     snprintf(buffer, buffer_size, "2^(%.4f)", exponent);
 }
 
+static int64_t pinned_linear_walsh_sum(double correlation) {
+    return (int64_t)llround(correlation * 4294967296.0);
+}
+
+static unsigned int pinned_linear_walsh_v2(int64_t walsh_sum) {
+    uint64_t magnitude = walsh_sum < 0
+        ? UINT64_C(0) - (uint64_t)walsh_sum
+        : (uint64_t)walsh_sum;
+    unsigned int value = 0u;
+
+    while ((magnitude & UINT64_C(1)) == 0u) {
+        magnitude >>= 1u;
+        ++value;
+    }
+    return value;
+}
+
 /*
  * Directly compute C(alpha, beta) for a single fixed (input_mask, output_mask) pair.
  * No spectrum buffer, no FWHT.
@@ -787,10 +804,18 @@ static void write_pinned_linear_csv(const char* path,
                " output_mask=0x%08" PRIx32 " seed=0x%016" PRIx64 " keys=%zu\n",
             options->rounds, options->mask, options->pinned_mask,
             options->seed, count);
-    fprintf(f, "key_index,key_hex,value\n");
+    fprintf(f, "key_index,key_hex,value,walsh_sum,walsh_v2\n");
     for (i = 0u; i < count; ++i) {
-        fprintf(f, "%zu,0x%016" PRIx64 ",%.17g\n",
-                i, keys ? keys[i] : (uint64_t)0u, values[i]);
+        const int64_t walsh_sum = pinned_linear_walsh_sum(values[i]);
+
+        if (walsh_sum == 0) {
+            fprintf(f, "%zu,0x%016" PRIx64 ",%.17g,%" PRId64 ",exact_zero\n",
+                    i, keys ? keys[i] : (uint64_t)0u, values[i], walsh_sum);
+        } else {
+            fprintf(f, "%zu,0x%016" PRIx64 ",%.17g,%" PRId64 ",%u\n",
+                    i, keys ? keys[i] : (uint64_t)0u, values[i], walsh_sum,
+                    pinned_linear_walsh_v2(walsh_sum));
+        }
     }
     fclose(f);
     {
@@ -815,6 +840,8 @@ static int run_pinned_linear(const simon32_linear_options_t* options) {
     double* values = NULL;
     uint64_t* keys = NULL;
     size_t key_index;
+    size_t exact_zero_count = 0u;
+    unsigned int minimum_walsh_v2 = UINT_MAX;
     char abs_buf[64];
     char signed_buf[64];
     time_t t_start;
@@ -883,19 +910,45 @@ static int run_pinned_linear(const simon32_linear_options_t* options) {
 
     for (key_index = 0u; key_index < effective_key_count; ++key_index) {
         const double corr = values[key_index];
+        const int64_t walsh_sum = pinned_linear_walsh_sum(corr);
 
         sum_sq += corr * corr;
+        if (walsh_sum == 0) {
+            ++exact_zero_count;
+        } else {
+            const unsigned int walsh_v2 = pinned_linear_walsh_v2(walsh_sum);
+
+            if (walsh_v2 < minimum_walsh_v2) {
+                minimum_walsh_v2 = walsh_v2;
+            }
+        }
         if (use_rms && options->verbose) {
             format_signed_power_of_two(corr, signed_buf, sizeof(signed_buf));
             format_abs_power_of_two(corr, abs_buf, sizeof(abs_buf));
-            printf("  key[%zu]=0x%016" PRIx64 "  correlation=%s  abs=%s\n",
-                   key_index, keys[key_index], signed_buf, abs_buf);
+            if (walsh_sum == 0) {
+                printf("  key[%zu]=0x%016" PRIx64
+                       "  correlation=%s  abs=%s  walsh_v2=exact_zero\n",
+                       key_index, keys[key_index], signed_buf, abs_buf);
+            } else {
+                printf("  key[%zu]=0x%016" PRIx64
+                       "  correlation=%s  abs=%s  walsh_v2=%u\n",
+                       key_index, keys[key_index], signed_buf, abs_buf,
+                       pinned_linear_walsh_v2(walsh_sum));
+            }
         }
         if (!use_rms) {
             format_signed_power_of_two(corr, signed_buf, sizeof(signed_buf));
             format_abs_power_of_two(corr, abs_buf, sizeof(abs_buf));
-            printf("  key[0]=0x%016" PRIx64 "  correlation=%s  abs=%s\n",
-                   keys[key_index], signed_buf, abs_buf);
+            if (walsh_sum == 0) {
+                printf("  key[0]=0x%016" PRIx64
+                       "  correlation=%s  abs=%s  walsh_v2=exact_zero\n",
+                       keys[key_index], signed_buf, abs_buf);
+            } else {
+                printf("  key[0]=0x%016" PRIx64
+                       "  correlation=%s  abs=%s  walsh_v2=%u\n",
+                       keys[key_index], signed_buf, abs_buf,
+                       pinned_linear_walsh_v2(walsh_sum));
+            }
         }
     }
 
@@ -911,6 +964,14 @@ static int run_pinned_linear(const simon32_linear_options_t* options) {
         format_abs_power_of_two(rms, abs_buf, sizeof(abs_buf));
         printf("  rms=%s  (over %zu keys)\n", abs_buf, effective_key_count);
         print_pinned_linear_distribution(values, effective_key_count, rms);
+    }
+
+    if (minimum_walsh_v2 == UINT_MAX) {
+        printf("  minimum Walsh v2: exact_zero (all %zu tested keys)\n",
+               effective_key_count);
+    } else {
+        printf("  minimum Walsh v2: %u  (over %zu tested keys; %zu exact zero)\n",
+               minimum_walsh_v2, effective_key_count, exact_zero_count);
     }
 
     if (save_csv) {
