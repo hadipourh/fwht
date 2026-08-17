@@ -1147,6 +1147,16 @@ extern fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_c
                                                               double* out_values,
                                                               double* out_rms,
                                                               int gpu_device);
+extern fwht_status_t fwht_simon32_gpu_linear_pinned_correlations(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device);
 #endif
 
 simon32_exact_gpu_context_t* simon32_exact_gpu_context_create(size_t spectrum_length,
@@ -1416,6 +1426,34 @@ fwht_status_t simon32_exact_gpu_dl_pinned_coefficients(simon32_exact_gpu_context
     (void)master_keys;
     (void)key_count;
     (void)input_difference;
+    (void)output_mask;
+    (void)out_values;
+    (void)out_rms;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_linear_pinned_correlations(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_linear_pinned_correlations(
+        ctx, rounds, master_keys, key_count, input_mask, output_mask,
+        out_values, out_rms, gpu_device);
+#else
+    (void)ctx;
+    (void)rounds;
+    (void)master_keys;
+    (void)key_count;
+    (void)input_mask;
     (void)output_mask;
     (void)out_values;
     (void)out_rms;
