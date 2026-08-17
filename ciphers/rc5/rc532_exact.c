@@ -355,6 +355,40 @@ fwht_status_t rc532_exact_dl_output_spectrum_from_input_difference(const rc532_e
     return status == FWHT_SUCCESS ? transform_normalize(ctx, spectrum, spectrum_length) : status;
 }
 
+fwht_status_t rc532_exact_dl_pinned_coefficient(const rc532_exact_key_t* schedule,
+                                                 uint32_t input_difference,
+                                                 uint32_t output_mask,
+                                                 double* out_coefficient) {
+    const long long pair_count = INT64_C(2147483648);
+    long long pair_index;
+    long long accumulation = 0;
+    unsigned int split_bit;
+
+    if (out_coefficient == NULL) return FWHT_ERROR_NULL_POINTER;
+    if (!schedule_valid(schedule)) return FWHT_ERROR_INVALID_ARGUMENT;
+    if (input_difference == 0u) {
+        *out_coefficient = 1.0;
+        return FWHT_SUCCESS;
+    }
+
+    split_bit = lowest_set_bit(input_difference);
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(+:accumulation) schedule(static)
+#endif
+    for (pair_index = 0; pair_index < pair_count; ++pair_index) {
+        const uint64_t input = expand_zero_bit((uint64_t)pair_index, split_bit);
+        const uint32_t left = rc532_exact_encrypt_block(schedule, (uint32_t)input);
+        const uint32_t right = rc532_exact_encrypt_block(
+            schedule, (uint32_t)(input ^ input_difference));
+        const uint32_t derivative = left ^ right;
+
+        accumulation += (rc532_exact_hamming_weight(derivative & output_mask) & 1u) != 0u
+            ? -1LL : 1LL;
+    }
+    *out_coefficient = (double)accumulation / (double)pair_count;
+    return FWHT_SUCCESS;
+}
+
 fwht_status_t rc532_exact_cube_output_xor(const rc532_exact_key_t* schedule,
                                            uint32_t cube_base,
                                            uint32_t cube_mask,
@@ -430,6 +464,15 @@ fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(const rc5
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 }
 
+fwht_status_t rc532_exact_gpu_dl_pinned_coefficient(const rc532_exact_key_t* schedule,
+                                                     uint32_t input_difference,
+                                                     uint32_t output_mask,
+                                                     double* out_coefficient,
+                                                     int gpu_device) {
+    (void)schedule; (void)input_difference; (void)output_mask; (void)out_coefficient; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
 fwht_status_t rc532_exact_gpu_cube_output_xor(const rc532_exact_key_t* schedule,
                                                uint32_t cube_base,
                                                uint32_t cube_mask,
@@ -455,6 +498,8 @@ extern fwht_status_t fwht_rc532_gpu_linear_output_spectrum_from_input_mask(
     const rc532_exact_key_t*, uint32_t, double*, size_t, int);
 extern fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
     const rc532_exact_key_t*, uint32_t, double*, size_t, int);
+extern fwht_status_t fwht_rc532_gpu_dl_pinned_coefficient(
+    const rc532_exact_key_t*, uint32_t, uint32_t, double*, int);
 extern fwht_status_t fwht_rc532_gpu_cube_output_xor(
     const rc532_exact_key_t*, uint32_t, uint32_t, uint32_t*, int);
 extern fwht_status_t fwht_rc532_gpu_cube_output_walsh(
@@ -485,6 +530,15 @@ fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(const rc5
                                                                         int gpu_device) {
     return fwht_rc532_gpu_dl_output_spectrum_from_input_difference(schedule, input_difference, spectrum,
                                                                     spectrum_length, gpu_device);
+}
+
+fwht_status_t rc532_exact_gpu_dl_pinned_coefficient(const rc532_exact_key_t* schedule,
+                                                     uint32_t input_difference,
+                                                     uint32_t output_mask,
+                                                     double* out_coefficient,
+                                                     int gpu_device) {
+    return fwht_rc532_gpu_dl_pinned_coefficient(schedule, input_difference, output_mask,
+                                                 out_coefficient, gpu_device);
 }
 
 fwht_status_t rc532_exact_gpu_cube_output_xor(const rc532_exact_key_t* schedule,

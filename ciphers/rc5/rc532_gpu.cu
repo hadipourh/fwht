@@ -122,6 +122,43 @@ __global__ void rc532_gpu_dl_histogram_kernel(const uint16_t* subkeys,
     }
 }
 
+__global__ void rc532_gpu_dl_pinned_kernel(const uint16_t* subkeys,
+                                           unsigned int offset,
+                                           unsigned int rounds,
+                                           uint32_t input_difference,
+                                           uint32_t output_mask,
+                                           unsigned int split_bit,
+                                           long long* block_sums) {
+    __shared__ long long partial_sums[kRc532Threads];
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const uint64_t lower_mask = split_bit == 0u ? 0u : (UINT64_C(1) << split_bit) - 1u;
+    long long sum = 0;
+
+    while (pair_index < kRc532DomainSize / 2u) {
+        const uint64_t input = (pair_index & lower_mask) | ((pair_index & ~lower_mask) << 1u);
+        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+                                                       static_cast<uint32_t>(input));
+        const uint32_t right = rc532_gpu_encrypt_block(
+            subkeys, offset, rounds, static_cast<uint32_t>(input ^ input_difference));
+
+        sum += (__popc((left ^ right) & output_mask) & 1u) != 0u ? -1LL : 1LL;
+        pair_index += stride;
+    }
+
+    partial_sums[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int delta = blockDim.x / 2u; delta > 0u; delta >>= 1u) {
+        if (threadIdx.x < delta) {
+            partial_sums[threadIdx.x] += partial_sums[threadIdx.x + delta];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        block_sums[blockIdx.x] = partial_sums[0];
+    }
+}
+
 __global__ void rc532_gpu_cube_output_xor_kernel(const uint16_t* subkeys,
                                                    unsigned int offset,
                                                    unsigned int rounds,
@@ -285,6 +322,56 @@ cleanup:
     return status;
 }
 
+static fwht_status_t rc532_gpu_dl_pinned_coefficient(const rc532_exact_key_t* schedule,
+                                                      uint32_t input_difference,
+                                                      uint32_t output_mask,
+                                                      double* out_coefficient,
+                                                      int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    uint16_t* d_subkeys = NULL;
+    long long* d_block_sums = NULL;
+    long long* block_sums = NULL;
+    cudaDeviceProp properties;
+    unsigned int grid_size;
+    long long accumulation = 0;
+
+    if (out_coefficient == NULL || !rc532_gpu_schedule_valid(schedule)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (input_difference == 0u) {
+        *out_coefficient = 1.0;
+        return FWHT_SUCCESS;
+    }
+
+    status = rc532_gpu_prepare(schedule, gpu_device, &d_subkeys, &properties);
+    if (status != FWHT_SUCCESS) return status;
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize / 2u, properties, 65535u);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_block_sums),
+                                         grid_size * sizeof(*d_block_sums)), status);
+    rc532_gpu_dl_pinned_kernel<<<grid_size, kRc532Threads>>>(
+        d_subkeys, schedule->offset, schedule->rounds, input_difference, output_mask,
+        static_cast<unsigned int>(__builtin_ctz(input_difference)), d_block_sums);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    block_sums = static_cast<long long*>(malloc(grid_size * sizeof(*block_sums)));
+    if (block_sums == NULL) {
+        status = FWHT_ERROR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(block_sums, d_block_sums,
+                                         grid_size * sizeof(*block_sums),
+                                         cudaMemcpyDeviceToHost), status);
+    for (unsigned int block_index = 0u; block_index < grid_size; ++block_index) {
+        accumulation += block_sums[block_index];
+    }
+    *out_coefficient = (double)accumulation / (double)(kRc532DomainSize / 2u);
+
+cleanup:
+    free(block_sums);
+    if (d_block_sums != NULL) cudaFree(d_block_sums);
+    if (d_subkeys != NULL) cudaFree(d_subkeys);
+    return status;
+}
+
 static fwht_status_t rc532_gpu_cube_output_xor(const rc532_exact_key_t* schedule,
                                                 uint32_t cube_base,
                                                 uint32_t cube_mask,
@@ -384,6 +471,16 @@ fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
     size_t spectrum_length, int gpu_device) {
     return rc532_gpu_spectrum(schedule, input_difference, spectrum, spectrum_length, gpu_device,
                               RC532_GPU_DL_OUTPUT);
+}
+
+fwht_status_t fwht_rc532_gpu_dl_pinned_coefficient(
+    const rc532_exact_key_t* schedule,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    double* out_coefficient,
+    int gpu_device) {
+    return rc532_gpu_dl_pinned_coefficient(schedule, input_difference, output_mask,
+                                           out_coefficient, gpu_device);
 }
 
 fwht_status_t fwht_rc532_gpu_cube_output_xor(const rc532_exact_key_t* schedule,

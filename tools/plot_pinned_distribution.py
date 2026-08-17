@@ -334,6 +334,16 @@ def plot(csv_path, out_base=None, bins=45, kde=True):
                 transform=ax.transAxes, ha="center", va="bottom",
                 fontsize=8, color="#333333", clip_on=False,
             )
+        elif selection_mode == "lower-tail":
+            tail_fraction = meta.get("selection_tail_fraction", "?")
+            tail_key_count = meta.get("selection_tail_key_count", "?")
+
+            ax.text(
+                0.5, 1.115,
+                f"Lower-tail selected: mean of weakest {tail_key_count} keys (q={tail_fraction})",
+                transform=ax.transAxes, ha="center", va="bottom",
+                fontsize=8, color="#333333", clip_on=False,
+            )
 
         # ── legend (horizontal, below x-axis) ────────────────────────────────
         ax.legend(

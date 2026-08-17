@@ -72,7 +72,7 @@ the selected round window and allocation plan without running it.
 ## Build And Test
 
 ```sh
-make test-rc532 test-rc532-sweep-csv test-rc532-integral NO_CUDA=1
+make test-rc532 test-rc532-sweep-csv test-rc532-dl-pinned test-rc532-integral NO_CUDA=1
 make rc532-linear rc532-dl rc532-integral NO_CUDA=1
 ```
 
@@ -99,6 +99,26 @@ enable `--backend gpu`.
 fixed input mask computes all 32-bit output-mask correlations, while a fixed
 output mask computes all 32-bit input-mask correlations. `rc532_dl` computes
 all 32-bit output-mask coefficients for its whole-block input difference.
+
+For a known DL pair, combine `--input-difference` and `--output-mask`. This
+uses a direct derivative-pair reduction rather than an FWHT, so it does not
+allocate a 32 GiB spectrum and does not enumerate input differences. It accepts
+either one `--key` or deterministic `--num-keys`/`--seed` sampling, and
+`--csv-out` writes one coefficient per sampled key. `--v2-csv-output` writes
+the pair's minimum nonzero Walsh-numerator $v_2$ over all sampled keys and the
+exact number of keys above that minimum; unlike selector-sweep v2 storage, the
+pinned count is not limited to 255 keys.
+
+```sh
+./build/rc532_dl \
+  --total-rounds 12 --offset 0 --rounds 12 \
+  --num-keys 1000 --seed 0x20260729 \
+  --input-difference 0x00200040 \
+  --output-mask 0x1a61a4b9 \
+  --backend gpu --gpu-device 0 \
+  --csv-out build/rc5_dl_r12_00200040_1a61a4b9_k1000.csv \
+  --v2-csv-output build/rc5_dl_r12_00200040_1a61a4b9_k1000_v2.csv
+```
 
 ## Selector Sweeps
 
