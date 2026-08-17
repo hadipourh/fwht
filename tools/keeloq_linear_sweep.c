@@ -22,6 +22,7 @@ typedef struct {
     unsigned int selector_max_weight;
     size_t requested_chunk_size;
     size_t chunk_size;
+    size_t selector_limit;
     fwht_backend_t backend;
     int num_threads;
     int gpu_device;
@@ -70,6 +71,7 @@ static void keeloq_linear_sweep_print_usage(const char* program) {
             "  --v2-csv-output <path>  Write top 2-adic Walsh candidates to this CSV.\n"
             "  --top <n>             Top results to store per fixed mask (default: 5).\n"
             "  --chunk-size <n>      Fixed masks to keep in memory at once. Default: auto.\n"
+            "  --selector-limit <n>  Process only the first n masks (calibration/testing).\n"
             "  --backend <name>      WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>         OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
             "  --gpu-device <n>      CUDA device index for --backend gpu (default: 0).\n"
@@ -540,6 +542,15 @@ static int keeloq_linear_sweep_parse_options(int argc,
                 !speck32_sweep_parse_unsigned_size(argv[index], &options->requested_chunk_size) ||
                 options->requested_chunk_size == 0u) {
                 fprintf(stderr, "Error: --chunk-size expects a positive integer.\n");
+                return -1;
+            }
+            continue;
+        }
+        if (strcmp(arg, "--selector-limit") == 0) {
+            if (++index >= argc ||
+                !speck32_sweep_parse_unsigned_size(argv[index], &options->selector_limit) ||
+                options->selector_limit == 0u) {
+                fprintf(stderr, "Error: --selector-limit expects a positive integer.\n");
                 return -1;
             }
             continue;
@@ -1042,6 +1053,9 @@ int main(int argc, char** argv) {
     selector_count = options.selector_max_weight == 1u
         ? KEELOQ_EXACT_BLOCK_BITS
         : keeloq_exact_hamming_weight_one_two_count();
+    if (options.selector_limit != 0u && options.selector_limit < selector_count) {
+        selector_count = options.selector_limit;
+    }
     spectrum_length = keeloq_exact_domain_size();
     spectrum_bytes = keeloq_exact_required_spectrum_bytes();
     effective_key_count = options.key_count_is_set ? options.key_count : 1u;
@@ -1127,14 +1141,22 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    fixed_masks = (uint32_t*)malloc(selector_count * sizeof(*fixed_masks));
+    {
+        const size_t enumeration_count = options.selector_max_weight == 1u
+            ? KEELOQ_EXACT_BLOCK_BITS
+            : keeloq_exact_hamming_weight_one_two_count();
+        fixed_masks = (uint32_t*)malloc(enumeration_count * sizeof(*fixed_masks));
+    }
     if (fixed_masks == NULL) {
         fprintf(stderr, "Error: unable to allocate the fixed-mask list (%s).\n", strerror(errno));
         return 1;
     }
-    if (keeloq_linear_sweep_enumerate_selectors(options.selector_max_weight,
-                                                  fixed_masks,
-                                                  selector_count) != selector_count) {
+    if (keeloq_linear_sweep_enumerate_selectors(
+            options.selector_max_weight, fixed_masks,
+            options.selector_max_weight == 1u ? KEELOQ_EXACT_BLOCK_BITS
+                                              : keeloq_exact_hamming_weight_one_two_count()) !=
+        (options.selector_max_weight == 1u ? KEELOQ_EXACT_BLOCK_BITS
+                                          : keeloq_exact_hamming_weight_one_two_count())) {
         fprintf(stderr, "Error: unable to enumerate the fixed masks.\n");
         free(fixed_masks);
         return 1;

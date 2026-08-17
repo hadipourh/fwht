@@ -39,6 +39,13 @@ Use `--v2-csv-output` or `--zero-csv-output` for all-output component analysis;
 those modes require `--force` after the memory plan is displayed. CUDA-capable
 builds use the native KeeLoq cube backend for `--backend gpu`.
 
+## Low-data structural analysis
+
+The strict sub-`2^16` structural and cube campaign is documented in
+[`docs/keeloq_low_data_analysis.md`](../../docs/keeloq_low_data_analysis.md).
+Its entry points are `make test-keeloq-low-data` and
+`run_scripts/run_keeloq_low_data_v1.sh`.
+
 The full-domain FP64 spectrum is 32 GiB. Stable ranking plus zero-correlation
 and Walsh-v2 tracking uses about 72.5 GiB with `--chunk-size 1`, so one attack
 job is assigned wholly to one H100. Independent KeeLoq and other-cipher jobs

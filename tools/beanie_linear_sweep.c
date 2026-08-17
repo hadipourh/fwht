@@ -23,6 +23,7 @@ typedef struct {
     size_t key_count;
     size_t requested_chunk_size;
     size_t chunk_size;
+    size_t selector_limit;
     /* U-shape attacker model (beanie_cipher.pdf): U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)).
        Enabled when any of --key-T2/--rounds-r1/--rounds-r2 is given; otherwise
        this tool behaves exactly as before (plain single-schedule analysis). */
@@ -39,6 +40,7 @@ typedef struct {
     bool mode_is_set;
     bool v2_top_is_set;
     bool use_codebook;
+    bool zc_count_only;
     bool force;
     bool unsafe_memory;
     bool dry_run;
@@ -158,7 +160,7 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "  --key-K <hex128>       128-bit cipher key K in hexadecimal (32 hex chars).\n"
             "  --key-T <hex128>       128-bit tweak T1 in hexadecimal (32 hex chars).\n"
             "  --key-T2 <hex128>      U-shape mode: second tweak T2 (defaults to --key-T).\n"
-            "                         Only valid together with --key-K/--key-T. Requires --backend cpu/openmp.\n"
+            "                         Only valid together with --key-K/--key-T.\n"
             "  --rounds-r1 <n>        U-shape mode: forward round count R1 (defaults to --rounds).\n"
             "  --rounds-r2 <n>        U-shape mode: backward round count R2 (defaults to --rounds).\n"
             "  --num-keys <n>         Use n uniformly random (K, T) pairs and report RMS over keys.\n"
@@ -167,10 +169,12 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "  --fixed-side <side>    Sweep fixed masks on the input or output side.\n"
             "  --csv-output <path>    Output CSV file path.\n"
             "  --zc-csv-output <path>  Write all-key exact-zero correlations to this CSV.\n"
+            "  --zc-count-only       Write one exact zero-mask count per selector, not every mask.\n"
             "  --v2-top <n>           Top 2-adic Walsh candidates to store (default: 256).\n"
             "  --v2-csv-output <path>  Write top 2-adic Walsh candidates to this CSV.\n"
             "  --top <n>              Top results to store per fixed mask (default: 5).\n"
             "  --chunk-size <n>       Fixed masks to keep in memory at once. Default: auto.\n"
+            "  --selector-limit <n>   Process only the first n masks (calibration/testing).\n"
             "  --backend <name>       WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>          OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
             "  --gpu-device <n>       CUDA device index for --backend gpu (default: 0).\n"
@@ -186,7 +190,7 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "  Each spectrum is 2^32 doubles (~32 GiB); use --chunk-size 1 unless memory permits more.\n"
             "  U-shape mode (beanie_cipher.pdf): giving --key-T2 and/or --rounds-r1/--rounds-r2 sweeps\n"
             "  U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)) instead of a plain R-round encryption/decryption.\n"
-            "  U-shape mode requires --backend cpu or --backend openmp (the GPU pipeline is single-schedule only).\n"
+            "  U-shape stable discovery supports the GPU pipeline and keeps the composite codebook on-device.\n"
             "  Stable ranks mean(abs(correlation)) minus sample stddev.\n"
             "  --discovery-mode stable and the auxiliary ZC/v2 CSVs are also GPU-accelerated;\n"
             "  --backend auto picks the GPU pipeline whenever a device is available.\n"
@@ -544,7 +548,9 @@ static void beanie_linear_sweep_write_aux_header(FILE* output,
           output);
     fputs(v2
               ? "fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,min_walsh_v2,keys_above_min_v2,property,rounds_r1,rounds_r2,key_T2_hex\n"
-              : "fixed_side,fixed_mask_hex,fixed_mask_weight,free_mask_hex,property,rounds_r1,rounds_r2,key_T2_hex\n",
+              : options->zc_count_only
+                  ? "fixed_side,fixed_mask_hex,fixed_mask_weight,all_key_zero_mask_count,property,rounds_r1,rounds_r2,key_T2_hex\n"
+                  : "fixed_side,fixed_mask_hex,fixed_mask_weight,free_mask_hex,property,rounds_r1,rounds_r2,key_T2_hex\n",
           output);
 }
 
@@ -646,6 +652,26 @@ static void beanie_linear_sweep_collect_gpu_zc(FILE* output,
                                                const uint64_t* zero_survivors,
                                                size_t spectrum_length) {
     size_t free_mask;
+
+    if (options->zc_count_only) {
+        uint64_t count = 0u;
+        const size_t word_count = (spectrum_length + 63u) / 64u;
+        char key_T2_hex_buffer[36];
+        const char* key_T2_hex = "";
+        for (size_t word = 0u; word < word_count; ++word) {
+            count += (uint64_t)__builtin_popcountll(zero_survivors[word]);
+        }
+        if ((zero_survivors[0] & UINT64_C(1)) != 0u) --count;
+        beanie_linear_sweep_key_T2_hex(options, key_T2_hex_buffer,
+                                       sizeof(key_T2_hex_buffer), &key_T2_hex);
+        beanie_linear_sweep_write_aux_prefix(output, options);
+        fprintf(output, "%s,0x%08" PRIx32 ",%u,%" PRIu64
+                        ",ZC_all_tested_keys_exact_zero_count,%u,%u,%s\n",
+                beanie_linear_sweep_fixed_side_name(options->mode), fixed_mask,
+                beanie_exact_hamming_weight(fixed_mask), count,
+                options->rounds_r1, options->rounds_r2, key_T2_hex);
+        return;
+    }
 
     for (free_mask = 1u; free_mask < spectrum_length; ++free_mask) {
         if ((zero_survivors[free_mask >> 6u] & (UINT64_C(1) << (free_mask & 63u))) != 0u) {
@@ -825,6 +851,15 @@ static int beanie_linear_sweep_parse_options(int argc,
             }
             continue;
         }
+        if (strcmp(arg, "--selector-limit") == 0) {
+            if (++index >= argc ||
+                !beanie_sweep_parse_unsigned_size(argv[index], &options->selector_limit) ||
+                options->selector_limit == 0u) {
+                fprintf(stderr, "Error: --selector-limit expects a positive integer.\n");
+                return -1;
+            }
+            continue;
+        }
         if (strcmp(arg, "--backend") == 0) {
             if (++index >= argc || !beanie_sweep_parse_backend(argv[index], &options->backend)) {
                 fprintf(stderr, "Error: --backend expects auto, cpu, openmp, or gpu.\n");
@@ -857,6 +892,7 @@ static int beanie_linear_sweep_parse_options(int argc,
             continue;
         }
         if (strcmp(arg, "--codebook") == 0)     { options->use_codebook = true; continue; }
+        if (strcmp(arg, "--zc-count-only") == 0) { options->zc_count_only = true; continue; }
         if (strcmp(arg, "--force") == 0)         { options->force = true; continue; }
         if (strcmp(arg, "--unsafe-memory") == 0) { options->unsafe_memory = true; continue; }
         if (strcmp(arg, "--dry-run") == 0)       { options->dry_run = true; continue; }
@@ -922,15 +958,10 @@ static int beanie_linear_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --backend gpu requested but the GPU backend is unavailable.\n");
         return -1;
     }
-    if (options->ushape_mode &&
+    if (options->ushape_mode && options->discovery_mode != BEANIE_SWEEP_DISCOVERY_STABLE &&
         (options->backend == FWHT_BACKEND_GPU ||
          (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
-        /* The GPU sweep pipeline dispatches cipher evaluation itself
-           (beanie_exact_gpu_linear_sweep_chunk_topk), which is single-schedule
-           only; unlike beanie_dl's non-pinned path, there is no GPU-agnostic
-           CPU loop to fall back to here. */
-        fprintf(stderr,
-                "Error: U-shape mode does not support the GPU backend; pass --backend cpu or --backend openmp.\n");
+        fprintf(stderr, "Error: GPU U-shape mode currently requires --discovery-mode stable.\n");
         return -1;
     }
     if (options->discovery_mode == BEANIE_SWEEP_DISCOVERY_STABLE &&
@@ -1039,6 +1070,9 @@ int main(int argc, char** argv) {
     }
 
     selector_count    = beanie_exact_hamming_weight_one_two_count();
+    if (options.selector_limit != 0u && options.selector_limit < selector_count) {
+        selector_count = options.selector_limit;
+    }
     spectrum_length   = beanie_exact_domain_size();
     spectrum_bytes    = beanie_exact_required_spectrum_bytes();
     effective_key_count = options.key_count_is_set ? options.key_count : 1u;
@@ -1112,13 +1146,15 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    fixed_masks = (uint32_t*)malloc(selector_count * sizeof(*fixed_masks));
+    fixed_masks = (uint32_t*)malloc(beanie_exact_hamming_weight_one_two_count() *
+                                     sizeof(*fixed_masks));
     if (fixed_masks == NULL) {
         fprintf(stderr, "Error: unable to allocate the fixed-mask list (%s).\n", strerror(errno));
         return 1;
     }
-    if (beanie_exact_enumerate_hamming_weight_one_two(fixed_masks, selector_count)
-            != selector_count) {
+    if (beanie_exact_enumerate_hamming_weight_one_two(
+            fixed_masks, beanie_exact_hamming_weight_one_two_count())
+            != beanie_exact_hamming_weight_one_two_count()) {
         fprintf(stderr, "Error: unable to enumerate the fixed masks.\n");
         free(fixed_masks);
         return 1;
@@ -1239,7 +1275,20 @@ int main(int argc, char** argv) {
                     beanie_linear_sweep_fixed_side_name(options.mode),
                     chunk_start + 1u, chunk_start + current_chunk, selector_count);
 
-            if (use_auxiliary) {
+            if (options.ushape_mode && use_auxiliary) {
+                status = beanie_exact_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
+                    gpu_ctx, options.rounds_r1, options.rounds_r2,
+                    master_keys, tweak_T2s, effective_key_count, fixed_input_side,
+                    fixed_masks + chunk_start, current_chunk, options.top_k,
+                    gpu_top_entries, zero_survivors, zero_words_per_selector,
+                    options.v2_top_k, gpu_v2_entries, gpu_v2_counts);
+            } else if (options.ushape_mode) {
+                status = beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
+                    gpu_ctx, options.rounds_r1, options.rounds_r2,
+                    master_keys, tweak_T2s, effective_key_count, fixed_input_side,
+                    fixed_masks + chunk_start, current_chunk, options.top_k,
+                    gpu_top_entries);
+            } else if (use_auxiliary) {
                 status = use_stable
                     ? beanie_exact_gpu_linear_discovery_chunk_stable_auxiliary(
                           gpu_ctx, options.rounds, master_keys, effective_key_count,

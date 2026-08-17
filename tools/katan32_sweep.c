@@ -30,6 +30,7 @@ typedef struct {
     size_t top_k;
     size_t v2_top_k;
     size_t chunk_size;
+    size_t selector_limit;
     unsigned int selector_max_weight;
     int threads;
     int gpu_device;
@@ -937,7 +938,7 @@ static void katan32_sweep_usage(const char* program, katan32_sweep_kind_t kind) 
     fprintf(stderr,
             "Usage: %s --rounds N [--start-round S] (--key HEX80 | --num-keys N [--seed U64]) "
             "--csv-output PATH [options]\n\n"
-            "Options: --fixed-side input|output (linear only), --selector-weight 1|1-2, --top N, --zc-csv-output PATH, --v2-top N, --v2-csv-output PATH, --chunk-size N, --threads N, --codebook, "
+            "Options: --fixed-side input|output (linear only), --selector-weight 1|1-2, --selector-limit N, --top N, --zc-csv-output PATH, --v2-top N, --v2-csv-output PATH, --chunk-size N, --threads N, --codebook, "
             "--backend auto|cpu|openmp|gpu, --gpu-device N, --discovery-mode rms|stable, --dry-run, --force, --unsafe-memory.\n"
             "Stable ranks mean(abs(coefficient)) minus sampleStdDev(abs(coefficient)).\n"
             "Runs write all-tested-key zero correlations to <csv-output>_zc.csv and top 2-adic Walsh-numerator candidates "
@@ -1013,6 +1014,9 @@ static int katan32_sweep_parse(int argc,
             if (strcmp(argv[index], "1") == 0) options->selector_max_weight = 1u;
             else if (strcmp(argv[index], "1-2") == 0) options->selector_max_weight = 2u;
             else return -1;
+        } else if (strcmp(argument, "--selector-limit") == 0) {
+            if (!katan32_sweep_parse_size(argv[index], &options->selector_limit) ||
+                options->selector_limit == 0u) return -1;
         } else if (strcmp(argument, "--backend") == 0) {
             if (strcmp(argv[index], "auto") == 0) options->backend = FWHT_BACKEND_AUTO;
             else if (strcmp(argv[index], "cpu") == 0) options->backend = FWHT_BACKEND_CPU;
@@ -1106,6 +1110,9 @@ int main(int argc, char** argv) {
         return parse_status > 0 ? 0 : 1;
     }
     selector_count = katan32_sweep_enumerate_selectors(options.selector_max_weight, selectors);
+    if (options.selector_limit != 0u && options.selector_limit < selector_count) {
+        selector_count = options.selector_limit;
+    }
     codebook_bytes = options.use_codebook ? katan32_exact_required_codebook_bytes() : 0u;
     key_count = options.has_key_count ? options.key_count : 1u;
     rms = key_count > 1u && !options.discovery_stable;

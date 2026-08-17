@@ -311,6 +311,90 @@ fwht_status_t beanie_exact_gpu_dl_discovery_chunk_stable(beanie_exact_gpu_contex
                                                           size_t top_k,
                                                           beanie_exact_top_entry_t* out_top_entries);
 
+/* Device-resident U-shape discovery.  The composite permutation codebook,
+   spectra, FWHT, stable statistics, and auxiliary reductions remain on the
+   selected GPU. */
+fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* master_keys,
+    const uint8_t* tweak_T2s,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    beanie_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* master_keys,
+    const uint8_t* tweak_T2s,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries);
+
+fwht_status_t beanie_exact_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* master_keys,
+    const uint8_t* tweak_T2s,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    beanie_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t beanie_exact_gpu_ushape_dl_discovery_chunk_stable(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* master_keys,
+    const uint8_t* tweak_T2s,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries);
+
+fwht_status_t beanie_exact_gpu_ushape_cube_divisibility(
+    const beanie_exact_ushape_key_t* schedules,
+    size_t key_count,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int track_count_v2,
+    int track_zero_counts,
+    uint8_t* out_min_count_v2,
+    uint8_t* out_key_count_at_min_v2,
+    uint64_t* out_zero_count_survivors,
+    size_t zero_count_survivor_words,
+    uint32_t* out_output_xors,
+    int gpu_device);
+
+fwht_status_t beanie_exact_gpu_ushape_cube_output_xor(
+    const beanie_exact_ushape_key_t* schedule,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    uint32_t* out_output_xor,
+    int gpu_device);
+
 fwht_status_t beanie_exact_gpu_linear_sweep_chunk_topk_auxiliary(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds,
