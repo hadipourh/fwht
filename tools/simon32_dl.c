@@ -914,6 +914,8 @@ static int run_pinned_dl(const simon32_dl_options_t* options) {
     const size_t effective_key_count = options->key_count_is_set ? options->key_count : 1u;
     const bool use_rms = options->key_count_is_set && options->key_count > 1u;
     const bool save_csv = options->csv_out_is_set && use_rms;
+    const bool use_gpu = options->backend == FWHT_BACKEND_GPU ||
+        (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
     uint64_t random_state = 0u;
     double* values = NULL;
     uint64_t* keys = NULL;
@@ -928,37 +930,44 @@ static int run_pinned_dl(const simon32_dl_options_t* options) {
         return 0;
     }
 
-    if (use_rms) {
-        values = (double*)malloc(effective_key_count * sizeof(*values));
-        if (values == NULL) {
-            fprintf(stderr, "Error: unable to allocate per-key values buffer.\n");
-            return 1;
-        }
+    values = (double*)malloc(effective_key_count * sizeof(*values));
+    if (values == NULL) {
+        fprintf(stderr, "Error: unable to allocate per-key values buffer.\n");
+        return 1;
     }
-    if (save_csv) {
-        keys = (uint64_t*)malloc(effective_key_count * sizeof(*keys));
-        if (keys == NULL) {
-            fprintf(stderr, "Error: unable to allocate per-key keys buffer.\n");
-            free(values);
-            return 1;
-        }
+    keys = (uint64_t*)malloc(effective_key_count * sizeof(*keys));
+    if (keys == NULL) {
+        fprintf(stderr, "Error: unable to allocate per-key keys buffer.\n");
+        free(values);
+        return 1;
     }
 
     if (options->key_count_is_set) {
         random_state = options->seed;
     }
 
+    for (key_index = 0u; key_index < effective_key_count; ++key_index) {
+        keys[key_index] = options->key_is_set
+            ? options->key
+            : splitmix64_next(&random_state);
+    }
+
     t_start = time(NULL);
+    if (use_gpu) {
+        const fwht_status_t status = simon32_exact_gpu_dl_pinned_coefficients(
+            NULL, options->rounds, keys, effective_key_count, options->difference,
+            options->output_mask, values, NULL, options->gpu_device);
 
-    {
-        double sum_sq = 0.0;
-
+        if (status != FWHT_SUCCESS) {
+            fprintf(stderr, "Error: GPU pinned differential-linear analysis failed: %s.\n",
+                    fwht_error_string(status));
+            free(keys);
+            free(values);
+            return 1;
+        }
+    } else {
         for (key_index = 0u; key_index < effective_key_count; ++key_index) {
-            const uint64_t master_key = options->key_is_set
-                ? options->key
-                : splitmix64_next(&random_state);
             simon32_exact_key_t schedule;
-            double coeff;
 
             if (effective_key_count > 1u) {
                 fprintf(stderr, "  [key %zu/%zu]  %.0f%%\r",
@@ -968,40 +977,37 @@ static int run_pinned_dl(const simon32_dl_options_t* options) {
                 fflush(stderr);
             }
 
-            if (!simon32_exact_init_key_le64(&schedule, master_key, options->rounds)) {
+            if (!simon32_exact_init_key_le64(&schedule, keys[key_index], options->rounds)) {
                 fprintf(stderr, "\nError: unable to initialize the Simon32 key schedule.\n");
                 free(keys);
                 free(values);
                 return 1;
             }
 
-            coeff = compute_pinned_dl_coefficient(&schedule,
-                                                  options->difference,
-                                                  options->output_mask);
-            if (keys != NULL)   keys[key_index]   = master_key;
-            if (values != NULL) values[key_index] = coeff;
+            values[key_index] = compute_pinned_dl_coefficient(
+                &schedule, options->difference, options->output_mask);
+        }
+    }
 
-            if (use_rms) {
-                sum_sq += coeff * coeff;
-                if (options->verbose) {
-                    format_signed_power_of_two(coeff, signed_buf, sizeof(signed_buf));
-                    format_abs_power_of_two(coeff, abs_buf, sizeof(abs_buf));
-                    printf("  key[%zu]=0x%016" PRIx64 "  coefficient=%s  abs=%s\n",
-                           key_index, master_key, signed_buf, abs_buf);
-                }
-            } else {
+    {
+        double sum_sq = 0.0;
+
+        for (key_index = 0u; key_index < effective_key_count; ++key_index) {
+            const double coeff = values[key_index];
+
+            sum_sq += coeff * coeff;
+            if (use_rms && options->verbose) {
+                format_signed_power_of_two(coeff, signed_buf, sizeof(signed_buf));
+                format_abs_power_of_two(coeff, abs_buf, sizeof(abs_buf));
+                printf("  key[%zu]=0x%016" PRIx64 "  coefficient=%s  abs=%s\n",
+                       key_index, keys[key_index], signed_buf, abs_buf);
+            }
+            if (!use_rms) {
                 format_signed_power_of_two(coeff, signed_buf, sizeof(signed_buf));
                 format_abs_power_of_two(coeff, abs_buf, sizeof(abs_buf));
                 printf("  key[0]=0x%016" PRIx64 "  coefficient=%s  abs=%s\n",
-                       master_key, signed_buf, abs_buf);
+                       keys[key_index], signed_buf, abs_buf);
             }
-        }
-
-        if (effective_key_count > 1u) {
-            t_now = time(NULL);
-            fprintf(stderr, "  [key %zu/%zu]  100%%  (%.0f s elapsed)\n",
-                    effective_key_count, effective_key_count,
-                    difftime(t_now, t_start));
         }
 
         if (use_rms) {
@@ -1010,14 +1016,21 @@ static int run_pinned_dl(const simon32_dl_options_t* options) {
             printf("  rms=%s  (over %zu keys)\n", abs_buf, effective_key_count);
             print_pinned_dl_distribution(values, effective_key_count, rms);
         }
+    }
 
-        if (save_csv) {
-            write_pinned_dl_csv(options->csv_out_path, options,
-                                keys, values, effective_key_count);
-        } else if (options->csv_out_is_set && !use_rms) {
-            fprintf(stderr,
-                    "Note: --csv-out is only written in multi-key RMS mode (--num-keys > 1).\n");
-        }
+    if (effective_key_count > 1u) {
+        t_now = time(NULL);
+        fprintf(stderr, "  [key %zu/%zu]  100%%  (%.0f s elapsed)\n",
+                effective_key_count, effective_key_count,
+                difftime(t_now, t_start));
+    }
+
+    if (save_csv) {
+        write_pinned_dl_csv(options->csv_out_path, options,
+                            keys, values, effective_key_count);
+    } else if (options->csv_out_is_set && !use_rms) {
+        fprintf(stderr,
+                "Note: --csv-out is only written in multi-key RMS mode (--num-keys > 1).\n");
     }
 
     free(keys);

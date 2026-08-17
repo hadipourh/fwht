@@ -145,6 +145,31 @@ For a single exact differential-linear selector, use
 uses the same CPU/OpenMP and device-resident GPU paths as the sweep. It cannot be
 combined with `--selector-weight`.
 
+## Stable-Selected Distribution Figures
+
+`simon32_pinned_distribution.py` selects the largest score from a SIMON32
+linear or differential-linear stable/RMS ranking CSV, samples that pinned pair
+over fresh GPU keys, then writes PDF and PNG distribution figures. The sampled
+CSV records the selection mode, metric, score, rank, and source sweep filename.
+The plotted key distribution is always the new sample; stable mode only chooses
+the pair through $\text{mean}(|c|)-\text{std}(|c|)$.
+
+For example, create a 10,000-key figure from the r12 stable linear sweep:
+
+```bash
+python3 ciphers/simon/simon32_pinned_distribution.py \
+  --sweep-csv ciphers/simon/results/stable/simon32_linear_r12_k20_gpu_stable_fixed_input_masks_hw1-2.csv \
+  --selection-mode stable \
+  --num-keys 10000 \
+  --seed 0x20260817 \
+  --gpu-device 0 \
+  --csv-out build/simon32_runs/linear_r12_stable_distribution_k10000.csv \
+  --figure-out build/simon32_runs/linear_r12_stable_distribution_k10000
+```
+
+Use `--dry-run` to show the selected row and both commands without launching a
+full-domain experiment. `--no-plot` retains the sampled CSV without rendering.
+
 ## Boomerang-Linear Discovery
 
 `build/simon32_boomerang_linear_sweep` ranks return-error masks for a fixed input
