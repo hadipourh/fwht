@@ -245,6 +245,7 @@ one byte.
 - The `--gpu-device` option was removed from `build/speck32_dl`, `build/speck32_dl_sweep`, and `build/speck32_linear_sweep`.
 - If you need a different physical GPU, use process-level isolation such as `CUDA_VISIBLE_DEVICES`.
 - The exact DL GPU sweep path builds derivative histograms as pair counts in `uint32`, then expands to `double` before FWHT. This keeps the result exact while reducing histogram atomic bandwidth.
+- `--dl-histogram-mode auto` selects a direct `double` histogram when the pair-count buffer would not fit in available HBM. Use `pair` to force the bandwidth-optimized path or `direct` to force the memory-saving path. Direct mode does not currently support pre-FWHT DDT artifacts.
 - `--ddt-v2-csv-output` and `--ddt-zero-csv-output` are supported on the DL GPU sweep. The device updates DDT zero-survivor and `$v_2$` metadata from those pair counts before FWHT, reduces finalists on-device, and transfers only bounded candidates plus per-selector zero counts.
 - In many-key RMS mode, scaling is applied once in the final RMS kernel; this is algebraically equivalent to scaling each key before accumulation.
 

@@ -27,6 +27,7 @@ typedef struct {
     int num_threads;
     int gpu_device;
     speck32_sweep_discovery_mode_t discovery_mode;
+    speck32_exact_gpu_dl_histogram_mode_t histogram_mode;
     bool key_is_set;
     bool key_count_is_set;
     bool seed_is_set;
@@ -42,6 +43,30 @@ typedef struct {
 
 static const char* speck32_dl_sweep_key_mode_name(const speck32_dl_sweep_options_t* options) {
     return options->key_count_is_set ? "random_keys" : "single_key";
+}
+
+static const char* speck32_dl_sweep_histogram_mode_name(
+    speck32_exact_gpu_dl_histogram_mode_t mode) {
+    switch (mode) {
+        case SPECK32_EXACT_GPU_DL_HISTOGRAM_PAIR: return "pair";
+        case SPECK32_EXACT_GPU_DL_HISTOGRAM_DIRECT: return "direct";
+        default: return "auto";
+    }
+}
+
+static int speck32_dl_sweep_parse_histogram_mode(
+    const char* text,
+    speck32_exact_gpu_dl_histogram_mode_t* out_mode) {
+    if (strcmp(text, "auto") == 0) {
+        *out_mode = SPECK32_EXACT_GPU_DL_HISTOGRAM_AUTO;
+    } else if (strcmp(text, "pair") == 0) {
+        *out_mode = SPECK32_EXACT_GPU_DL_HISTOGRAM_PAIR;
+    } else if (strcmp(text, "direct") == 0) {
+        *out_mode = SPECK32_EXACT_GPU_DL_HISTOGRAM_DIRECT;
+    } else {
+        return 0;
+    }
+    return 1;
 }
 
 static void speck32_dl_sweep_print_usage(const char* program) {
@@ -69,6 +94,7 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "                        zero for every tested key to this CSV, plus the true total count.\n"
             "  --top <n>             Top nontrivial output masks to store per fixed input difference (default: 5).\n"
             "  --chunk-size <n>      Fixed input differences to keep in memory at once. Default: auto.\n"
+            "  --dl-histogram-mode <m>  GPU DL histogram: auto, pair, or direct (default: auto).\n"
             "  --backend <name>      WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>         OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
             "  --gpu-device <n>      CUDA device index for --backend gpu (default: 0).\n"
@@ -94,6 +120,8 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "  already held for each (key, input difference) pair. GPU runs retain DDT metadata on\n"
             "  device and copy back only bounded finalists/counts; these options are independent of\n"
             "  --csv-output, --zc-csv-output, and --v2-csv-output.\n"
+            "  Direct GPU histograms save the 16 GiB pair-count buffer but currently do not\n"
+            "  support DDT auxiliary outputs.\n"
             "  The zero DDT cell at output difference 0 is always excluded: for a permutation it is\n"
             "  identically zero for every nonzero input difference, so it is never an interesting cell.\n"
             "\n"
@@ -112,9 +140,15 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
                                         size_t codebook_bytes,
                                         size_t auxiliary_bytes) {
     const uint64_t physical_memory_bytes = speck32_sweep_detect_physical_memory_bytes();
+    const bool use_gpu_pipeline = options->backend == FWHT_BACKEND_GPU ||
+        (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
+    const uint64_t pair_histogram_bytes =
+        use_gpu_pipeline && options->histogram_mode == SPECK32_EXACT_GPU_DL_HISTOGRAM_PAIR
+            ? (uint64_t)options->chunk_size * (uint64_t)spectrum_bytes / 2u
+            : 0u;
     const uint64_t total_bytes = (uint64_t)options->chunk_size *
         ((uint64_t)spectrum_bytes + (uint64_t)accumulator_bytes) +
-        (uint64_t)codebook_bytes + (uint64_t)auxiliary_bytes;
+        (uint64_t)codebook_bytes + (uint64_t)auxiliary_bytes + pair_histogram_bytes;
     const bool use_ranking = options->csv_output_path != NULL;
     const bool use_auxiliary = options->zc_csv_output_path != NULL || options->v2_csv_output_path != NULL ||
         options->v2_top_is_set;
@@ -127,6 +161,17 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
     }
     if (fwht_has_gpu()) {
         printf("  GPU device: %d\n", options->gpu_device);
+    }
+    if (use_gpu_pipeline) {
+        printf("  GPU DL histogram mode: %s\n",
+               speck32_dl_sweep_histogram_mode_name(options->histogram_mode));
+        if (options->histogram_mode == SPECK32_EXACT_GPU_DL_HISTOGRAM_PAIR) {
+            printf("  GPU pair-count histogram memory: %.2f GiB\n",
+                   speck32_sweep_bytes_to_gib((uint64_t)options->chunk_size *
+                                               (uint64_t)spectrum_bytes / 2u));
+        } else if (options->histogram_mode == SPECK32_EXACT_GPU_DL_HISTOGRAM_AUTO) {
+            printf("  GPU pair-count histogram memory: 16.00 GiB per selector when auto selects pair mode\n");
+        }
     }
     printf("  total fixed input differences: %zu\n", selector_count);
     if (options->key_is_set) {
@@ -692,6 +737,7 @@ static int speck32_dl_sweep_parse_options(int argc,
     options->selector_max_weight = 2u;
     options->backend = FWHT_BACKEND_AUTO;
     options->discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+    options->histogram_mode = SPECK32_EXACT_GPU_DL_HISTOGRAM_AUTO;
     options->tail_fraction = 0.20;
 
     for (index = 1; index < argc; ++index) {
@@ -832,6 +878,14 @@ static int speck32_dl_sweep_parse_options(int argc,
                 !speck32_sweep_parse_unsigned_size(argv[index], &options->requested_chunk_size) ||
                 options->requested_chunk_size == 0u) {
                 fprintf(stderr, "Error: --chunk-size expects a positive integer.\n");
+                return -1;
+            }
+            continue;
+        }
+        if (strcmp(arg, "--dl-histogram-mode") == 0) {
+            if (++index >= argc ||
+                !speck32_dl_sweep_parse_histogram_mode(argv[index], &options->histogram_mode)) {
+                fprintf(stderr, "Error: --dl-histogram-mode expects auto, pair, or direct.\n");
                 return -1;
             }
             continue;
@@ -1059,6 +1113,11 @@ int main(int argc, char** argv) {
     use_ddt_v2 = options.ddt_v2_csv_output_path != NULL;
     use_ddt_zero = options.ddt_zero_csv_output_path != NULL;
     use_ddt = use_ddt_v2 || use_ddt_zero;
+    if (use_ddt && options.histogram_mode == SPECK32_EXACT_GPU_DL_HISTOGRAM_DIRECT) {
+        fputs("Error: --dl-histogram-mode direct does not support DDT auxiliary output; use auto or pair.\n",
+              stderr);
+        return 1;
+    }
     if (use_auxiliary) {
         if (options.zc_csv_output_path == NULL) {
             if (options.csv_output_path == NULL) {
@@ -1413,7 +1472,8 @@ int main(int argc, char** argv) {
                     chunk_start + current_chunk,
                     selector_count);
 
-            if (use_auxiliary || use_ddt) {
+            if (use_auxiliary || use_ddt ||
+                options.histogram_mode != SPECK32_EXACT_GPU_DL_HISTOGRAM_AUTO) {
                 status = speck32_exact_gpu_dl_sweep_chunk_aux_ddt(
                     gpu_ctx, options.rounds, master_keys, effective_key_count,
                     input_differences + chunk_start, current_chunk, options.use_codebook ? 1 : 0,
@@ -1424,7 +1484,8 @@ int main(int argc, char** argv) {
                     use_auxiliary ? options.v2_top_k : 0u,
                     use_auxiliary ? gpu_v2_entries : NULL,
                     use_ddt_v2 ? 1 : 0, use_ddt_zero ? 1 : 0, options.ddt_top_k,
-                    gpu_ddt_v2_entries, gpu_ddt_zero_entries, gpu_ddt_zero_counts);
+                    gpu_ddt_v2_entries, gpu_ddt_zero_entries, gpu_ddt_zero_counts,
+                    options.histogram_mode);
             } else if (options.discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE) {
                 status = speck32_exact_gpu_dl_discovery_chunk_stable(
                     gpu_ctx, options.rounds, master_keys, effective_key_count,
