@@ -271,7 +271,8 @@ typedef struct {
     uint32_t reserved;
 } speck32_exact_zero_entry_t;
 
-/* DDT metadata is reduced on the device; only bounded candidates and counts are copied back. */
+/* DDT metadata is reduced on the device; only bounded candidates and counts are copied back.
+ * For DDT-only calls, pass top_k == 0 and out_top_entries == NULL to skip spectrum expansion and FWHT. */
 fwht_status_t speck32_exact_gpu_dl_sweep_chunk_aux_ddt(
     speck32_exact_gpu_context_t* ctx,
     unsigned int rounds,

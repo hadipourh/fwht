@@ -142,16 +142,20 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
     const uint64_t physical_memory_bytes = speck32_sweep_detect_physical_memory_bytes();
     const bool use_gpu_pipeline = options->backend == FWHT_BACKEND_GPU ||
         (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
-    const uint64_t pair_histogram_bytes =
-        use_gpu_pipeline && options->histogram_mode == SPECK32_EXACT_GPU_DL_HISTOGRAM_PAIR
-            ? (uint64_t)options->chunk_size * (uint64_t)spectrum_bytes / 2u
-            : 0u;
-    const uint64_t total_bytes = (uint64_t)options->chunk_size *
-        ((uint64_t)spectrum_bytes + (uint64_t)accumulator_bytes) +
-        (uint64_t)codebook_bytes + (uint64_t)auxiliary_bytes + pair_histogram_bytes;
     const bool use_ranking = options->csv_output_path != NULL;
     const bool use_auxiliary = options->zc_csv_output_path != NULL || options->v2_csv_output_path != NULL ||
         options->v2_top_is_set;
+    const bool use_ddt = options->ddt_v2_csv_output_path != NULL ||
+        options->ddt_zero_csv_output_path != NULL;
+    const bool ddt_only_gpu = use_gpu_pipeline && use_ddt && !use_ranking && !use_auxiliary;
+    const uint64_t pair_histogram_bytes =
+        use_gpu_pipeline && (use_ddt ||
+                             options->histogram_mode == SPECK32_EXACT_GPU_DL_HISTOGRAM_PAIR)
+            ? (uint64_t)options->chunk_size * (uint64_t)spectrum_bytes / 2u
+            : 0u;
+    const uint64_t total_bytes = (ddt_only_gpu ? 0u : (uint64_t)options->chunk_size *
+        ((uint64_t)spectrum_bytes + (uint64_t)accumulator_bytes)) +
+        (uint64_t)codebook_bytes + (uint64_t)auxiliary_bytes + pair_histogram_bytes;
 
     printf("Speck32 exact differential-linear sweep\n");
     printf("  rounds: %u\n", options->rounds);
@@ -165,7 +169,7 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
     if (use_gpu_pipeline) {
         printf("  GPU DL histogram mode: %s\n",
                speck32_dl_sweep_histogram_mode_name(options->histogram_mode));
-        if (options->histogram_mode == SPECK32_EXACT_GPU_DL_HISTOGRAM_PAIR) {
+        if (pair_histogram_bytes != 0u) {
             printf("  GPU pair-count histogram memory: %.2f GiB\n",
                    speck32_sweep_bytes_to_gib((uint64_t)options->chunk_size *
                                                (uint64_t)spectrum_bytes / 2u));
@@ -199,8 +203,12 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
          (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
         printf("  note: auto chunking uses one spectrum for GPU-capable backends; increase --chunk-size manually only if device memory allows it.\n");
     }
-    printf("  chunk spectrum memory: %.2f GiB\n",
-           speck32_sweep_bytes_to_gib((uint64_t)options->chunk_size * (uint64_t)spectrum_bytes));
+    if (ddt_only_gpu) {
+        printf("  chunk spectrum memory: 0.00 GiB (DDT-only GPU path skips expansion and FWHT)\n");
+    } else {
+        printf("  chunk spectrum memory: %.2f GiB\n",
+               speck32_sweep_bytes_to_gib((uint64_t)options->chunk_size * (uint64_t)spectrum_bytes));
+    }
     if (accumulator_bytes != 0u) {
         printf("  chunk sum-squared memory: %.2f GiB\n",
                speck32_sweep_bytes_to_gib((uint64_t)options->chunk_size * (uint64_t)accumulator_bytes));
@@ -1364,8 +1372,11 @@ int main(int argc, char** argv) {
             }
         }
 
-        gpu_top_entries = (speck32_exact_top_entry_t*)malloc(options.chunk_size * options.top_k * sizeof(*gpu_top_entries));
-        if (gpu_top_entries == NULL) {
+        if (use_ranking) {
+            gpu_top_entries = (speck32_exact_top_entry_t*)malloc(
+                options.chunk_size * options.top_k * sizeof(*gpu_top_entries));
+        }
+        if (use_ranking && gpu_top_entries == NULL) {
             fprintf(stderr, "Error: unable to allocate the GPU top-k buffer (%s).\n", strerror(errno));
             free(master_keys);
             fclose(output);
@@ -1478,7 +1489,8 @@ int main(int argc, char** argv) {
                     gpu_ctx, options.rounds, master_keys, effective_key_count,
                     input_differences + chunk_start, current_chunk, options.use_codebook ? 1 : 0,
                     (speck32_exact_discovery_mode_t)options.discovery_mode,
-                    use_lower_tail ? options.tail_key_count : 0u, options.top_k, gpu_top_entries,
+                    use_lower_tail ? options.tail_key_count : 0u,
+                    use_ranking ? options.top_k : 0u, gpu_top_entries,
                     use_auxiliary ? zero_survivors : NULL,
                     (use_auxiliary || use_ddt_zero) ? zero_words_per_selector : 0u,
                     use_auxiliary ? options.v2_top_k : 0u,
