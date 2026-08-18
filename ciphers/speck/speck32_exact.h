@@ -170,7 +170,8 @@ typedef struct {
 
 typedef enum {
     SPECK32_EXACT_DISCOVERY_RMS = 0,
-    SPECK32_EXACT_DISCOVERY_STABLE = 1
+    SPECK32_EXACT_DISCOVERY_STABLE = 1,
+    SPECK32_EXACT_DISCOVERY_LOWER_TAIL = 2
 } speck32_exact_discovery_mode_t;
 
 fwht_status_t speck32_exact_gpu_dl_window_topk(
@@ -280,6 +281,45 @@ fwht_status_t speck32_exact_gpu_linear_discovery_chunk_stable(speck32_exact_gpu_
                                                            int use_codebook,
                                                            size_t top_k,
                                                            speck32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t speck32_exact_gpu_linear_discovery_chunk_lower_tail(
+    speck32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t speck32_exact_gpu_dl_discovery_chunk_lower_tail(
+    speck32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t speck32_exact_gpu_linear_sweep_chunk_aux_lower_tail(
+    speck32_exact_gpu_context_t* ctx, unsigned int rounds, const uint64_t* master_keys,
+    size_t key_count, int fixed_input_side, const uint32_t* fixed_masks, size_t mask_count,
+    int use_codebook, size_t tail_key_count, size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries, uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector, size_t v2_top_k, speck32_exact_v2_entry_t* out_v2_entries);
+
+fwht_status_t speck32_exact_gpu_dl_sweep_chunk_aux_lower_tail(
+    speck32_exact_gpu_context_t* ctx, unsigned int rounds, const uint64_t* master_keys,
+    size_t key_count, const uint32_t* input_differences, size_t difference_count,
+    int use_codebook, size_t tail_key_count, size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries, uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector, size_t v2_top_k, speck32_exact_v2_entry_t* out_v2_entries);
 
 fwht_status_t speck32_exact_gpu_dl_pinned_coefficients(speck32_exact_gpu_context_t* ctx,
                                                         unsigned int rounds,

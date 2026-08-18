@@ -523,7 +523,7 @@ $(KATAN32_ANALYSIS_OBJ): $(KATAN32_ANALYSIS_SRC) $(BUILD_PLATFORM_STAMP)
 
 $(KATAN32_SWEEP_OBJ): $(KATAN32_SWEEP_SRC) $(BUILD_PLATFORM_STAMP)
 	@echo "Compiling: $<"
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -Wno-unused-function -c $< -o $@
 
 # Compile test files
 $(BUILD_DIR)/%.o: $(TEST_DIR)/%.c $(BUILD_PLATFORM_STAMP)
@@ -688,7 +688,7 @@ test-katan32: directories lib
 
 test-katan32-sweep-csv: directories lib
 	@echo "Building KATAN32 sweep CSV self-test..."
-	$(CC) $(CFLAGS) $(KATAN32_SWEEP_CSV_TEST_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	$(CC) $(CFLAGS) -Wno-unused-function $(KATAN32_SWEEP_CSV_TEST_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Running KATAN32 sweep CSV self-test..."
 	@$(KATAN32_SWEEP_CSV_TEST_BIN)
 
@@ -803,7 +803,7 @@ katan32-linear-sweep: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_SWEEP_OBJ)
 ifeq ($(USE_CUDA),1)
 	$(CXX) $(KATAN32_SWEEP_OBJ) $(KATAN32_MODULE_OBJ) $(STATIC_LIB) $(CUDA_LDFLAGS) $(LDFLAGS) -Wl,-rpath,$(CUDA_PATH)/lib64 -lm -o $(KATAN32_LINEAR_SWEEP_BIN)
 else
-	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	$(CC) $(CFLAGS) -Wno-unused-function $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 endif
 	@echo "Run with: $(KATAN32_LINEAR_SWEEP_BIN) --help"
 
@@ -823,7 +823,7 @@ katan32-dl-sweep: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_SWEEP_OBJ)
 ifeq ($(USE_CUDA),1)
 	$(CXX) $(KATAN32_SWEEP_OBJ) $(KATAN32_MODULE_OBJ) $(STATIC_LIB) $(CUDA_LDFLAGS) $(LDFLAGS) -Wl,-rpath,$(CUDA_PATH)/lib64 -lm -o $(KATAN32_DL_SWEEP_BIN)
 else
-	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	$(CC) $(CFLAGS) -Wno-unused-function $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 endif
 	@echo "Run with: $(KATAN32_DL_SWEEP_BIN) --help"
 

@@ -218,10 +218,12 @@ This uses the same random key sample for every fixed input difference in the swe
 
 ## Discovery Modes And Auxiliary Outputs
 
-The shared C sweep backends accept `--discovery-mode rms|stable`.
+The shared C sweep backends accept `--discovery-mode rms|stable|lower-tail`.
 `rms` is the default and ranks the root mean square over discovery keys.
 `stable` ranks mean absolute correlation minus its sample standard deviation.
 Stable mode requires at least two random keys.
+`lower-tail` ranks the mean absolute correlation over the weakest `ceil(Q * num_keys)` samples and requires `--num-keys`.
+Its default `Q` is `0.20`; pass `--discovery-mode lower-tail --tail-fraction 0.25` for the literal lower quartile.
 
 Pass either `--zc-csv-output PATH` or `--v2-csv-output PATH` to enable the
 auxiliary exact-discovery outputs. The omitted path is derived from the primary

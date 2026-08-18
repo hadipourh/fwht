@@ -142,7 +142,10 @@ Hamming weight one or two with `--selector-weight 1-2`.
 
 `--csv-output` ranks strongest components. For sampled keys, the default
 metric is RMS; `--discovery-mode stable` ranks mean absolute coefficient minus
-its sample standard deviation. `--zc-csv-output` records coefficients that are
+its sample standard deviation; `--discovery-mode lower-tail` ranks the mean absolute
+coefficient over the weakest `ceil(Q * num_keys)` samples. The lower-tail default is
+`Q = 0.20`; pass `--discovery-mode lower-tail --tail-fraction 0.25` for the literal
+lower quartile. `--zc-csv-output` records coefficients that are
 exactly zero for every sampled key, and `--v2-csv-output` records all-key
 minimum 2-adic Walsh-numerator candidates.
 

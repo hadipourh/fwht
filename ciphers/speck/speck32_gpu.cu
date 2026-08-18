@@ -113,7 +113,8 @@ constexpr uint8_t kSpeckIntegralV2Unseen = UINT8_C(0xfe);
 
 enum SpeckDiscoveryMode {
     kSpeckDiscoveryRms = 0,
-    kSpeckDiscoveryStable = 1
+    kSpeckDiscoveryStable = 1,
+    kSpeckDiscoveryLowerTail = 2
 };
 
 static bool speck32_use_legacy_dl_shared_hash(void) {
@@ -819,6 +820,53 @@ __global__ void speck32_accumulate_stable_kernel(float* mean_abs,
     }
 }
 
+__global__ void speck32_initialize_lower_tail_kernel(float* lower_tail,
+                                                      uint64_t n,
+                                                      size_t batch,
+                                                      size_t tail_key_count) {
+    const size_t spectrum_index = static_cast<size_t>(blockIdx.y);
+    const size_t batch_elements = batch * static_cast<size_t>(n);
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    if (spectrum_index >= batch) return;
+    while (idx < n) {
+        const size_t value_index = spectrum_index * static_cast<size_t>(n) + static_cast<size_t>(idx);
+        for (size_t tail_index = 0u; tail_index < tail_key_count; ++tail_index) {
+            lower_tail[tail_index * batch_elements + value_index] = FLT_MAX;
+        }
+        idx += stride;
+    }
+}
+
+__global__ void speck32_accumulate_lower_tail_kernel(float* lower_tail,
+                                                      const double* spectra,
+                                                      uint64_t n,
+                                                      size_t batch,
+                                                      size_t tail_key_count) {
+    const size_t spectrum_index = static_cast<size_t>(blockIdx.y);
+    const size_t batch_elements = batch * static_cast<size_t>(n);
+    const double* src = spectra + spectrum_index * static_cast<size_t>(n);
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    if (spectrum_index >= batch) return;
+    while (idx < n) {
+        const size_t value_index = spectrum_index * static_cast<size_t>(n) + static_cast<size_t>(idx);
+        float displaced = static_cast<float>(fabs(src[static_cast<size_t>(idx)]) *
+                                             kNormalization * kStableScale);
+        for (size_t tail_index = 0u; tail_index < tail_key_count; ++tail_index) {
+            float* slot = lower_tail + tail_index * batch_elements + value_index;
+            const float retained = *slot;
+            if (displaced < retained) {
+                *slot = displaced;
+                displaced = retained;
+            }
+        }
+        idx += stride;
+    }
+}
+
 __global__ void speck32_accumulate_correlation_signs_kernel(uint8_t* sign_states,
                                                              const double* spectra,
                                                              uint64_t n,
@@ -868,6 +916,29 @@ __global__ void speck32_finalize_stable_kernel(double* scores,
         const double stddev_value = sqrt(m2[value_index] > 0.0f
             ? static_cast<double>(m2[value_index]) / static_cast<double>(key_count - 1u) : 0.0) / kStableScale;
         dst[value_index] = mean_value - stddev_value;
+        idx += stride;
+    }
+}
+
+__global__ void speck32_finalize_lower_tail_kernel(double* scores,
+                                                    const float* lower_tail,
+                                                    uint64_t n,
+                                                    size_t batch,
+                                                    size_t tail_key_count) {
+    const size_t spectrum_index = static_cast<size_t>(blockIdx.y);
+    const size_t batch_elements = batch * static_cast<size_t>(n);
+    double* dst = scores + spectrum_index * static_cast<size_t>(n);
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    if (spectrum_index >= batch) return;
+    while (idx < n) {
+        const size_t value_index = spectrum_index * static_cast<size_t>(n) + static_cast<size_t>(idx);
+        double sum = 0.0;
+        for (size_t tail_index = 0u; tail_index < tail_key_count; ++tail_index) {
+            sum += static_cast<double>(lower_tail[tail_index * batch_elements + value_index]);
+        }
+        dst[static_cast<size_t>(idx)] = sum / static_cast<double>(tail_key_count) / kStableScale;
         idx += stride;
     }
 }
@@ -2790,6 +2861,7 @@ static fwht_status_t speck32_gpu_linear_sweep_chunk_mode(speck32_exact_gpu_conte
                                                           size_t top_k,
                                                           speck32_exact_top_entry_t* out_top_entries,
                                                           SpeckDiscoveryMode discovery_mode,
+                                                          size_t tail_key_count,
                                                           bool use_auxiliary,
                                                           uint64_t* out_zero_survivors,
                                                           size_t zero_words_per_selector,
@@ -2798,6 +2870,7 @@ static fwht_status_t speck32_gpu_linear_sweep_chunk_mode(speck32_exact_gpu_conte
     fwht_status_t status;
     const bool use_rms = discovery_mode == kSpeckDiscoveryRms && key_count > 1u;
     const bool use_stable = discovery_mode == kSpeckDiscoveryStable;
+    const bool use_lower_tail = discovery_mode == kSpeckDiscoveryLowerTail;
     const uint64_t n = static_cast<uint64_t>(ctx->spectrum_length);
     const unsigned int grid_x = speck32_choose_grid_x(ctx, n, 32u, 512u);
 
@@ -2814,7 +2887,10 @@ static fwht_status_t speck32_gpu_linear_sweep_chunk_mode(speck32_exact_gpu_conte
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if ((use_stable && key_count < 2u) ||
-        (discovery_mode != kSpeckDiscoveryRms && !use_stable)) {
+        (use_lower_tail && (tail_key_count == 0u || tail_key_count > key_count ||
+                            mask_count > SIZE_MAX / ctx->spectrum_length ||
+                            tail_key_count > SIZE_MAX / (mask_count * ctx->spectrum_length))) ||
+        (discovery_mode != kSpeckDiscoveryRms && !use_stable && !use_lower_tail)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if (!speck32_rounds_supported(rounds)) {
@@ -2867,6 +2943,18 @@ static fwht_status_t speck32_gpu_linear_sweep_chunk_mode(speck32_exact_gpu_conte
                                                mask_count * ctx->spectrum_length * sizeof(float), ctx->stream));
         SPECK32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_stable_m2_abs, 0,
                                                mask_count * ctx->spectrum_length * sizeof(float), ctx->stream));
+    }
+    if (use_lower_tail) {
+        const size_t lower_tail_elements = tail_key_count * mask_count * ctx->spectrum_length;
+
+        status = speck32_reserve_device_buffer(&ctx->d_stable_mean_abs,
+                                               &ctx->d_stable_mean_abs_capacity,
+                                               lower_tail_elements);
+        if (status != FWHT_SUCCESS) return status;
+        speck32_initialize_lower_tail_kernel<<<dim3(grid_x, static_cast<unsigned int>(mask_count)),
+                                               kThreadsPerBlock, 0, ctx->stream>>>(ctx->d_stable_mean_abs,
+                                                                                   n, mask_count, tail_key_count);
+        SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
     }
     ctx->codebook_ready = false;
 
@@ -2970,6 +3058,12 @@ static fwht_status_t speck32_gpu_linear_sweep_chunk_mode(speck32_exact_gpu_conte
                                                                                    ctx->d_spectra, n, mask_count,
                                                                                    key_index + 1u);
             SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+        } else if (use_lower_tail) {
+            speck32_accumulate_lower_tail_kernel<<<dim3(grid_x, static_cast<unsigned int>(mask_count)),
+                                                   kThreadsPerBlock, 0, ctx->stream>>>(ctx->d_stable_mean_abs,
+                                                                                       ctx->d_spectra, n, mask_count,
+                                                                                       tail_key_count);
+            SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
         } else {
             speck32_scale_kernel<<<dim3(grid_x, static_cast<unsigned int>(mask_count)),
                                    kThreadsPerBlock,
@@ -3004,6 +3098,13 @@ static fwht_status_t speck32_gpu_linear_sweep_chunk_mode(speck32_exact_gpu_conte
                                                                             n, mask_count, key_count);
         SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
     }
+    if (use_lower_tail) {
+        speck32_finalize_lower_tail_kernel<<<dim3(grid_x, static_cast<unsigned int>(mask_count)),
+                                            kThreadsPerBlock, 0, ctx->stream>>>(ctx->d_spectra,
+                                                                                ctx->d_stable_mean_abs,
+                                                                                n, mask_count, tail_key_count);
+        SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
     if (use_auxiliary) {
         status = speck32_reduce_v2_topk(ctx, mask_count, v2_top_k, static_cast<uint8_t>(key_count));
         if (status != FWHT_SUCCESS) {
@@ -3016,7 +3117,7 @@ static fwht_status_t speck32_gpu_linear_sweep_chunk_mode(speck32_exact_gpu_conte
                                  mask_count,
                                  top_k,
                                  false,
-                                 use_stable);
+                                 use_stable || use_lower_tail);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -3054,6 +3155,7 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
                                                       size_t top_k,
                                                       speck32_exact_top_entry_t* out_top_entries,
                                                       SpeckDiscoveryMode discovery_mode,
+                                                      size_t tail_key_count,
                                                       bool use_auxiliary,
                                                       uint64_t* out_zero_survivors,
                                                       size_t zero_words_per_selector,
@@ -3062,6 +3164,7 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
     fwht_status_t status;
     const bool use_rms = discovery_mode == kSpeckDiscoveryRms && key_count > 1u;
     const bool use_stable = discovery_mode == kSpeckDiscoveryStable;
+    const bool use_lower_tail = discovery_mode == kSpeckDiscoveryLowerTail;
     const uint64_t n = static_cast<uint64_t>(ctx->spectrum_length);
     const unsigned int grid_x = speck32_choose_grid_x(ctx, n, 32u, 512u);
 
@@ -3078,7 +3181,10 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if ((use_stable && key_count < 2u) ||
-        (discovery_mode != kSpeckDiscoveryRms && !use_stable)) {
+        (use_lower_tail && (tail_key_count == 0u || tail_key_count > key_count ||
+                            difference_count > SIZE_MAX / ctx->spectrum_length ||
+                            tail_key_count > SIZE_MAX / (difference_count * ctx->spectrum_length))) ||
+        (discovery_mode != kSpeckDiscoveryRms && !use_stable && !use_lower_tail)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if (!speck32_rounds_supported(rounds)) {
@@ -3150,6 +3256,18 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
                                                difference_count * ctx->spectrum_length * sizeof(float), ctx->stream));
         SPECK32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_stable_m2_abs, 0,
                                                difference_count * ctx->spectrum_length * sizeof(float), ctx->stream));
+    }
+    if (use_lower_tail) {
+        const size_t lower_tail_elements = tail_key_count * difference_count * ctx->spectrum_length;
+
+        status = speck32_reserve_device_buffer(&ctx->d_stable_mean_abs,
+                                               &ctx->d_stable_mean_abs_capacity,
+                                               lower_tail_elements);
+        if (status != FWHT_SUCCESS) return status;
+        speck32_initialize_lower_tail_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                               kThreadsPerBlock, 0, ctx->stream>>>(ctx->d_stable_mean_abs,
+                                                                                   n, difference_count, tail_key_count);
+        SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
     }
     for (size_t key_index = 0u; key_index < key_count; ++key_index) {
         status = speck32_upload_round_keys(ctx, master_keys[key_index], rounds);
@@ -3267,6 +3385,12 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
                                                                                    ctx->d_spectra, n, difference_count,
                                                                                    key_index + 1u);
             SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+        } else if (use_lower_tail) {
+            speck32_accumulate_lower_tail_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                   kThreadsPerBlock, 0, ctx->stream>>>(ctx->d_stable_mean_abs,
+                                                                                       ctx->d_spectra, n, difference_count,
+                                                                                       tail_key_count);
+            SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
         } else {
             speck32_scale_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
                                    kThreadsPerBlock,
@@ -3301,6 +3425,13 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
                                                                             n, difference_count, key_count);
         SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
     }
+    if (use_lower_tail) {
+        speck32_finalize_lower_tail_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                            kThreadsPerBlock, 0, ctx->stream>>>(ctx->d_spectra,
+                                                                                ctx->d_stable_mean_abs,
+                                                                                n, difference_count, tail_key_count);
+        SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
     if (use_auxiliary) {
         status = speck32_reduce_v2_topk(ctx, difference_count, v2_top_k, static_cast<uint8_t>(key_count));
         if (status != FWHT_SUCCESS) {
@@ -3313,7 +3444,7 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
                                  difference_count,
                                  top_k,
                                  true,
-                                 use_stable);
+                                 use_stable || use_lower_tail);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -3354,6 +3485,7 @@ fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_topk(speck32_exact_gpu_context
                                                 fixed_input_side, fixed_masks, mask_count,
                                                 use_codebook, top_k, out_top_entries,
                                                 kSpeckDiscoveryRms,
+                                                0u,
                                                 false, NULL, 0u, 0u, NULL);
 }
 
@@ -3370,6 +3502,7 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
                                             input_differences, NULL, difference_count,
                                             use_codebook, top_k, out_top_entries,
                                             kSpeckDiscoveryRms,
+                                            0u,
                                             false, NULL, 0u, 0u, NULL);
 }
 
@@ -3389,6 +3522,7 @@ fwht_status_t fwht_speck32_gpu_boomerang_linear_sweep_chunk_topk(
         ctx, rounds, master_keys, key_count, input_differences, output_differences,
         pair_count, use_codebook, top_k, out_top_entries,
         static_cast<SpeckDiscoveryMode>(discovery_mode),
+        0u,
         false, NULL, 0u, 0u, NULL);
 }
 
@@ -3411,6 +3545,7 @@ fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_aux(
     return speck32_gpu_linear_sweep_chunk_mode(
         ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
         use_codebook, top_k, out_top_entries, static_cast<SpeckDiscoveryMode>(discovery_mode),
+        0u,
         true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
 }
 
@@ -3432,6 +3567,31 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_aux(
     return speck32_gpu_dl_sweep_chunk_mode(
         ctx, rounds, master_keys, key_count, input_differences, NULL, difference_count,
         use_codebook, top_k, out_top_entries, static_cast<SpeckDiscoveryMode>(discovery_mode),
+        0u,
+        true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
+}
+
+fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_aux_lower_tail(
+    speck32_exact_gpu_context_t* ctx, unsigned int rounds, const uint64_t* master_keys,
+    size_t key_count, int fixed_input_side, const uint32_t* fixed_masks, size_t mask_count,
+    int use_codebook, size_t tail_key_count, size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries, uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector, size_t v2_top_k, speck32_exact_v2_entry_t* out_v2_entries) {
+    return speck32_gpu_linear_sweep_chunk_mode(
+        ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
+        use_codebook, top_k, out_top_entries, kSpeckDiscoveryLowerTail, tail_key_count,
+        true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
+}
+
+fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_aux_lower_tail(
+    speck32_exact_gpu_context_t* ctx, unsigned int rounds, const uint64_t* master_keys,
+    size_t key_count, const uint32_t* input_differences, size_t difference_count,
+    int use_codebook, size_t tail_key_count, size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries, uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector, size_t v2_top_k, speck32_exact_v2_entry_t* out_v2_entries) {
+    return speck32_gpu_dl_sweep_chunk_mode(
+        ctx, rounds, master_keys, key_count, input_differences, NULL, difference_count,
+        use_codebook, top_k, out_top_entries, kSpeckDiscoveryLowerTail, tail_key_count,
         true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
 }
 
@@ -3449,6 +3609,7 @@ fwht_status_t fwht_speck32_gpu_linear_discovery_chunk_stable(speck32_exact_gpu_c
                                                 fixed_input_side, fixed_masks, mask_count,
                                                 use_codebook, top_k, out_top_entries,
                                                 kSpeckDiscoveryStable,
+                                                0u,
                                                 false, NULL, 0u, 0u, NULL);
 }
 
@@ -3465,7 +3626,43 @@ fwht_status_t fwht_speck32_gpu_dl_discovery_chunk_stable(speck32_exact_gpu_conte
                                             input_differences, NULL, difference_count,
                                             use_codebook, top_k, out_top_entries,
                                             kSpeckDiscoveryStable,
+                                            0u,
                                             false, NULL, 0u, 0u, NULL);
+}
+
+fwht_status_t fwht_speck32_gpu_linear_discovery_chunk_lower_tail(
+    speck32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries) {
+    return speck32_gpu_linear_sweep_chunk_mode(
+        ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
+        use_codebook, top_k, out_top_entries, kSpeckDiscoveryLowerTail, tail_key_count,
+        false, NULL, 0u, 0u, NULL);
+}
+
+fwht_status_t fwht_speck32_gpu_dl_discovery_chunk_lower_tail(
+    speck32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries) {
+    return speck32_gpu_dl_sweep_chunk_mode(
+        ctx, rounds, master_keys, key_count, input_differences, NULL, difference_count,
+        use_codebook, top_k, out_top_entries, kSpeckDiscoveryLowerTail, tail_key_count,
+        false, NULL, 0u, 0u, NULL);
 }
 
 size_t fwht_speck32_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {

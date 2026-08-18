@@ -20,6 +20,7 @@ typedef struct {
     size_t v2_top_k;
     size_t key_count;
     unsigned int selector_max_weight;
+    const char* selectors_file_path;
     size_t requested_chunk_size;
     size_t chunk_size;
     size_t tail_key_count;
@@ -34,6 +35,7 @@ typedef struct {
     bool seed_is_set;
     bool mode_is_set;
     bool v2_top_is_set;
+    bool selector_weight_is_set;
     bool tail_fraction_is_set;
     bool use_codebook;
     bool force;
@@ -90,6 +92,8 @@ static void simon32_linear_sweep_print_usage(const char* program) {
             "  --seed <u64>          Seed for the random master-key generator in multi-key mode.\n"
             "  --fixed-side <side>   Sweep fixed masks on the input or output side.\n"
             "  --selector-weight <w> Sweep masks of weight 1 or 1-2 (default: 1-2).\n"
+            "  --selectors-file <path> Explicit mask list (one hex/decimal uint32 per line,\n"
+            "                        '#' comments allowed); replaces --selector-weight enumeration.\n"
             "  --csv-output <path>   Write discovery ranking results to this CSV.\n"
             "  --zc-csv-output <path>  Write all-key exact-zero correlations to this CSV.\n"
             "  --v2-top <n>          Enable and retain the top 2-adic Walsh candidates (default: 256).\n"
@@ -545,6 +549,15 @@ static int simon32_linear_sweep_parse_options(int argc,
                 fprintf(stderr, "Error: --selector-weight expects 1 or 1-2.\n");
                 return -1;
             }
+            options->selector_weight_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--selectors-file") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --selectors-file expects a path.\n");
+                return -1;
+            }
+            options->selectors_file_path = argv[index];
             continue;
         }
         if (strcmp(arg, "--csv-output") == 0) {
@@ -668,6 +681,10 @@ static int simon32_linear_sweep_parse_options(int argc,
     }
     if (!options->mode_is_set) {
         fprintf(stderr, "Error: --fixed-side is required.\n");
+        return -1;
+    }
+    if (options->selectors_file_path != NULL && options->selector_weight_is_set) {
+        fprintf(stderr, "Error: choose exactly one of --selectors-file or --selector-weight.\n");
         return -1;
     }
     if (options->csv_output_path == NULL && options->v2_top_is_set &&
@@ -1137,9 +1154,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    selector_count = options.selector_max_weight == 1u
-        ? SIMON32_EXACT_BLOCK_BITS
-        : simon32_exact_hamming_weight_one_two_count();
+    if (options.selectors_file_path != NULL) {
+        fixed_masks = speck32_sweep_read_selectors_file(options.selectors_file_path, &selector_count);
+        if (fixed_masks == NULL) {
+            fprintf(stderr, "Error: unable to read a nonempty selector list from '%s'.\n",
+                    options.selectors_file_path);
+            free(default_v2_csv_output);
+            return 1;
+        }
+    } else {
+        selector_count = options.selector_max_weight == 1u
+            ? SIMON32_EXACT_BLOCK_BITS
+            : simon32_exact_hamming_weight_one_two_count();
+    }
     spectrum_length = simon32_exact_domain_size();
     spectrum_bytes = simon32_exact_required_spectrum_bytes();
     effective_key_count = options.key_count_is_set ? options.key_count : 1u;
@@ -1245,17 +1272,19 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    fixed_masks = (uint32_t*)malloc(selector_count * sizeof(*fixed_masks));
-    if (fixed_masks == NULL) {
-        fprintf(stderr, "Error: unable to allocate the fixed-mask list (%s).\n", strerror(errno));
-        return 1;
-    }
-    if (simon32_linear_sweep_enumerate_selectors(options.selector_max_weight,
-                                                  fixed_masks,
-                                                  selector_count) != selector_count) {
-        fprintf(stderr, "Error: unable to enumerate the fixed masks.\n");
-        free(fixed_masks);
-        return 1;
+    if (options.selectors_file_path == NULL) {
+        fixed_masks = (uint32_t*)malloc(selector_count * sizeof(*fixed_masks));
+        if (fixed_masks == NULL) {
+            fprintf(stderr, "Error: unable to allocate the fixed-mask list (%s).\n", strerror(errno));
+            return 1;
+        }
+        if (simon32_linear_sweep_enumerate_selectors(options.selector_max_weight,
+                                                      fixed_masks,
+                                                      selector_count) != selector_count) {
+            fprintf(stderr, "Error: unable to enumerate the fixed masks.\n");
+            free(fixed_masks);
+            return 1;
+        }
     }
 
     if (use_gpu_pipeline) {

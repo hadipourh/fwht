@@ -11,8 +11,12 @@ typedef struct {
     const char* csv_output_path;
     const char* zc_csv_output_path;
     const char* v2_csv_output_path;
+    const char* ddt_v2_csv_output_path;
+    const char* ddt_zero_csv_output_path;
+    const char* selectors_file_path;
     size_t top_k;
     size_t v2_top_k;
+    size_t ddt_top_k;
     size_t key_count;
     unsigned int selector_max_weight;
     size_t requested_chunk_size;
@@ -27,6 +31,8 @@ typedef struct {
     bool key_count_is_set;
     bool seed_is_set;
     bool v2_top_is_set;
+    bool ddt_top_is_set;
+    bool selector_weight_is_set;
     bool tail_fraction_is_set;
     bool use_codebook;
     bool force;
@@ -76,6 +82,13 @@ static void simon32_dl_sweep_print_usage(const char* program) {
             "  --zc-csv-output <path>  Write all-key exact-zero coefficients to this CSV.\n"
             "  --v2-top <n>          Enable and retain the top 2-adic Walsh candidates (default: 256).\n"
             "  --v2-csv-output <path>  Write top 2-adic Walsh candidates to this CSV.\n"
+            "  --selectors-file <path> Explicit input-difference list (one hex/decimal uint32 per\n"
+            "                        line, '#' comments allowed); replaces --selector-weight enumeration.\n"
+            "  --ddt-top <n>         Cap on retained pre-FWHT DDT candidates (default: 256).\n"
+            "  --ddt-v2-csv-output <path>  Write the top nonzero pre-FWHT DDT cells, ranked by\n"
+            "                        minimum 2-adic valuation across tested keys, to this CSV.\n"
+            "  --ddt-zero-csv-output <path>  Write up to --ddt-top pre-FWHT DDT cells that are exactly\n"
+            "                        zero for every tested key to this CSV, plus the true total count.\n"
             "  --top <n>             Top nontrivial output masks to store per fixed input difference (default: 5).\n"
             "  --chunk-size <n>      Fixed input differences to keep in memory at once. Default: auto.\n"
             "  --backend <name>      WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
@@ -99,6 +112,11 @@ static void simon32_dl_sweep_print_usage(const char* program) {
             "  The zero output mask is excluded because its differential-linear coefficient is always 1.\n"
             "  --csv-output enables ranking; ZC and 2-adic Walsh analysis are independent\n"
             "  optional consumers and do not enable one another.\n"
+            "  --ddt-v2-csv-output/--ddt-zero-csv-output reuse the pre-FWHT derivative histogram\n"
+            "  already held for each (key, input difference) pair; they require --backend cpu or\n"
+            "  --backend openmp and are independent of --csv-output, --zc-csv-output, and --v2-csv-output.\n"
+            "  The zero DDT cell at output difference 0 is always excluded: for a permutation it is\n"
+            "  identically zero for every nonzero input difference, so it is never an interesting cell.\n"
             "\n"
             "Examples:\n"
             "  %s --rounds 5 --key 0x1918111009080100 --csv-output dl.csv --dry-run\n"
@@ -181,6 +199,14 @@ static void simon32_dl_sweep_print_plan(const simon32_dl_sweep_options_t* option
     }
     if (use_walsh_v2) {
         printf("  2-adic CSV: %s (top %zu)\n", options->v2_csv_output_path, options->v2_top_k);
+    }
+    if (options->ddt_v2_csv_output_path != NULL) {
+        printf("  pre-FWHT DDT 2-adic CSV: %s (top %zu)\n",
+               options->ddt_v2_csv_output_path, options->ddt_top_k);
+    }
+    if (options->ddt_zero_csv_output_path != NULL) {
+        printf("  pre-FWHT DDT zero-cell CSV: %s (up to %zu rows, plus true total count)\n",
+               options->ddt_zero_csv_output_path, options->ddt_top_k);
     }
     printf("  minimum working memory: %.2f GiB\n", speck32_sweep_bytes_to_gib(total_bytes));
     if (physical_memory_bytes != 0u) {
@@ -433,6 +459,85 @@ static void simon32_dl_sweep_collect_auxiliary(
     }
 }
 
+/* --ddt-v2-csv-output / --ddt-zero-csv-output: ranks the pre-FWHT derivative
+ * histogram itself (DDT_E(delta,gamma), the exact pair count for each output
+ * difference) rather than the post-FWHT coefficient spectrum. Reuses the same
+ * discovery_v2_entry_t/discovery_v2_insert_top machinery as the Walsh-side
+ * --v2-csv-output above, just fed the histogram before it is transformed. */
+static void simon32_dl_sweep_write_ddt_aux_header(FILE* output,
+                                                   const simon32_dl_sweep_options_t* options,
+                                                   bool v2) {
+    const bool discovery_mode = options->discovery_mode != SPECK32_SWEEP_DISCOVERY_RMS;
+
+    fputs(discovery_mode
+              ? "rounds,key_mode,key_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,"
+              : "rounds,key_mode,key_hex,num_keys,seed_hex,",
+          output);
+    if (simon32_dl_sweep_is_lower_tail(options)) {
+        fputs("tail_fraction,tail_key_count,", output);
+    }
+    fputs(v2
+              ? "fixed_input_difference_hex,fixed_input_difference_weight,rank,output_difference_hex,min_ddt_v2,keys_above_min_ddt_v2,property\n"
+              : "fixed_input_difference_hex,fixed_input_difference_weight,output_difference_hex,total_zero_ddt_cells,property\n",
+          output);
+}
+
+static void simon32_dl_sweep_write_ddt_v2_entry(FILE* output,
+                                                 const simon32_dl_sweep_options_t* options,
+                                                 const discovery_v2_entry_t* entry,
+                                                 size_t rank) {
+    simon32_dl_sweep_write_aux_prefix(output, options);
+    fprintf(output,
+            "0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%u,%u,ddt_divisible_by_2_power_all_tested_keys\n",
+            entry->fixed_mask, simon32_exact_hamming_weight(entry->fixed_mask), rank,
+            entry->free_mask, entry->min_walsh_v2, entry->keys_above_min_v2);
+}
+
+static void simon32_dl_sweep_write_ddt_zero_entry(FILE* output,
+                                                   const simon32_dl_sweep_options_t* options,
+                                                   const discovery_v2_entry_t* entry,
+                                                   uint64_t total_zero_count) {
+    simon32_dl_sweep_write_aux_prefix(output, options);
+    fprintf(output,
+            "0x%08" PRIx32 ",%u,0x%08" PRIx32 ",%" PRIu64 ",DDT_all_tested_keys_exact_zero\n",
+            entry->fixed_mask, simon32_exact_hamming_weight(entry->fixed_mask),
+            entry->free_mask, total_zero_count);
+}
+
+static void simon32_dl_sweep_collect_ddt_auxiliary(
+    const simon32_dl_sweep_options_t* options,
+    uint32_t input_difference,
+    size_t key_count,
+    const uint64_t* ddt_zero_survivors,
+    const uint8_t* ddt_min_v2,
+    const uint8_t* ddt_key_count_at_min_v2,
+    size_t spectrum_length,
+    discovery_v2_entry_t* ddt_v2_entries,
+    size_t* ddt_v2_entry_count,
+    discovery_v2_entry_t* ddt_zero_entries,
+    size_t* ddt_zero_entry_count,
+    uint64_t* ddt_total_zero_count) {
+    if (ddt_min_v2 != NULL) {
+        size_t output_difference;
+
+        for (output_difference = 1u; output_difference < spectrum_length; ++output_difference) {
+            if (ddt_min_v2[output_difference] != DISCOVERY_V2_UNSEEN) {
+                const discovery_v2_entry_t candidate = {
+                    input_difference,
+                    (uint32_t)output_difference,
+                    ddt_min_v2[output_difference],
+                    (uint8_t)(key_count - ddt_key_count_at_min_v2[output_difference])
+                };
+
+                discovery_v2_insert_top(ddt_v2_entries, ddt_v2_entry_count, options->ddt_top_k, candidate);
+            }
+        }
+    }
+    discovery_zero_collect_top(ddt_zero_survivors, spectrum_length, input_difference,
+                               ddt_zero_entries, ddt_zero_entry_count, options->ddt_top_k,
+                               ddt_total_zero_count);
+}
+
 static int simon32_dl_sweep_parse_options(int argc,
                                           char** argv,
                                           simon32_dl_sweep_options_t* options) {
@@ -441,6 +546,7 @@ static int simon32_dl_sweep_parse_options(int argc,
     memset(options, 0, sizeof(*options));
     options->top_k = 5u;
     options->v2_top_k = 256u;
+    options->ddt_top_k = 256u;
     options->selector_max_weight = 2u;
     options->backend = FWHT_BACKEND_AUTO;
     options->discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
@@ -499,6 +605,15 @@ static int simon32_dl_sweep_parse_options(int argc,
                 fprintf(stderr, "Error: --selector-weight expects 1 or 1-2.\n");
                 return -1;
             }
+            options->selector_weight_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--selectors-file") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --selectors-file expects a path.\n");
+                return -1;
+            }
+            options->selectors_file_path = argv[index];
             continue;
         }
         if (strcmp(arg, "--csv-output") == 0) {
@@ -533,6 +648,32 @@ static int simon32_dl_sweep_parse_options(int argc,
                 return -1;
             }
             options->v2_top_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--ddt-v2-csv-output") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --ddt-v2-csv-output expects a path.\n");
+                return -1;
+            }
+            options->ddt_v2_csv_output_path = argv[index];
+            continue;
+        }
+        if (strcmp(arg, "--ddt-zero-csv-output") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --ddt-zero-csv-output expects a path.\n");
+                return -1;
+            }
+            options->ddt_zero_csv_output_path = argv[index];
+            continue;
+        }
+        if (strcmp(arg, "--ddt-top") == 0) {
+            if (++index >= argc ||
+                !speck32_sweep_parse_unsigned_size(argv[index], &options->ddt_top_k) ||
+                options->ddt_top_k == 0u) {
+                fprintf(stderr, "Error: --ddt-top expects a positive integer.\n");
+                return -1;
+            }
+            options->ddt_top_is_set = true;
             continue;
         }
         if (strcmp(arg, "--top") == 0) {
@@ -626,8 +767,25 @@ static int simon32_dl_sweep_parse_options(int argc,
         return -1;
     }
     if (options->csv_output_path == NULL && options->zc_csv_output_path == NULL &&
-        options->v2_csv_output_path == NULL) {
-        fprintf(stderr, "Error: request ranking with --csv-output, ZC with --zc-csv-output, or Walsh-v2 with --v2-csv-output.\n");
+        options->v2_csv_output_path == NULL &&
+        options->ddt_v2_csv_output_path == NULL && options->ddt_zero_csv_output_path == NULL) {
+        fprintf(stderr, "Error: request ranking with --csv-output, ZC with --zc-csv-output, Walsh-v2 with --v2-csv-output, or pre-FWHT DDT discovery with --ddt-v2-csv-output/--ddt-zero-csv-output.\n");
+        return -1;
+    }
+    if (options->ddt_top_is_set && options->ddt_v2_csv_output_path == NULL &&
+        options->ddt_zero_csv_output_path == NULL) {
+        fprintf(stderr, "Error: --ddt-top has no effect without --ddt-v2-csv-output or --ddt-zero-csv-output.\n");
+        return -1;
+    }
+    if ((options->ddt_v2_csv_output_path != NULL || options->ddt_zero_csv_output_path != NULL) &&
+        options->backend != FWHT_BACKEND_CPU && options->backend != FWHT_BACKEND_OPENMP) {
+        fprintf(stderr,
+                "Error: --ddt-v2-csv-output/--ddt-zero-csv-output require --backend cpu or --backend openmp "
+                "(the pre-FWHT histogram they reuse is not retained by the GPU sweep pipeline).\n");
+        return -1;
+    }
+    if (options->selectors_file_path != NULL && options->selector_weight_is_set) {
+        fprintf(stderr, "Error: choose exactly one of --selectors-file or --selector-weight.\n");
         return -1;
     }
     if (!simon32_exact_rounds_supported(options->rounds)) {
@@ -998,6 +1156,15 @@ int main(int argc, char** argv) {
     uint8_t* min_walsh_v2 = NULL;
     uint8_t* key_count_at_min_v2 = NULL;
     discovery_v2_entry_t* v2_entries = NULL;
+    uint64_t* ddt_zero_survivors = NULL;
+    uint8_t* ddt_min_v2 = NULL;
+    uint8_t* ddt_key_count_at_min_v2 = NULL;
+    discovery_v2_entry_t* ddt_v2_entries = NULL;
+    discovery_v2_entry_t* ddt_zero_entries = NULL;
+    FILE* ddt_v2_output = NULL;
+    FILE* ddt_zero_output = NULL;
+    char* temporary_ddt_v2_csv_output = NULL;
+    char* temporary_ddt_zero_csv_output = NULL;
     size_t selector_count;
     size_t spectrum_length;
     size_t spectrum_bytes;
@@ -1010,6 +1177,9 @@ int main(int argc, char** argv) {
     size_t auxiliary_per_selector_bytes = 0u;
     size_t auxiliary_bytes = 0u;
     size_t v2_entry_count = 0u;
+    size_t ddt_v2_entry_count = 0u;
+    size_t ddt_zero_entry_count = 0u;
+    uint64_t ddt_total_zero_count = 0u;
     uint64_t physical_memory_bytes;
     uint64_t total_bytes;
     char* default_zc_csv_output = NULL;
@@ -1026,6 +1196,9 @@ int main(int argc, char** argv) {
     bool use_zc;
     bool use_walsh_v2;
     bool use_discovery;
+    bool use_ddt_v2;
+    bool use_ddt_zero;
+    bool use_ddt;
     bool use_gpu_pipeline;
 
     parse_status = simon32_dl_sweep_parse_options(argc, argv, &options);
@@ -1048,6 +1221,9 @@ int main(int argc, char** argv) {
     use_zc = options.zc_csv_output_path != NULL;
     use_walsh_v2 = options.v2_csv_output_path != NULL || options.v2_top_is_set;
     use_discovery = use_zc || use_walsh_v2;
+    use_ddt_v2 = options.ddt_v2_csv_output_path != NULL;
+    use_ddt_zero = options.ddt_zero_csv_output_path != NULL;
+    use_ddt = use_ddt_v2 || use_ddt_zero;
     use_gpu_pipeline = options.backend == FWHT_BACKEND_GPU ||
         (options.backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
     if (use_walsh_v2) {
@@ -1062,7 +1238,14 @@ int main(int argc, char** argv) {
     }
     if ((use_ranking && use_zc && strcmp(options.csv_output_path, options.zc_csv_output_path) == 0) ||
         (use_ranking && use_walsh_v2 && strcmp(options.csv_output_path, options.v2_csv_output_path) == 0) ||
-        (use_zc && use_walsh_v2 && strcmp(options.zc_csv_output_path, options.v2_csv_output_path) == 0)) {
+        (use_zc && use_walsh_v2 && strcmp(options.zc_csv_output_path, options.v2_csv_output_path) == 0) ||
+        (use_ranking && use_ddt_v2 && strcmp(options.csv_output_path, options.ddt_v2_csv_output_path) == 0) ||
+        (use_ranking && use_ddt_zero && strcmp(options.csv_output_path, options.ddt_zero_csv_output_path) == 0) ||
+        (use_zc && use_ddt_v2 && strcmp(options.zc_csv_output_path, options.ddt_v2_csv_output_path) == 0) ||
+        (use_zc && use_ddt_zero && strcmp(options.zc_csv_output_path, options.ddt_zero_csv_output_path) == 0) ||
+        (use_walsh_v2 && use_ddt_v2 && strcmp(options.v2_csv_output_path, options.ddt_v2_csv_output_path) == 0) ||
+        (use_walsh_v2 && use_ddt_zero && strcmp(options.v2_csv_output_path, options.ddt_zero_csv_output_path) == 0) ||
+        (use_ddt_v2 && use_ddt_zero && strcmp(options.ddt_v2_csv_output_path, options.ddt_zero_csv_output_path) == 0)) {
         fputs("Error: requested CSV outputs must name different files.\n", stderr);
         free(default_v2_csv_output);
         return 1;
@@ -1072,10 +1255,25 @@ int main(int argc, char** argv) {
         free(default_v2_csv_output);
         return 1;
     }
+    if (use_ddt_v2 && options.key_count_is_set && options.key_count > UINT8_MAX) {
+        fputs("Error: DDT-v2 output supports at most 255 tested keys.\n", stderr);
+        free(default_v2_csv_output);
+        return 1;
+    }
 
-    selector_count = options.selector_max_weight == 1u
-        ? SIMON32_EXACT_BLOCK_BITS
-        : simon32_exact_hamming_weight_one_two_count();
+    if (options.selectors_file_path != NULL) {
+        input_differences = speck32_sweep_read_selectors_file(options.selectors_file_path, &selector_count);
+        if (input_differences == NULL) {
+            fprintf(stderr, "Error: unable to read a nonempty selector list from '%s'.\n",
+                    options.selectors_file_path);
+            free(default_v2_csv_output);
+            return 1;
+        }
+    } else {
+        selector_count = options.selector_max_weight == 1u
+            ? SIMON32_EXACT_BLOCK_BITS
+            : simon32_exact_hamming_weight_one_two_count();
+    }
     spectrum_length = simon32_exact_domain_size();
     spectrum_bytes = simon32_exact_required_spectrum_bytes();
     effective_key_count = options.key_count_is_set ? options.key_count : 1u;
@@ -1106,10 +1304,14 @@ int main(int argc, char** argv) {
         ? options.tail_key_count * spectrum_length * sizeof(float)
         : use_multi_key_aggregation ? spectrum_bytes : 0u;
     zero_words_per_selector = (spectrum_length + 63u) / 64u;
-    if (use_discovery) {
+    if (use_discovery || use_ddt) {
         if ((use_zc && zero_words_per_selector > SIZE_MAX / sizeof(*zero_survivors)) ||
             (use_walsh_v2 && (spectrum_length > SIZE_MAX / (2u * sizeof(*min_walsh_v2)) ||
-                              options.v2_top_k > SIZE_MAX / sizeof(*v2_entries)))) {
+                              options.v2_top_k > SIZE_MAX / sizeof(*v2_entries))) ||
+            (use_ddt_zero && zero_words_per_selector > SIZE_MAX / sizeof(*ddt_zero_survivors)) ||
+            (use_ddt_v2 && (spectrum_length > SIZE_MAX / (2u * sizeof(*ddt_min_v2)) ||
+                            options.ddt_top_k > SIZE_MAX / sizeof(*ddt_v2_entries))) ||
+            (use_ddt_zero && options.ddt_top_k > SIZE_MAX / sizeof(*ddt_zero_entries))) {
             fputs("Error: auxiliary discovery memory calculation overflowed.\n", stderr);
             free(default_v2_csv_output);
             return 1;
@@ -1120,6 +1322,12 @@ int main(int argc, char** argv) {
         if (use_walsh_v2) {
             auxiliary_per_selector_bytes += 2u * spectrum_length * sizeof(*min_walsh_v2);
         }
+        if (use_ddt_zero) {
+            auxiliary_per_selector_bytes += zero_words_per_selector * sizeof(*ddt_zero_survivors);
+        }
+        if (use_ddt_v2) {
+            auxiliary_per_selector_bytes += 2u * spectrum_length * sizeof(*ddt_min_v2);
+        }
     }
     selector_bytes = spectrum_bytes + accumulator_bytes + auxiliary_per_selector_bytes;
     codebook_bytes = options.use_codebook ? simon32_exact_required_codebook_bytes() : 0u;
@@ -1129,7 +1337,9 @@ int main(int argc, char** argv) {
                                                selector_bytes,
                                                codebook_bytes + (use_walsh_v2
                                                                      ? options.v2_top_k * sizeof(*v2_entries)
-                                                                     : 0u),
+                                                                     : 0u) +
+                                                   (use_ddt_v2 ? options.ddt_top_k * sizeof(*ddt_v2_entries) : 0u) +
+                                                   (use_ddt_zero ? options.ddt_top_k * sizeof(*ddt_zero_entries) : 0u),
                                                SIMON32_DL_SWEEP_AUTO_CHUNK_CAP);
     if (options.requested_chunk_size == 0u &&
         (options.backend == FWHT_BACKEND_GPU ||
@@ -1146,12 +1356,16 @@ int main(int argc, char** argv) {
         codebook_bytes = 0u;
     }
 
-    auxiliary_bytes = use_discovery
+    auxiliary_bytes = (use_discovery || use_ddt)
         ? options.chunk_size * auxiliary_per_selector_bytes +
-            (use_walsh_v2 ? options.v2_top_k * sizeof(*v2_entries) : 0u)
+            (use_walsh_v2 ? options.v2_top_k * sizeof(*v2_entries) : 0u) +
+            (use_ddt_v2 ? options.ddt_top_k * sizeof(*ddt_v2_entries) : 0u) +
+            (use_ddt_zero ? options.ddt_top_k * sizeof(*ddt_zero_entries) : 0u)
         : 0u;
     total_bytes = (uint64_t)options.chunk_size * (uint64_t)selector_bytes +
-        (uint64_t)codebook_bytes + (use_walsh_v2 ? options.v2_top_k * sizeof(*v2_entries) : 0u);
+        (uint64_t)codebook_bytes + (use_walsh_v2 ? options.v2_top_k * sizeof(*v2_entries) : 0u) +
+        (use_ddt_v2 ? options.ddt_top_k * sizeof(*ddt_v2_entries) : 0u) +
+        (use_ddt_zero ? options.ddt_top_k * sizeof(*ddt_zero_entries) : 0u);
     physical_memory_bytes = speck32_sweep_detect_physical_memory_bytes();
 
     simon32_dl_sweep_print_plan(&options,
@@ -1181,17 +1395,19 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    input_differences = (uint32_t*)malloc(selector_count * sizeof(*input_differences));
-    if (input_differences == NULL) {
-        fprintf(stderr, "Error: unable to allocate the input-difference list (%s).\n", strerror(errno));
-        return 1;
-    }
-    if (simon32_dl_sweep_enumerate_selectors(options.selector_max_weight,
-                                              input_differences,
-                                              selector_count) != selector_count) {
-        fprintf(stderr, "Error: unable to enumerate the input differences.\n");
-        free(input_differences);
-        return 1;
+    if (options.selectors_file_path == NULL) {
+        input_differences = (uint32_t*)malloc(selector_count * sizeof(*input_differences));
+        if (input_differences == NULL) {
+            fprintf(stderr, "Error: unable to allocate the input-difference list (%s).\n", strerror(errno));
+            return 1;
+        }
+        if (simon32_dl_sweep_enumerate_selectors(options.selector_max_weight,
+                                                  input_differences,
+                                                  selector_count) != selector_count) {
+            fprintf(stderr, "Error: unable to enumerate the input differences.\n");
+            free(input_differences);
+            return 1;
+        }
     }
 
     if (use_gpu_pipeline) {
@@ -1302,13 +1518,31 @@ int main(int argc, char** argv) {
                                                 sizeof(*key_count_at_min_v2));
         v2_entries = (discovery_v2_entry_t*)malloc(options.v2_top_k * sizeof(*v2_entries));
     }
+    if (use_ddt_zero) {
+        ddt_zero_survivors = (uint64_t*)malloc(options.chunk_size * zero_words_per_selector *
+                                                sizeof(*ddt_zero_survivors));
+        ddt_zero_entries = (discovery_v2_entry_t*)malloc(options.ddt_top_k * sizeof(*ddt_zero_entries));
+    }
+    if (use_ddt_v2) {
+        ddt_min_v2 = (uint8_t*)malloc(options.chunk_size * spectrum_length * sizeof(*ddt_min_v2));
+        ddt_key_count_at_min_v2 = (uint8_t*)malloc(options.chunk_size * spectrum_length *
+                                                    sizeof(*ddt_key_count_at_min_v2));
+        ddt_v2_entries = (discovery_v2_entry_t*)malloc(options.ddt_top_k * sizeof(*ddt_v2_entries));
+    }
     if ((use_zc && zero_survivors == NULL) ||
-        (use_walsh_v2 && (min_walsh_v2 == NULL || key_count_at_min_v2 == NULL || v2_entries == NULL))) {
+        (use_walsh_v2 && (min_walsh_v2 == NULL || key_count_at_min_v2 == NULL || v2_entries == NULL)) ||
+        (use_ddt_zero && (ddt_zero_survivors == NULL || ddt_zero_entries == NULL)) ||
+        (use_ddt_v2 && (ddt_min_v2 == NULL || ddt_key_count_at_min_v2 == NULL || ddt_v2_entries == NULL))) {
         fprintf(stderr, "Error: unable to allocate requested discovery buffers (%s).\n", strerror(errno));
         free(v2_entries);
         free(key_count_at_min_v2);
         free(min_walsh_v2);
         free(zero_survivors);
+        free(ddt_v2_entries);
+        free(ddt_zero_entries);
+        free(ddt_key_count_at_min_v2);
+        free(ddt_min_v2);
+        free(ddt_zero_survivors);
         free(entries);
         free(codebook);
         free(stable_m2_abs);
@@ -1334,6 +1568,11 @@ int main(int argc, char** argv) {
         free(key_count_at_min_v2);
         free(min_walsh_v2);
         free(zero_survivors);
+        free(ddt_v2_entries);
+        free(ddt_zero_entries);
+        free(ddt_key_count_at_min_v2);
+        free(ddt_min_v2);
+        free(ddt_zero_survivors);
         free(default_v2_csv_output);
         return 1;
     }
@@ -1384,6 +1623,11 @@ int main(int argc, char** argv) {
         free(key_count_at_min_v2);
         free(min_walsh_v2);
         free(zero_survivors);
+        free(ddt_v2_entries);
+        free(ddt_zero_entries);
+        free(ddt_key_count_at_min_v2);
+        free(ddt_min_v2);
+        free(ddt_zero_survivors);
         free(default_v2_csv_output);
         free(default_zc_csv_output);
         return 1;
@@ -1395,9 +1639,19 @@ int main(int argc, char** argv) {
     if (use_walsh_v2) {
         temporary_v2_csv_output = speck32_sweep_temporary_output_path(options.v2_csv_output_path);
     }
+    if (use_ddt_v2) {
+        temporary_ddt_v2_csv_output = speck32_sweep_temporary_output_path(options.ddt_v2_csv_output_path);
+    }
+    if (use_ddt_zero) {
+        temporary_ddt_zero_csv_output = speck32_sweep_temporary_output_path(options.ddt_zero_csv_output_path);
+    }
     if ((use_zc && temporary_zc_csv_output == NULL) ||
-        (use_walsh_v2 && temporary_v2_csv_output == NULL)) {
+        (use_walsh_v2 && temporary_v2_csv_output == NULL) ||
+        (use_ddt_v2 && temporary_ddt_v2_csv_output == NULL) ||
+        (use_ddt_zero && temporary_ddt_zero_csv_output == NULL)) {
             fprintf(stderr, "Error: unable to allocate temporary auxiliary output paths (%s).\n", strerror(errno));
+            free(temporary_ddt_zero_csv_output);
+            free(temporary_ddt_v2_csv_output);
             free(temporary_v2_csv_output);
             free(temporary_zc_csv_output);
             fwht_destroy_context(ctx);
@@ -1414,6 +1668,11 @@ int main(int argc, char** argv) {
             free(key_count_at_min_v2);
             free(min_walsh_v2);
             free(zero_survivors);
+            free(ddt_v2_entries);
+            free(ddt_zero_entries);
+            free(ddt_key_count_at_min_v2);
+            free(ddt_min_v2);
+            free(ddt_zero_survivors);
             free(default_v2_csv_output);
             free(default_zc_csv_output);
             return 1;
@@ -1424,12 +1683,25 @@ int main(int argc, char** argv) {
     if (use_walsh_v2) {
         v2_output = fopen(temporary_v2_csv_output, "w");
     }
-    if ((use_zc && zc_output == NULL) || (use_walsh_v2 && v2_output == NULL)) {
+    if (use_ddt_v2) {
+        ddt_v2_output = fopen(temporary_ddt_v2_csv_output, "w");
+    }
+    if (use_ddt_zero) {
+        ddt_zero_output = fopen(temporary_ddt_zero_csv_output, "w");
+    }
+    if ((use_zc && zc_output == NULL) || (use_walsh_v2 && v2_output == NULL) ||
+        (use_ddt_v2 && ddt_v2_output == NULL) || (use_ddt_zero && ddt_zero_output == NULL)) {
             fprintf(stderr, "Error: unable to open auxiliary CSV output (%s).\n", strerror(errno));
+            if (ddt_zero_output != NULL) fclose(ddt_zero_output);
+            if (ddt_v2_output != NULL) fclose(ddt_v2_output);
             if (v2_output != NULL) fclose(v2_output);
             if (zc_output != NULL) fclose(zc_output);
             remove(temporary_zc_csv_output);
             remove(temporary_v2_csv_output);
+            remove(temporary_ddt_v2_csv_output);
+            remove(temporary_ddt_zero_csv_output);
+            free(temporary_ddt_zero_csv_output);
+            free(temporary_ddt_v2_csv_output);
             free(temporary_v2_csv_output);
             free(temporary_zc_csv_output);
             fwht_destroy_context(ctx);
@@ -1446,6 +1718,11 @@ int main(int argc, char** argv) {
             free(key_count_at_min_v2);
             free(min_walsh_v2);
             free(zero_survivors);
+            free(ddt_v2_entries);
+            free(ddt_zero_entries);
+            free(ddt_key_count_at_min_v2);
+            free(ddt_min_v2);
+            free(ddt_zero_survivors);
             free(default_v2_csv_output);
             free(default_zc_csv_output);
             return 1;
@@ -1455,6 +1732,12 @@ int main(int argc, char** argv) {
     }
     if (use_walsh_v2) {
         simon32_dl_sweep_write_aux_header(v2_output, &options, true);
+    }
+    if (use_ddt_v2) {
+        simon32_dl_sweep_write_ddt_aux_header(ddt_v2_output, &options, true);
+    }
+    if (use_ddt_zero) {
+        simon32_dl_sweep_write_ddt_aux_header(ddt_zero_output, &options, false);
     }
 
     if (!use_multi_key_processing) {
@@ -1510,6 +1793,15 @@ int main(int argc, char** argv) {
                         spectrum_length);
                 }
             }
+            if (use_ddt) {
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    speck32_sweep_initialize_discovery(
+                        use_ddt_zero ? ddt_zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_ddt_v2 ? ddt_min_v2 + chunk_index * spectrum_length : NULL,
+                        use_ddt_v2 ? ddt_key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
+                        spectrum_length);
+                }
+            }
 
             for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
                 status = simon32_dl_sweep_fill_spectrum(&schedule,
@@ -1528,6 +1820,34 @@ int main(int argc, char** argv) {
                     free(spectra);
                     free(input_differences);
                     return 1;
+                }
+            }
+
+            /* DDT tracking reuses this pre-FWHT histogram in place, before the
+             * transform below overwrites spectra with the coefficient spectrum. */
+            if (use_ddt) {
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    speck32_sweep_update_discovery(
+                        use_ddt_zero ? ddt_zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_ddt_v2 ? ddt_min_v2 + chunk_index * spectrum_length : NULL,
+                        use_ddt_v2 ? ddt_key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
+                        spectra + chunk_index * spectrum_length,
+                        spectrum_length);
+                }
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    simon32_dl_sweep_collect_ddt_auxiliary(
+                        &options,
+                        input_differences[chunk_start + chunk_index],
+                        effective_key_count,
+                        use_ddt_zero ? ddt_zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_ddt_v2 ? ddt_min_v2 + chunk_index * spectrum_length : NULL,
+                        use_ddt_v2 ? ddt_key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
+                        spectrum_length,
+                        ddt_v2_entries,
+                        &ddt_v2_entry_count,
+                        ddt_zero_entries,
+                        &ddt_zero_entry_count,
+                        &ddt_total_zero_count);
                 }
             }
 
@@ -1615,6 +1935,15 @@ int main(int argc, char** argv) {
                         spectrum_length);
                 }
             }
+            if (use_ddt) {
+                for (key_index = 0u; key_index < current_chunk; ++key_index) {
+                    speck32_sweep_initialize_discovery(
+                        use_ddt_zero ? ddt_zero_survivors + key_index * zero_words_per_selector : NULL,
+                        use_ddt_v2 ? ddt_min_v2 + key_index * spectrum_length : NULL,
+                        use_ddt_v2 ? ddt_key_count_at_min_v2 + key_index * spectrum_length : NULL,
+                        spectrum_length);
+                }
+            }
             fprintf(stderr,
                     "[input-difference %zu-%zu/%zu]\n",
                     chunk_start + 1u,
@@ -1670,6 +1999,19 @@ int main(int argc, char** argv) {
                         free(spectra);
                         free(input_differences);
                         return 1;
+                    }
+                }
+
+                /* DDT tracking reuses this pre-FWHT histogram in place, before the
+                 * transform below overwrites spectra with the coefficient spectrum. */
+                if (use_ddt) {
+                    for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                        speck32_sweep_update_discovery(
+                            use_ddt_zero ? ddt_zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                            use_ddt_v2 ? ddt_min_v2 + chunk_index * spectrum_length : NULL,
+                            use_ddt_v2 ? ddt_key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
+                            spectra + chunk_index * spectrum_length,
+                            spectrum_length);
                     }
                 }
 
@@ -1758,6 +2100,25 @@ int main(int argc, char** argv) {
                         &v2_entry_count);
                 }
             }
+            if (use_ddt) {
+                size_t chunk_index;
+
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    simon32_dl_sweep_collect_ddt_auxiliary(
+                        &options,
+                        input_differences[chunk_start + chunk_index],
+                        effective_key_count,
+                        use_ddt_zero ? ddt_zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_ddt_v2 ? ddt_min_v2 + chunk_index * spectrum_length : NULL,
+                        use_ddt_v2 ? ddt_key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
+                        spectrum_length,
+                        ddt_v2_entries,
+                        &ddt_v2_entry_count,
+                        ddt_zero_entries,
+                        &ddt_zero_entry_count,
+                        &ddt_total_zero_count);
+                }
+            }
         }
     }
 
@@ -1796,11 +2157,69 @@ int main(int argc, char** argv) {
             free(key_count_at_min_v2);
             free(min_walsh_v2);
             free(zero_survivors);
+            free(ddt_v2_entries);
+            free(ddt_zero_entries);
+            free(ddt_key_count_at_min_v2);
+            free(ddt_min_v2);
+            free(ddt_zero_survivors);
             free(default_v2_csv_output);
             return 1;
         }
         free(temporary_v2_csv_output);
         free(temporary_zc_csv_output);
+    }
+
+    if (use_ddt) {
+        size_t entry_index;
+        int ddt_output_error = 0;
+
+        if (use_ddt_v2) {
+            for (entry_index = 0u; entry_index < ddt_v2_entry_count; ++entry_index) {
+                simon32_dl_sweep_write_ddt_v2_entry(ddt_v2_output, &options, ddt_v2_entries + entry_index,
+                                                    entry_index + 1u);
+            }
+        }
+        if (use_ddt_zero) {
+            for (entry_index = 0u; entry_index < ddt_zero_entry_count; ++entry_index) {
+                simon32_dl_sweep_write_ddt_zero_entry(ddt_zero_output, &options, ddt_zero_entries + entry_index,
+                                                      ddt_total_zero_count);
+            }
+        }
+        if ((use_ddt_v2 && fclose(ddt_v2_output) != 0) || (use_ddt_zero && fclose(ddt_zero_output) != 0) ||
+            (use_ddt_v2 && rename(temporary_ddt_v2_csv_output, options.ddt_v2_csv_output_path) != 0) ||
+            (use_ddt_zero && rename(temporary_ddt_zero_csv_output, options.ddt_zero_csv_output_path) != 0)) {
+            ddt_output_error = 1;
+        }
+        if (ddt_output_error) {
+            fprintf(stderr, "Error: unable to finalize DDT CSV output (%s).\n", strerror(errno));
+            if (temporary_ddt_v2_csv_output != NULL) remove(temporary_ddt_v2_csv_output);
+            if (temporary_ddt_zero_csv_output != NULL) remove(temporary_ddt_zero_csv_output);
+            free(temporary_ddt_v2_csv_output);
+            free(temporary_ddt_zero_csv_output);
+            fwht_destroy_context(ctx);
+            free(master_keys);
+            fclose(output);
+            free(entries);
+            free(codebook);
+            free(stable_m2_abs);
+            free(stable_mean_abs);
+            free(sum_squared);
+            free(spectra);
+            free(input_differences);
+            free(v2_entries);
+            free(key_count_at_min_v2);
+            free(min_walsh_v2);
+            free(zero_survivors);
+            free(ddt_v2_entries);
+            free(ddt_zero_entries);
+            free(ddt_key_count_at_min_v2);
+            free(ddt_min_v2);
+            free(ddt_zero_survivors);
+            free(default_v2_csv_output);
+            return 1;
+        }
+        free(temporary_ddt_v2_csv_output);
+        free(temporary_ddt_zero_csv_output);
     }
 
     fwht_destroy_context(ctx);
@@ -1817,6 +2236,11 @@ int main(int argc, char** argv) {
     free(key_count_at_min_v2);
     free(min_walsh_v2);
     free(zero_survivors);
+    free(ddt_v2_entries);
+    free(ddt_zero_entries);
+    free(ddt_key_count_at_min_v2);
+    free(ddt_min_v2);
+    free(ddt_zero_survivors);
     if (use_ranking) {
         printf("wrote %s\n", options.csv_output_path);
     }
@@ -1825,6 +2249,13 @@ int main(int argc, char** argv) {
     }
     if (use_walsh_v2) {
         printf("wrote %s\n", options.v2_csv_output_path);
+    }
+    if (use_ddt_v2) {
+        printf("wrote %s\n", options.ddt_v2_csv_output_path);
+    }
+    if (use_ddt_zero) {
+        printf("wrote %s (total zero DDT cells found: %" PRIu64 ")\n",
+               options.ddt_zero_csv_output_path, ddt_total_zero_count);
     }
     free(default_v2_csv_output);
     return 0;

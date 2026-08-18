@@ -42,7 +42,8 @@ typedef struct {
 
 typedef enum {
     SPECK32_SWEEP_DISCOVERY_RMS = 0,
-    SPECK32_SWEEP_DISCOVERY_STABLE = 1
+    SPECK32_SWEEP_DISCOVERY_STABLE = 1,
+    SPECK32_SWEEP_DISCOVERY_LOWER_TAIL = 2
 } speck32_sweep_discovery_mode_t;
 
 #define SPECK32_SWEEP_STABLE_SCALE 65536.0
@@ -60,11 +61,17 @@ static int speck32_sweep_parse_discovery_mode(const char* text,
         *out_mode = SPECK32_SWEEP_DISCOVERY_STABLE;
         return 1;
     }
+    if (strcmp(text, "lower-tail") == 0) {
+        *out_mode = SPECK32_SWEEP_DISCOVERY_LOWER_TAIL;
+        return 1;
+    }
     return 0;
 }
 
 static const char* speck32_sweep_discovery_mode_name(speck32_sweep_discovery_mode_t mode) {
     switch (mode) {
+        case SPECK32_SWEEP_DISCOVERY_LOWER_TAIL:
+            return "lower-tail";
         case SPECK32_SWEEP_DISCOVERY_STABLE:
             return "stable";
         case SPECK32_SWEEP_DISCOVERY_RMS:
@@ -360,6 +367,76 @@ static void SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_update_auxiliary(
                                    key_count_at_min_v2,
                                    raw_spectrum,
                                    spectrum_length);
+}
+
+/* Reads an explicit selector list (masks for linear sweeps, input
+ * differences for DL sweeps) from a text file: one 0x-prefixed hex or
+ * decimal uint32_t value per line, blank lines and '#' comment lines
+ * ignored. Returns a malloc'd array (caller frees) and *out_count, or NULL
+ * on any I/O error, malformed line, or an empty result. */
+static uint32_t* SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_read_selectors_file(const char* path, size_t* out_count) {
+    FILE* handle;
+    uint32_t* values = NULL;
+    size_t count = 0u;
+    size_t capacity = 0u;
+    char line[256];
+
+    if (path == NULL || out_count == NULL) {
+        return NULL;
+    }
+    handle = fopen(path, "r");
+    if (handle == NULL) {
+        return NULL;
+    }
+
+    while (fgets(line, sizeof(line), handle) != NULL) {
+        char* cursor = line;
+        char* end = NULL;
+        unsigned long long parsed;
+
+        while (*cursor == ' ' || *cursor == '\t') {
+            ++cursor;
+        }
+        if (*cursor == '\0' || *cursor == '\n' || *cursor == '\r' || *cursor == '#') {
+            continue;
+        }
+
+        errno = 0;
+        parsed = strtoull(cursor, &end, 0);
+        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
+            ++end;
+        }
+        if (errno != 0 || end == cursor || *end != '\0' || parsed > UINT32_MAX) {
+            fclose(handle);
+            free(values);
+            *out_count = 0u;
+            return NULL;
+        }
+
+        if (count == capacity) {
+            const size_t next_capacity = (capacity == 0u) ? 64u : capacity * 2u;
+            uint32_t* next_values = (uint32_t*)realloc(values, next_capacity * sizeof(*values));
+
+            if (next_values == NULL) {
+                fclose(handle);
+                free(values);
+                *out_count = 0u;
+                return NULL;
+            }
+            values = next_values;
+            capacity = next_capacity;
+        }
+        values[count++] = (uint32_t)parsed;
+    }
+    fclose(handle);
+
+    if (count == 0u) {
+        free(values);
+        *out_count = 0u;
+        return NULL;
+    }
+    *out_count = count;
+    return values;
 }
 
 static double speck32_sweep_bytes_to_gib(uint64_t bytes) {

@@ -11,12 +11,18 @@ typedef struct {
     const char* csv_output_path;
     const char* zc_csv_output_path;
     const char* v2_csv_output_path;
+    const char* ddt_v2_csv_output_path;
+    const char* ddt_zero_csv_output_path;
+    const char* selectors_file_path;
     size_t top_k;
     size_t v2_top_k;
+    size_t ddt_top_k;
     size_t key_count;
     unsigned int selector_max_weight;
     size_t requested_chunk_size;
     size_t chunk_size;
+    size_t tail_key_count;
+    double tail_fraction;
     fwht_backend_t backend;
     int num_threads;
     int gpu_device;
@@ -25,6 +31,9 @@ typedef struct {
     bool key_count_is_set;
     bool seed_is_set;
     bool v2_top_is_set;
+    bool ddt_top_is_set;
+    bool selector_weight_is_set;
+    bool tail_fraction_is_set;
     bool use_codebook;
     bool force;
     bool unsafe_memory;
@@ -38,7 +47,8 @@ static const char* speck32_dl_sweep_key_mode_name(const speck32_dl_sweep_options
 static void speck32_dl_sweep_print_usage(const char* program) {
     fprintf(stderr,
             "Usage: %s --rounds <n> (--key <hex64> | --num-keys <n> [--seed <u64>]) \
---csv-output <path> [options]\n"
+[--csv-output <path> | --zc-csv-output <path> | --v2-csv-output <path> | \
+--ddt-v2-csv-output <path> | --ddt-zero-csv-output <path>] [options]\n"
             "\n"
             "Options:\n"
             "  --rounds <n>          Number of Speck32 rounds (1-22).\n"
@@ -46,16 +56,24 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "  --num-keys <n>        Use n uniformly random 64-bit master keys and report RMS over keys.\n"
             "  --seed <u64>          Seed for the random master-key generator in multi-key mode.\n"
             "  --selector-weight <w> Sweep input differences of weight 1 or 1-2 (default: 1-2).\n"
+            "  --selectors-file <path> Explicit input-difference list (one hex/decimal uint32 per\n"
+            "                        line, '#' comments allowed); replaces --selector-weight enumeration.\n"
             "  --csv-output <path>   Output CSV file path.\n"
             "  --zc-csv-output <path>  Write all-key exact-zero coefficients to this CSV.\n"
             "  --v2-top <n>          Top 2-adic Walsh candidates to store (default: 256).\n"
             "  --v2-csv-output <path>  Write top 2-adic Walsh candidates to this CSV.\n"
+            "  --ddt-top <n>         Cap on retained pre-FWHT DDT candidates (default: 256).\n"
+            "  --ddt-v2-csv-output <path>  Write the top nonzero pre-FWHT DDT cells, ranked by\n"
+            "                        minimum 2-adic valuation across tested keys, to this CSV.\n"
+            "  --ddt-zero-csv-output <path>  Write up to --ddt-top pre-FWHT DDT cells that are exactly\n"
+            "                        zero for every tested key to this CSV, plus the true total count.\n"
             "  --top <n>             Top nontrivial output masks to store per fixed input difference (default: 5).\n"
             "  --chunk-size <n>      Fixed input differences to keep in memory at once. Default: auto.\n"
             "  --backend <name>      WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>         OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
             "  --gpu-device <n>      CUDA device index for --backend gpu (default: 0).\n"
-            "  --discovery-mode <m>  Key aggregation: rms or stable (default: rms).\n"
+            "  --discovery-mode <m>  Key aggregation: rms, stable, or lower-tail (default: rms).\n"
+            "  --tail-fraction <q>   Lower-tail fraction in (0, 1] (default: 0.20).\n"
             "  --codebook            Precompute one forward codebook per key and reuse it across the chunk.\n"
             "  --dry-run             Print the planned analysis and memory estimate, then exit.\n"
             "  --force               Execute after the memory warning.\n"
@@ -68,9 +86,15 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "  optional forward codebook can be reused across multiple fixed input differences before\n"
             "  moving on.\n"
             "  Stable ranks mean(abs(coefficient)) minus sample stddev.\n"
+            "  Lower-tail ranks the mean of the lowest ceil(q * num-keys) absolute coefficients.\n"
             "  The zero output mask is excluded because its differential-linear coefficient is always 1.\n"
             "  Requesting either auxiliary CSV writes both: an omitted path is derived as\n"
             "  <csv-output>_zc.csv or <csv-output>_v2_top.csv.\n"
+            "  --ddt-v2-csv-output/--ddt-zero-csv-output reuse the pre-FWHT derivative histogram\n"
+            "  already held for each (key, input difference) pair; they require --backend cpu or\n"
+            "  --backend openmp and are independent of --csv-output, --zc-csv-output, and --v2-csv-output.\n"
+            "  The zero DDT cell at output difference 0 is always excluded: for a permutation it is\n"
+            "  identically zero for every nonzero input difference, so it is never an interesting cell.\n"
             "\n"
             "Examples:\n"
             "  %s --rounds 5 --key 0x1918111009080100 --csv-output dl.csv --dry-run\n"
@@ -90,6 +114,9 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
     const uint64_t total_bytes = (uint64_t)options->chunk_size *
         ((uint64_t)spectrum_bytes + (uint64_t)accumulator_bytes) +
         (uint64_t)codebook_bytes + (uint64_t)auxiliary_bytes;
+    const bool use_ranking = options->csv_output_path != NULL;
+    const bool use_auxiliary = options->zc_csv_output_path != NULL || options->v2_csv_output_path != NULL ||
+        options->v2_top_is_set;
 
     printf("Speck32 exact differential-linear sweep\n");
     printf("  rounds: %u\n", options->rounds);
@@ -108,6 +135,9 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
         if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE) {
             printf("  aggregation: stable mean(abs(coefficient)) minus sample stddev\n");
+        } else if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL) {
+            printf("  aggregation: lower-tail mean of the weakest %zu coefficients (fraction %.6g)\n",
+                   options->tail_key_count, options->tail_fraction);
         } else if (options->key_count > 1u) {
             printf("  aggregation: RMS over keys\n");
             printf("  note: the same random key sample is reused for every input difference\n");
@@ -138,8 +168,18 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
     if (auxiliary_bytes != 0u) {
         printf("  auxiliary tracking memory: %.2f GiB\n",
                speck32_sweep_bytes_to_gib(auxiliary_bytes));
+    }
+    if (use_auxiliary) {
         printf("  zero-correlation CSV: %s\n", options->zc_csv_output_path);
         printf("  2-adic CSV: %s (top %zu)\n", options->v2_csv_output_path, options->v2_top_k);
+    }
+    if (options->ddt_v2_csv_output_path != NULL) {
+        printf("  pre-FWHT DDT 2-adic CSV: %s (top %zu)\n",
+               options->ddt_v2_csv_output_path, options->ddt_top_k);
+    }
+    if (options->ddt_zero_csv_output_path != NULL) {
+        printf("  pre-FWHT DDT zero-cell CSV: %s (up to %zu rows, plus true total count)\n",
+               options->ddt_zero_csv_output_path, options->ddt_top_k);
     }
     printf("  minimum working memory: %.2f GiB\n", speck32_sweep_bytes_to_gib(total_bytes));
     if (physical_memory_bytes != 0u) {
@@ -149,8 +189,10 @@ static void speck32_dl_sweep_print_plan(const speck32_dl_sweep_options_t* option
             printf("  feasibility: exceeds detected physical memory\n");
         }
     }
-    printf("  top results per input difference: %zu\n", options->top_k);
-    printf("  csv output: %s\n", options->csv_output_path);
+    if (use_ranking) {
+        printf("  top results per input difference: %zu\n", options->top_k);
+        printf("  csv output: %s\n", options->csv_output_path);
+    }
 }
 
 static fwht_status_t speck32_dl_sweep_fill_spectrum(const speck32_exact_key_t* schedule,
@@ -170,6 +212,9 @@ static void speck32_dl_sweep_write_csv_header(FILE* output,
     if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_RMS) {
         fputs("rounds,key_mode,key_hex,num_keys,seed_hex,fixed_input_difference_hex,fixed_input_difference_weight,rank,output_mask_hex,metric_name,metric_pow2,abs_metric_pow2\n",
               output);
+    } else if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL) {
+        fputs("rounds,key_mode,key_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,tail_fraction,tail_key_count,fixed_input_difference_hex,fixed_input_difference_weight,rank,output_mask_hex,metric_name,metric_pow2,abs_metric_pow2\n",
+              output);
     } else {
         fputs("rounds,key_mode,key_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,fixed_input_difference_hex,fixed_input_difference_weight,rank,output_mask_hex,metric_name,metric_pow2,abs_metric_pow2,mean_abs_pow2,stddev_abs_pow2\n",
               output);
@@ -188,7 +233,9 @@ static void speck32_dl_sweep_write_rows(FILE* output,
     const bool use_rms = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_RMS &&
         options->key_count_is_set && options->key_count > 1u;
     const bool use_stable = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE;
-    const char* metric_name = use_stable ? "mean_abs_minus_stddev" :
+    const bool use_lower_tail = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL;
+    const char* metric_name = use_lower_tail ? "lower_tail_mean_abs" :
+        use_stable ? "mean_abs_minus_stddev" :
         use_rms ? "rms" : "coefficient";
     char key_hex_buffer[32];
     char num_keys_buffer[32];
@@ -222,6 +269,10 @@ static void speck32_dl_sweep_write_rows(FILE* output,
                                                      options->key_count,
                                                      options->top_k,
                                                      entries);
+        } else if (use_lower_tail) {
+            speck32_sweep_collect_lower_tail_top_entries(
+                stable_mean_abs + chunk_index * options->tail_key_count * spectrum_length,
+                options->tail_key_count, spectrum_length, 1u, options->top_k, entries);
         } else {
             speck32_sweep_collect_top_entries(spectrum, spectrum_length, 1u, options->top_k, entries);
         }
@@ -237,7 +288,7 @@ static void speck32_dl_sweep_write_rows(FILE* output,
             }
 
             speck32_sweep_format_abs_power_of_two(entries[rank].value, abs_buffer, sizeof(abs_buffer));
-            if (use_rms) {
+            if (use_rms || use_lower_tail) {
                 strncpy(metric_buffer, abs_buffer, sizeof(metric_buffer));
                 metric_buffer[sizeof(metric_buffer) - 1u] = '\0';
             } else {
@@ -245,7 +296,16 @@ static void speck32_dl_sweep_write_rows(FILE* output,
                                                          metric_buffer,
                                                          sizeof(metric_buffer));
             }
-            if (use_stable) {
+            if (use_lower_tail) {
+                fprintf(output,
+                        "%u,%s,%s,%s,%s,%s,%zu,%.17g,%zu,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s\n",
+                        options->rounds, speck32_dl_sweep_key_mode_name(options), key_hex,
+                        num_keys_text, seed_hex, speck32_sweep_discovery_mode_name(options->discovery_mode),
+                        options->key_count, options->tail_fraction, options->tail_key_count,
+                        input_difference, speck32_exact_hamming_weight(input_difference),
+                        rank + 1u, entries[rank].mask, metric_name, metric_buffer, abs_buffer);
+                continue;
+            } else if (use_stable) {
                 speck32_sweep_format_abs_power_of_two(entries[rank].mean_abs,
                                                        mean_abs_buffer,
                                                        sizeof(mean_abs_buffer));
@@ -282,7 +342,9 @@ static void speck32_dl_sweep_write_rows_from_top(FILE* output,
     const bool use_rms = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_RMS &&
         options->key_count_is_set && options->key_count > 1u;
     const bool use_stable = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE;
-    const char* metric_name = use_stable ? "mean_abs_minus_stddev" :
+    const bool use_lower_tail = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL;
+    const char* metric_name = use_lower_tail ? "lower_tail_mean_abs" :
+        use_stable ? "mean_abs_minus_stddev" :
         use_rms ? "rms" : "coefficient";
     char key_hex_buffer[32];
     char num_keys_buffer[32];
@@ -319,7 +381,7 @@ static void speck32_dl_sweep_write_rows_from_top(FILE* output,
             }
 
             speck32_sweep_format_abs_power_of_two(entries[rank].value, abs_buffer, sizeof(abs_buffer));
-            if (use_rms) {
+            if (use_rms || use_lower_tail) {
                 strncpy(metric_buffer, abs_buffer, sizeof(metric_buffer));
                 metric_buffer[sizeof(metric_buffer) - 1u] = '\0';
             } else {
@@ -327,7 +389,16 @@ static void speck32_dl_sweep_write_rows_from_top(FILE* output,
                                                          metric_buffer,
                                                          sizeof(metric_buffer));
             }
-            if (use_stable) {
+            if (use_lower_tail) {
+                fprintf(output,
+                        "%u,%s,%s,%s,%s,%s,%zu,%.17g,%zu,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s\n",
+                        options->rounds, speck32_dl_sweep_key_mode_name(options), key_hex,
+                        num_keys_text, seed_hex, speck32_sweep_discovery_mode_name(options->discovery_mode),
+                        options->key_count, options->tail_fraction, options->tail_key_count,
+                        input_difference, speck32_exact_hamming_weight(input_difference),
+                        rank + 1u, entries[rank].mask, metric_name, metric_buffer, abs_buffer);
+                continue;
+            } else if (use_stable) {
                 speck32_sweep_format_abs_power_of_two(entries[rank].mean_abs,
                                                        mean_abs_buffer,
                                                        sizeof(mean_abs_buffer));
@@ -365,6 +436,9 @@ static void speck32_dl_sweep_write_aux_header(FILE* output,
               ? "rounds,key_mode,key_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,"
               : "rounds,key_mode,key_hex,num_keys,seed_hex,",
           output);
+    if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL) {
+        fputs("tail_fraction,tail_key_count,", output);
+    }
     fputs(v2
               ? "fixed_input_difference_hex,fixed_input_difference_weight,rank,output_mask_hex,min_walsh_v2,keys_above_min_v2,property\n"
               : "fixed_input_difference_hex,fixed_input_difference_weight,output_mask_hex,property\n",
@@ -394,6 +468,9 @@ static void speck32_dl_sweep_write_aux_prefix(FILE* output,
     if (options->discovery_mode != SPECK32_SWEEP_DISCOVERY_RMS) {
         fprintf(output, "%s,%zu,", speck32_sweep_discovery_mode_name(options->discovery_mode),
                 options->key_count);
+        if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL) {
+            fprintf(output, "%.17g,%zu,", options->tail_fraction, options->tail_key_count);
+        }
     }
 }
 
@@ -448,6 +525,85 @@ static void speck32_dl_sweep_collect_auxiliary(
     }
 }
 
+/* --ddt-v2-csv-output / --ddt-zero-csv-output: ranks the pre-FWHT derivative
+ * histogram itself (DDT_E(delta,gamma), the exact pair count for each output
+ * difference) rather than the post-FWHT coefficient spectrum. Reuses the same
+ * discovery_v2_entry_t/discovery_v2_insert_top machinery as the Walsh-side
+ * --v2-csv-output above, just fed the histogram before it is transformed. */
+static void speck32_dl_sweep_write_ddt_aux_header(FILE* output,
+                                                   const speck32_dl_sweep_options_t* options,
+                                                   bool v2) {
+    const bool discovery_mode = options->discovery_mode != SPECK32_SWEEP_DISCOVERY_RMS;
+
+    fputs(discovery_mode
+              ? "rounds,key_mode,key_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,"
+              : "rounds,key_mode,key_hex,num_keys,seed_hex,",
+          output);
+    if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL) {
+        fputs("tail_fraction,tail_key_count,", output);
+    }
+    fputs(v2
+              ? "fixed_input_difference_hex,fixed_input_difference_weight,rank,output_difference_hex,min_ddt_v2,keys_above_min_ddt_v2,property\n"
+              : "fixed_input_difference_hex,fixed_input_difference_weight,output_difference_hex,total_zero_ddt_cells,property\n",
+          output);
+}
+
+static void speck32_dl_sweep_write_ddt_v2_entry(FILE* output,
+                                                 const speck32_dl_sweep_options_t* options,
+                                                 const discovery_v2_entry_t* entry,
+                                                 size_t rank) {
+    speck32_dl_sweep_write_aux_prefix(output, options);
+    fprintf(output,
+            "0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%u,%u,ddt_divisible_by_2_power_all_tested_keys\n",
+            entry->fixed_mask, speck32_exact_hamming_weight(entry->fixed_mask), rank,
+            entry->free_mask, entry->min_walsh_v2, entry->keys_above_min_v2);
+}
+
+static void speck32_dl_sweep_write_ddt_zero_entry(FILE* output,
+                                                   const speck32_dl_sweep_options_t* options,
+                                                   const discovery_v2_entry_t* entry,
+                                                   uint64_t total_zero_count) {
+    speck32_dl_sweep_write_aux_prefix(output, options);
+    fprintf(output,
+            "0x%08" PRIx32 ",%u,0x%08" PRIx32 ",%" PRIu64 ",DDT_all_tested_keys_exact_zero\n",
+            entry->fixed_mask, speck32_exact_hamming_weight(entry->fixed_mask),
+            entry->free_mask, total_zero_count);
+}
+
+static void speck32_dl_sweep_collect_ddt_auxiliary(
+    const speck32_dl_sweep_options_t* options,
+    uint32_t input_difference,
+    size_t key_count,
+    const uint64_t* ddt_zero_survivors,
+    const uint8_t* ddt_min_v2,
+    const uint8_t* ddt_key_count_at_min_v2,
+    size_t spectrum_length,
+    discovery_v2_entry_t* ddt_v2_entries,
+    size_t* ddt_v2_entry_count,
+    discovery_v2_entry_t* ddt_zero_entries,
+    size_t* ddt_zero_entry_count,
+    uint64_t* ddt_total_zero_count) {
+    if (ddt_min_v2 != NULL) {
+        size_t output_difference;
+
+        for (output_difference = 1u; output_difference < spectrum_length; ++output_difference) {
+            if (ddt_min_v2[output_difference] != DISCOVERY_V2_UNSEEN) {
+                const discovery_v2_entry_t candidate = {
+                    input_difference,
+                    (uint32_t)output_difference,
+                    ddt_min_v2[output_difference],
+                    (uint8_t)(key_count - ddt_key_count_at_min_v2[output_difference])
+                };
+
+                discovery_v2_insert_top(ddt_v2_entries, ddt_v2_entry_count, options->ddt_top_k, candidate);
+            }
+        }
+    }
+    discovery_zero_collect_top(ddt_zero_survivors, spectrum_length, input_difference,
+                               ddt_zero_entries, ddt_zero_entry_count, options->ddt_top_k,
+                               ddt_total_zero_count);
+}
+
 static void speck32_dl_sweep_collect_gpu_zc(FILE* output,
                                             const speck32_dl_sweep_options_t* options,
                                             uint32_t input_difference,
@@ -490,9 +646,11 @@ static int speck32_dl_sweep_parse_options(int argc,
     memset(options, 0, sizeof(*options));
     options->top_k = 5u;
     options->v2_top_k = 256u;
+    options->ddt_top_k = 256u;
     options->selector_max_weight = 2u;
     options->backend = FWHT_BACKEND_AUTO;
     options->discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+    options->tail_fraction = 0.20;
 
     for (index = 1; index < argc; ++index) {
         const char* arg = argv[index];
@@ -547,6 +705,15 @@ static int speck32_dl_sweep_parse_options(int argc,
                 fprintf(stderr, "Error: --selector-weight expects 1 or 1-2.\n");
                 return -1;
             }
+            options->selector_weight_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--selectors-file") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --selectors-file expects a path.\n");
+                return -1;
+            }
+            options->selectors_file_path = argv[index];
             continue;
         }
         if (strcmp(arg, "--csv-output") == 0) {
@@ -581,6 +748,32 @@ static int speck32_dl_sweep_parse_options(int argc,
                 return -1;
             }
             options->v2_top_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--ddt-v2-csv-output") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --ddt-v2-csv-output expects a path.\n");
+                return -1;
+            }
+            options->ddt_v2_csv_output_path = argv[index];
+            continue;
+        }
+        if (strcmp(arg, "--ddt-zero-csv-output") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --ddt-zero-csv-output expects a path.\n");
+                return -1;
+            }
+            options->ddt_zero_csv_output_path = argv[index];
+            continue;
+        }
+        if (strcmp(arg, "--ddt-top") == 0) {
+            if (++index >= argc ||
+                !speck32_sweep_parse_unsigned_size(argv[index], &options->ddt_top_k) ||
+                options->ddt_top_k == 0u) {
+                fprintf(stderr, "Error: --ddt-top expects a positive integer.\n");
+                return -1;
+            }
+            options->ddt_top_is_set = true;
             continue;
         }
         if (strcmp(arg, "--top") == 0) {
@@ -625,9 +818,18 @@ static int speck32_dl_sweep_parse_options(int argc,
         if (strcmp(arg, "--discovery-mode") == 0) {
             if (++index >= argc ||
                 !speck32_sweep_parse_discovery_mode(argv[index], &options->discovery_mode)) {
-                fprintf(stderr, "Error: --discovery-mode expects rms or stable.\n");
+                fprintf(stderr, "Error: --discovery-mode expects rms, stable, or lower-tail.\n");
                 return -1;
             }
+            continue;
+        }
+        if (strcmp(arg, "--tail-fraction") == 0) {
+            if (++index >= argc ||
+                !speck32_sweep_parse_unit_fraction(argv[index], &options->tail_fraction)) {
+                fprintf(stderr, "Error: --tail-fraction expects a finite value in (0, 1].\n");
+                return -1;
+            }
+            options->tail_fraction_is_set = true;
             continue;
         }
         if (strcmp(arg, "--codebook") == 0) {
@@ -659,8 +861,28 @@ static int speck32_dl_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --seed is only valid together with --num-keys.\n");
         return -1;
     }
-    if (options->csv_output_path == NULL) {
-        fprintf(stderr, "Error: --csv-output is required.\n");
+    if (options->selectors_file_path != NULL && options->selector_weight_is_set) {
+        fprintf(stderr, "Error: choose exactly one of --selectors-file or --selector-weight.\n");
+        return -1;
+    }
+    if (options->csv_output_path == NULL && options->zc_csv_output_path == NULL &&
+        options->v2_csv_output_path == NULL &&
+        options->ddt_v2_csv_output_path == NULL && options->ddt_zero_csv_output_path == NULL) {
+        fprintf(stderr,
+                "Error: request ranking with --csv-output, ZC/Walsh-v2 with --zc-csv-output/--v2-csv-output, "
+                "or pre-FWHT DDT discovery with --ddt-v2-csv-output/--ddt-zero-csv-output.\n");
+        return -1;
+    }
+    if (options->ddt_top_is_set && options->ddt_v2_csv_output_path == NULL &&
+        options->ddt_zero_csv_output_path == NULL) {
+        fprintf(stderr, "Error: --ddt-top has no effect without --ddt-v2-csv-output or --ddt-zero-csv-output.\n");
+        return -1;
+    }
+    if ((options->ddt_v2_csv_output_path != NULL || options->ddt_zero_csv_output_path != NULL) &&
+        options->backend != FWHT_BACKEND_CPU && options->backend != FWHT_BACKEND_OPENMP) {
+        fprintf(stderr,
+                "Error: --ddt-v2-csv-output/--ddt-zero-csv-output require --backend cpu or --backend openmp "
+                "(the pre-FWHT histogram they reuse is not retained by the GPU sweep pipeline).\n");
         return -1;
     }
     if (!speck32_exact_rounds_supported(options->rounds)) {
@@ -675,9 +897,19 @@ static int speck32_dl_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --backend gpu requested but the GPU backend is unavailable.\n");
         return -1;
     }
-    if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE &&
+    if (options->csv_output_path != NULL && options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE &&
         (!options->key_count_is_set || options->key_count < 2u)) {
         fprintf(stderr, "Error: --discovery-mode stable requires --num-keys of at least 2.\n");
+        return -1;
+    }
+    if (options->tail_fraction_is_set &&
+        options->discovery_mode != SPECK32_SWEEP_DISCOVERY_LOWER_TAIL) {
+        fputs("Error: --tail-fraction requires --discovery-mode lower-tail.\n", stderr);
+        return -1;
+    }
+    if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL &&
+        (options->csv_output_path == NULL || !options->key_count_is_set)) {
+        fputs("Error: --discovery-mode lower-tail requires --csv-output and --num-keys.\n", stderr);
         return -1;
     }
     return 0;
@@ -724,6 +956,15 @@ int main(int argc, char** argv) {
     uint8_t* key_count_at_min_v2 = NULL;
     discovery_v2_entry_t* v2_entries = NULL;
     speck32_exact_v2_entry_t* gpu_v2_entries = NULL;
+    uint64_t* ddt_zero_survivors = NULL;
+    uint8_t* ddt_min_v2 = NULL;
+    uint8_t* ddt_key_count_at_min_v2 = NULL;
+    discovery_v2_entry_t* ddt_v2_entries = NULL;
+    discovery_v2_entry_t* ddt_zero_entries = NULL;
+    FILE* ddt_v2_output = NULL;
+    FILE* ddt_zero_output = NULL;
+    char* temporary_ddt_v2_csv_output = NULL;
+    char* temporary_ddt_zero_csv_output = NULL;
     size_t selector_count;
     size_t spectrum_length;
     size_t spectrum_bytes;
@@ -736,6 +977,9 @@ int main(int argc, char** argv) {
     size_t auxiliary_per_selector_bytes = 0u;
     size_t auxiliary_bytes = 0u;
     size_t v2_entry_count = 0u;
+    size_t ddt_v2_entry_count = 0u;
+    size_t ddt_zero_entry_count = 0u;
+    uint64_t ddt_total_zero_count = 0u;
     uint64_t physical_memory_bytes;
     uint64_t total_bytes;
     char* default_zc_csv_output = NULL;
@@ -745,9 +989,15 @@ int main(int argc, char** argv) {
     int parse_status;
     bool use_rms;
     bool use_stable;
+    bool use_lower_tail;
     bool use_multi_key_aggregation;
+    bool use_multi_key_processing;
     bool use_gpu_pipeline;
     bool use_auxiliary;
+    bool use_ranking;
+    bool use_ddt_v2;
+    bool use_ddt_zero;
+    bool use_ddt;
 
     parse_status = speck32_dl_sweep_parse_options(argc, argv, &options);
     if (parse_status > 0) {
@@ -765,10 +1015,19 @@ int main(int argc, char** argv) {
         options.seed_is_set = true;
     }
 
+    use_ranking = options.csv_output_path != NULL;
     use_auxiliary = options.zc_csv_output_path != NULL || options.v2_csv_output_path != NULL ||
         options.v2_top_is_set;
+    use_ddt_v2 = options.ddt_v2_csv_output_path != NULL;
+    use_ddt_zero = options.ddt_zero_csv_output_path != NULL;
+    use_ddt = use_ddt_v2 || use_ddt_zero;
     if (use_auxiliary) {
         if (options.zc_csv_output_path == NULL) {
+            if (options.csv_output_path == NULL) {
+                fputs("Error: --v2-csv-output/--v2-top without --zc-csv-output requires --csv-output "
+                      "to derive a default zero-correlation CSV path.\n", stderr);
+                return 1;
+            }
             default_zc_csv_output = speck32_sweep_default_derived_csv_output(options.csv_output_path,
                                                                                "_zc.csv");
             if (default_zc_csv_output == NULL) {
@@ -777,6 +1036,12 @@ int main(int argc, char** argv) {
             options.zc_csv_output_path = default_zc_csv_output;
         }
         if (options.v2_csv_output_path == NULL) {
+            if (options.csv_output_path == NULL) {
+                fputs("Error: --zc-csv-output without --v2-csv-output requires --csv-output "
+                      "to derive a default Walsh-v2 CSV path.\n", stderr);
+                free(default_zc_csv_output);
+                return 1;
+            }
             default_v2_csv_output = speck32_sweep_default_derived_csv_output(options.csv_output_path,
                                                                                "_v2_top.csv");
             if (default_v2_csv_output == NULL) {
@@ -785,15 +1050,6 @@ int main(int argc, char** argv) {
             }
             options.v2_csv_output_path = default_v2_csv_output;
         }
-        if (strcmp(options.csv_output_path, options.zc_csv_output_path) == 0 ||
-            strcmp(options.csv_output_path, options.v2_csv_output_path) == 0 ||
-            strcmp(options.zc_csv_output_path, options.v2_csv_output_path) == 0) {
-            fputs("Error: --csv-output, --zc-csv-output, and --v2-csv-output must name different files.\n",
-                  stderr);
-            free(default_v2_csv_output);
-            free(default_zc_csv_output);
-            return 1;
-        }
         if (options.key_count_is_set && options.key_count > UINT8_MAX) {
             fputs("Error: auxiliary ZC/v2 output supports at most 255 tested keys.\n", stderr);
             free(default_v2_csv_output);
@@ -801,29 +1057,92 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    if (use_ddt_v2 && options.key_count_is_set && options.key_count > UINT8_MAX) {
+        fputs("Error: DDT-v2 output supports at most 255 tested keys.\n", stderr);
+        free(default_v2_csv_output);
+        free(default_zc_csv_output);
+        return 1;
+    }
+    if ((use_ranking && use_auxiliary && strcmp(options.csv_output_path, options.zc_csv_output_path) == 0) ||
+        (use_ranking && use_auxiliary && strcmp(options.csv_output_path, options.v2_csv_output_path) == 0) ||
+        (use_auxiliary && strcmp(options.zc_csv_output_path, options.v2_csv_output_path) == 0) ||
+        (use_ranking && use_ddt_v2 && strcmp(options.csv_output_path, options.ddt_v2_csv_output_path) == 0) ||
+        (use_ranking && use_ddt_zero && strcmp(options.csv_output_path, options.ddt_zero_csv_output_path) == 0) ||
+        (use_auxiliary && use_ddt_v2 && strcmp(options.zc_csv_output_path, options.ddt_v2_csv_output_path) == 0) ||
+        (use_auxiliary && use_ddt_zero && strcmp(options.zc_csv_output_path, options.ddt_zero_csv_output_path) == 0) ||
+        (use_auxiliary && use_ddt_v2 && strcmp(options.v2_csv_output_path, options.ddt_v2_csv_output_path) == 0) ||
+        (use_auxiliary && use_ddt_zero && strcmp(options.v2_csv_output_path, options.ddt_zero_csv_output_path) == 0) ||
+        (use_ddt_v2 && use_ddt_zero && strcmp(options.ddt_v2_csv_output_path, options.ddt_zero_csv_output_path) == 0)) {
+        fputs("Error: requested CSV outputs must name different files.\n", stderr);
+        free(default_v2_csv_output);
+        free(default_zc_csv_output);
+        return 1;
+    }
 
-    selector_count = options.selector_max_weight == 1u
-        ? SPECK32_EXACT_BLOCK_BITS
-        : speck32_exact_hamming_weight_one_two_count();
+    if (options.selectors_file_path != NULL) {
+        input_differences = speck32_sweep_read_selectors_file(options.selectors_file_path, &selector_count);
+        if (input_differences == NULL) {
+            fprintf(stderr, "Error: unable to read a nonempty selector list from '%s'.\n",
+                    options.selectors_file_path);
+            free(default_v2_csv_output);
+            free(default_zc_csv_output);
+            return 1;
+        }
+    } else {
+        selector_count = options.selector_max_weight == 1u
+            ? SPECK32_EXACT_BLOCK_BITS
+            : speck32_exact_hamming_weight_one_two_count();
+    }
     spectrum_length = speck32_exact_domain_size();
     spectrum_bytes = speck32_exact_required_spectrum_bytes();
     effective_key_count = options.key_count_is_set ? options.key_count : 1u;
-    use_stable = options.discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE;
-    use_rms = options.discovery_mode == SPECK32_SWEEP_DISCOVERY_RMS && effective_key_count > 1u;
-    use_multi_key_aggregation = use_rms || use_stable;
-    accumulator_bytes = use_multi_key_aggregation ? spectrum_bytes : 0u;
+    use_stable = use_ranking && options.discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE;
+    use_lower_tail = use_ranking && options.discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL;
+    use_rms = use_ranking && options.discovery_mode == SPECK32_SWEEP_DISCOVERY_RMS && effective_key_count > 1u;
+    if (use_lower_tail) {
+        const double requested_tail = ceil(options.tail_fraction * (double)effective_key_count);
+
+        if (!isfinite(requested_tail) || requested_tail < 1.0 ||
+            requested_tail > (double)effective_key_count) {
+            fputs("Error: lower-tail key count is invalid.\n", stderr);
+            return 1;
+        }
+        options.tail_key_count = (size_t)requested_tail;
+        if (options.tail_key_count > SIZE_MAX / spectrum_length ||
+            options.tail_key_count * spectrum_length > SIZE_MAX / sizeof(float)) {
+            fputs("Error: lower-tail aggregation memory calculation overflowed.\n", stderr);
+            return 1;
+        }
+    }
+    use_multi_key_aggregation = use_rms || use_stable || use_lower_tail;
+    use_multi_key_processing = effective_key_count > 1u || use_lower_tail;
+    accumulator_bytes = use_lower_tail
+        ? options.tail_key_count * spectrum_length * sizeof(float)
+        : use_multi_key_aggregation ? spectrum_bytes : 0u;
     zero_words_per_selector = (spectrum_length + 63u) / 64u;
-    if (use_auxiliary) {
-        if (zero_words_per_selector > SIZE_MAX / sizeof(*zero_survivors) ||
-            spectrum_length > SIZE_MAX / (2u * sizeof(*min_walsh_v2)) ||
-            options.v2_top_k > SIZE_MAX / sizeof(*v2_entries)) {
+    if (use_auxiliary || use_ddt) {
+        if ((use_auxiliary && (zero_words_per_selector > SIZE_MAX / sizeof(*zero_survivors) ||
+                               spectrum_length > SIZE_MAX / (2u * sizeof(*min_walsh_v2)) ||
+                               options.v2_top_k > SIZE_MAX / sizeof(*v2_entries))) ||
+            (use_ddt_zero && zero_words_per_selector > SIZE_MAX / sizeof(*ddt_zero_survivors)) ||
+            (use_ddt_v2 && (spectrum_length > SIZE_MAX / (2u * sizeof(*ddt_min_v2)) ||
+                            options.ddt_top_k > SIZE_MAX / sizeof(*ddt_v2_entries))) ||
+            (use_ddt_zero && options.ddt_top_k > SIZE_MAX / sizeof(*ddt_zero_entries))) {
             fputs("Error: auxiliary discovery memory calculation overflowed.\n", stderr);
             free(default_v2_csv_output);
             free(default_zc_csv_output);
             return 1;
         }
-        auxiliary_per_selector_bytes = zero_words_per_selector * sizeof(*zero_survivors) +
-            2u * spectrum_length * sizeof(*min_walsh_v2);
+        if (use_auxiliary) {
+            auxiliary_per_selector_bytes += zero_words_per_selector * sizeof(*zero_survivors) +
+                2u * spectrum_length * sizeof(*min_walsh_v2);
+        }
+        if (use_ddt_zero) {
+            auxiliary_per_selector_bytes += zero_words_per_selector * sizeof(*ddt_zero_survivors);
+        }
+        if (use_ddt_v2) {
+            auxiliary_per_selector_bytes += 2u * spectrum_length * sizeof(*ddt_min_v2);
+        }
     }
     selector_bytes = spectrum_bytes + accumulator_bytes + auxiliary_per_selector_bytes;
     codebook_bytes = options.use_codebook ? speck32_exact_required_codebook_bytes() : 0u;
@@ -833,7 +1152,9 @@ int main(int argc, char** argv) {
                                                selector_bytes,
                                                codebook_bytes + (use_auxiliary
                                                                      ? options.v2_top_k * sizeof(*v2_entries)
-                                                                     : 0u),
+                                                                     : 0u) +
+                                                   (use_ddt_v2 ? options.ddt_top_k * sizeof(*ddt_v2_entries) : 0u) +
+                                                   (use_ddt_zero ? options.ddt_top_k * sizeof(*ddt_zero_entries) : 0u),
                                                SPECK32_DL_SWEEP_AUTO_CHUNK_CAP);
     if (options.requested_chunk_size == 0u &&
         (options.backend == FWHT_BACKEND_GPU ||
@@ -845,12 +1166,16 @@ int main(int argc, char** argv) {
         options.chunk_size = selector_count;
     }
 
-    auxiliary_bytes = use_auxiliary
+    auxiliary_bytes = (use_auxiliary || use_ddt)
         ? options.chunk_size * auxiliary_per_selector_bytes +
-            options.v2_top_k * sizeof(*v2_entries)
+            (use_auxiliary ? options.v2_top_k * sizeof(*v2_entries) : 0u) +
+            (use_ddt_v2 ? options.ddt_top_k * sizeof(*ddt_v2_entries) : 0u) +
+            (use_ddt_zero ? options.ddt_top_k * sizeof(*ddt_zero_entries) : 0u)
         : 0u;
     total_bytes = (uint64_t)options.chunk_size * (uint64_t)selector_bytes +
-        (uint64_t)codebook_bytes + (use_auxiliary ? options.v2_top_k * sizeof(*v2_entries) : 0u);
+        (uint64_t)codebook_bytes + (use_auxiliary ? options.v2_top_k * sizeof(*v2_entries) : 0u) +
+        (use_ddt_v2 ? options.ddt_top_k * sizeof(*ddt_v2_entries) : 0u) +
+        (use_ddt_zero ? options.ddt_top_k * sizeof(*ddt_zero_entries) : 0u);
     physical_memory_bytes = speck32_sweep_detect_physical_memory_bytes();
     use_gpu_pipeline = (options.backend == FWHT_BACKEND_GPU) ||
         (options.backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
@@ -896,30 +1221,34 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    input_differences = (uint32_t*)malloc(selector_count * sizeof(*input_differences));
-    if (input_differences == NULL) {
-        fprintf(stderr, "Error: unable to allocate the input-difference list (%s).\n", strerror(errno));
-        return 1;
-    }
-    if (speck32_dl_sweep_enumerate_selectors(options.selector_max_weight,
-                                              input_differences,
-                                              selector_count) != selector_count) {
-        fprintf(stderr, "Error: unable to enumerate the input differences.\n");
-        free(input_differences);
-        return 1;
+    if (options.selectors_file_path == NULL) {
+        input_differences = (uint32_t*)malloc(selector_count * sizeof(*input_differences));
+        if (input_differences == NULL) {
+            fprintf(stderr, "Error: unable to allocate the input-difference list (%s).\n", strerror(errno));
+            return 1;
+        }
+        if (speck32_dl_sweep_enumerate_selectors(options.selector_max_weight,
+                                                  input_differences,
+                                                  selector_count) != selector_count) {
+            fprintf(stderr, "Error: unable to enumerate the input differences.\n");
+            free(input_differences);
+            return 1;
+        }
     }
 
     if (use_gpu_pipeline) {
-        output = fopen(options.csv_output_path, "w");
+        output = use_ranking ? fopen(options.csv_output_path, "w") : tmpfile();
         if (output == NULL) {
             fprintf(stderr,
                     "Error: unable to open %s for writing (%s).\n",
-                    options.csv_output_path,
+                    use_ranking ? options.csv_output_path : "a temporary ranking placeholder",
                     strerror(errno));
             free(input_differences);
             return 1;
         }
-        speck32_dl_sweep_write_csv_header(output, &options);
+        if (use_ranking) {
+            speck32_dl_sweep_write_csv_header(output, &options);
+        }
 
         if (options.key_count_is_set) {
             size_t key_index;
@@ -998,17 +1327,28 @@ int main(int argc, char** argv) {
                     selector_count);
 
             if (use_auxiliary) {
-                status = speck32_exact_gpu_dl_sweep_chunk_aux(
-                    gpu_ctx, options.rounds, master_keys, effective_key_count,
-                    input_differences + chunk_start, current_chunk, options.use_codebook ? 1 : 0,
-                    (speck32_exact_discovery_mode_t)options.discovery_mode, options.top_k,
-                    gpu_top_entries, zero_survivors, zero_words_per_selector,
-                    options.v2_top_k, gpu_v2_entries);
+                status = use_lower_tail
+                    ? speck32_exact_gpu_dl_sweep_chunk_aux_lower_tail(
+                        gpu_ctx, options.rounds, master_keys, effective_key_count,
+                        input_differences + chunk_start, current_chunk, options.use_codebook ? 1 : 0,
+                        options.tail_key_count, options.top_k, gpu_top_entries, zero_survivors,
+                        zero_words_per_selector, options.v2_top_k, gpu_v2_entries)
+                    : speck32_exact_gpu_dl_sweep_chunk_aux(
+                        gpu_ctx, options.rounds, master_keys, effective_key_count,
+                        input_differences + chunk_start, current_chunk, options.use_codebook ? 1 : 0,
+                        (speck32_exact_discovery_mode_t)options.discovery_mode, options.top_k,
+                        gpu_top_entries, zero_survivors, zero_words_per_selector,
+                        options.v2_top_k, gpu_v2_entries);
             } else if (options.discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE) {
                 status = speck32_exact_gpu_dl_discovery_chunk_stable(
                     gpu_ctx, options.rounds, master_keys, effective_key_count,
                     input_differences + chunk_start, current_chunk, options.use_codebook ? 1 : 0,
                     options.top_k, gpu_top_entries);
+            } else if (use_lower_tail) {
+                status = speck32_exact_gpu_dl_discovery_chunk_lower_tail(
+                    gpu_ctx, options.rounds, master_keys, effective_key_count,
+                    input_differences + chunk_start, current_chunk, options.use_codebook ? 1 : 0,
+                    options.tail_key_count, options.top_k, gpu_top_entries);
             } else if (effective_key_count == 1u) {
                 const uint64_t single_key = options.key_is_set ? options.key : master_keys[0u];
 
@@ -1047,11 +1387,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
 
-            speck32_dl_sweep_write_rows_from_top(output,
-                                                 &options,
-                                                 input_differences + chunk_start,
-                                                 gpu_top_entries,
-                                                 current_chunk);
+            if (use_ranking) {
+                speck32_dl_sweep_write_rows_from_top(output,
+                                                     &options,
+                                                     input_differences + chunk_start,
+                                                     gpu_top_entries,
+                                                     current_chunk);
+            }
             if (use_auxiliary) {
                 size_t chunk_index;
                 for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
@@ -1090,7 +1432,13 @@ int main(int argc, char** argv) {
         free(master_keys);
         fclose(output);
         free(input_differences);
-        printf("wrote %s\n", options.csv_output_path);
+        if (use_ranking) {
+            printf("wrote %s\n", options.csv_output_path);
+        }
+        if (use_auxiliary) {
+            printf("wrote %s\n", options.zc_csv_output_path);
+            printf("wrote %s\n", options.v2_csv_output_path);
+        }
         return 0;
     }
 
@@ -1126,6 +1474,23 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    if (use_lower_tail) {
+        size_t lower_tail_elements;
+
+        if (options.chunk_size > SIZE_MAX / options.tail_key_count ||
+            options.chunk_size * options.tail_key_count > SIZE_MAX / spectrum_length) {
+            fputs("Error: lower-tail chunk memory calculation overflowed.\n", stderr);
+            free(sum_squared); free(spectra); free(input_differences);
+            return 1;
+        }
+        lower_tail_elements = options.chunk_size * options.tail_key_count * spectrum_length;
+        stable_mean_abs = (float*)malloc(lower_tail_elements * sizeof(*stable_mean_abs));
+        if (stable_mean_abs == NULL) {
+            fprintf(stderr, "Error: unable to allocate lower-tail discovery buffer (%s).\n", strerror(errno));
+            free(sum_squared); free(spectra); free(input_differences);
+            return 1;
+        }
+    }
 
     if (options.use_codebook) {
         codebook = (uint32_t*)malloc(codebook_bytes);
@@ -1158,30 +1523,51 @@ int main(int argc, char** argv) {
         key_count_at_min_v2 = (uint8_t*)malloc(options.chunk_size * spectrum_length *
                                                 sizeof(*key_count_at_min_v2));
         v2_entries = (discovery_v2_entry_t*)malloc(options.v2_top_k * sizeof(*v2_entries));
-        if (zero_survivors == NULL || min_walsh_v2 == NULL || key_count_at_min_v2 == NULL ||
-            v2_entries == NULL) {
-            fprintf(stderr, "Error: unable to allocate auxiliary discovery buffers (%s).\n", strerror(errno));
-            free(v2_entries); free(key_count_at_min_v2); free(min_walsh_v2); free(zero_survivors);
-            free(entries); free(codebook); free(sum_squared); free(spectra); free(input_differences);
-            free(default_v2_csv_output); free(default_zc_csv_output);
-            return 1;
-        }
+    }
+    if (use_ddt_zero) {
+        ddt_zero_survivors = (uint64_t*)malloc(options.chunk_size * zero_words_per_selector *
+                                                sizeof(*ddt_zero_survivors));
+        ddt_zero_entries = (discovery_v2_entry_t*)malloc(options.ddt_top_k * sizeof(*ddt_zero_entries));
+    }
+    if (use_ddt_v2) {
+        ddt_min_v2 = (uint8_t*)malloc(options.chunk_size * spectrum_length * sizeof(*ddt_min_v2));
+        ddt_key_count_at_min_v2 = (uint8_t*)malloc(options.chunk_size * spectrum_length *
+                                                    sizeof(*ddt_key_count_at_min_v2));
+        ddt_v2_entries = (discovery_v2_entry_t*)malloc(options.ddt_top_k * sizeof(*ddt_v2_entries));
+    }
+    if ((use_auxiliary && (zero_survivors == NULL || min_walsh_v2 == NULL || key_count_at_min_v2 == NULL ||
+                           v2_entries == NULL)) ||
+        (use_ddt_zero && (ddt_zero_survivors == NULL || ddt_zero_entries == NULL)) ||
+        (use_ddt_v2 && (ddt_min_v2 == NULL || ddt_key_count_at_min_v2 == NULL || ddt_v2_entries == NULL))) {
+        fprintf(stderr, "Error: unable to allocate requested discovery buffers (%s).\n", strerror(errno));
+        free(ddt_v2_entries); free(ddt_zero_entries); free(ddt_key_count_at_min_v2); free(ddt_min_v2);
+        free(ddt_zero_survivors);
+        free(v2_entries); free(key_count_at_min_v2); free(min_walsh_v2); free(zero_survivors);
+        free(entries); free(codebook); free(sum_squared); free(spectra); free(input_differences);
+        free(default_v2_csv_output); free(default_zc_csv_output);
+        return 1;
     }
 
-    output = fopen(options.csv_output_path, "w");
+    output = use_ranking ? fopen(options.csv_output_path, "w") : tmpfile();
     if (output == NULL) {
         fprintf(stderr,
                 "Error: unable to open %s for writing (%s).\n",
-                options.csv_output_path,
+                use_ranking ? options.csv_output_path : "a temporary ranking placeholder",
                 strerror(errno));
         free(entries);
         free(codebook);
         free(sum_squared);
         free(spectra);
         free(input_differences);
+        free(v2_entries); free(key_count_at_min_v2); free(min_walsh_v2); free(zero_survivors);
+        free(ddt_v2_entries); free(ddt_zero_entries); free(ddt_key_count_at_min_v2); free(ddt_min_v2);
+        free(ddt_zero_survivors);
+        free(default_v2_csv_output); free(default_zc_csv_output);
         return 1;
     }
-    speck32_dl_sweep_write_csv_header(output, &options);
+    if (use_ranking) {
+        speck32_dl_sweep_write_csv_header(output, &options);
+    }
 
     if (options.key_count_is_set) {
         size_t key_index;
@@ -1196,6 +1582,10 @@ int main(int argc, char** argv) {
             free(sum_squared);
             free(spectra);
             free(input_differences);
+            free(v2_entries); free(key_count_at_min_v2); free(min_walsh_v2); free(zero_survivors);
+            free(ddt_v2_entries); free(ddt_zero_entries); free(ddt_key_count_at_min_v2); free(ddt_min_v2);
+            free(ddt_zero_survivors);
+            free(default_v2_csv_output); free(default_zc_csv_output);
             return 1;
         }
 
@@ -1218,40 +1608,78 @@ int main(int argc, char** argv) {
         free(sum_squared);
         free(spectra);
         free(input_differences);
+        free(v2_entries); free(key_count_at_min_v2); free(min_walsh_v2); free(zero_survivors);
+        free(ddt_v2_entries); free(ddt_zero_entries); free(ddt_key_count_at_min_v2); free(ddt_min_v2);
+        free(ddt_zero_survivors);
+        free(default_v2_csv_output); free(default_zc_csv_output);
         return 1;
     }
 
     if (use_auxiliary) {
         temporary_zc_csv_output = speck32_sweep_temporary_output_path(options.zc_csv_output_path);
         temporary_v2_csv_output = speck32_sweep_temporary_output_path(options.v2_csv_output_path);
-        if (temporary_zc_csv_output == NULL || temporary_v2_csv_output == NULL) {
+    }
+    if (use_ddt_v2) {
+        temporary_ddt_v2_csv_output = speck32_sweep_temporary_output_path(options.ddt_v2_csv_output_path);
+    }
+    if (use_ddt_zero) {
+        temporary_ddt_zero_csv_output = speck32_sweep_temporary_output_path(options.ddt_zero_csv_output_path);
+    }
+    if ((use_auxiliary && (temporary_zc_csv_output == NULL || temporary_v2_csv_output == NULL)) ||
+        (use_ddt_v2 && temporary_ddt_v2_csv_output == NULL) ||
+        (use_ddt_zero && temporary_ddt_zero_csv_output == NULL)) {
             fprintf(stderr, "Error: unable to allocate temporary auxiliary output paths (%s).\n", strerror(errno));
+            free(temporary_ddt_zero_csv_output); free(temporary_ddt_v2_csv_output);
             free(temporary_v2_csv_output); free(temporary_zc_csv_output);
             fwht_destroy_context(ctx); free(master_keys); fclose(output); free(entries); free(codebook);
             free(sum_squared); free(spectra); free(input_differences); free(v2_entries);
             free(key_count_at_min_v2); free(min_walsh_v2); free(zero_survivors);
+            free(ddt_v2_entries); free(ddt_zero_entries); free(ddt_key_count_at_min_v2); free(ddt_min_v2);
+            free(ddt_zero_survivors);
             free(default_v2_csv_output); free(default_zc_csv_output);
             return 1;
-        }
+    }
+    if (use_auxiliary) {
         zc_output = fopen(temporary_zc_csv_output, "w");
         v2_output = fopen(temporary_v2_csv_output, "w");
-        if (zc_output == NULL || v2_output == NULL) {
+    }
+    if (use_ddt_v2) {
+        ddt_v2_output = fopen(temporary_ddt_v2_csv_output, "w");
+    }
+    if (use_ddt_zero) {
+        ddt_zero_output = fopen(temporary_ddt_zero_csv_output, "w");
+    }
+    if ((use_auxiliary && (zc_output == NULL || v2_output == NULL)) ||
+        (use_ddt_v2 && ddt_v2_output == NULL) || (use_ddt_zero && ddt_zero_output == NULL)) {
             fprintf(stderr, "Error: unable to open auxiliary CSV output (%s).\n", strerror(errno));
+            if (ddt_zero_output != NULL) fclose(ddt_zero_output);
+            if (ddt_v2_output != NULL) fclose(ddt_v2_output);
             if (v2_output != NULL) fclose(v2_output);
             if (zc_output != NULL) fclose(zc_output);
             remove(temporary_zc_csv_output); remove(temporary_v2_csv_output);
+            remove(temporary_ddt_v2_csv_output); remove(temporary_ddt_zero_csv_output);
+            free(temporary_ddt_zero_csv_output); free(temporary_ddt_v2_csv_output);
             free(temporary_v2_csv_output); free(temporary_zc_csv_output);
             fwht_destroy_context(ctx); free(master_keys); fclose(output); free(entries); free(codebook);
             free(sum_squared); free(spectra); free(input_differences); free(v2_entries);
             free(key_count_at_min_v2); free(min_walsh_v2); free(zero_survivors);
+            free(ddt_v2_entries); free(ddt_zero_entries); free(ddt_key_count_at_min_v2); free(ddt_min_v2);
+            free(ddt_zero_survivors);
             free(default_v2_csv_output); free(default_zc_csv_output);
             return 1;
-        }
+    }
+    if (use_auxiliary) {
         speck32_dl_sweep_write_aux_header(zc_output, &options, false);
         speck32_dl_sweep_write_aux_header(v2_output, &options, true);
     }
+    if (use_ddt_v2) {
+        speck32_dl_sweep_write_ddt_aux_header(ddt_v2_output, &options, true);
+    }
+    if (use_ddt_zero) {
+        speck32_dl_sweep_write_ddt_aux_header(ddt_zero_output, &options, false);
+    }
 
-    if (!use_multi_key_aggregation) {
+    if (!use_multi_key_processing) {
         const uint64_t master_key = options.key_is_set ? options.key : master_keys[0u];
 
         if (!speck32_exact_init_key_le64(&schedule, master_key, options.rounds)) {
@@ -1304,6 +1732,15 @@ int main(int argc, char** argv) {
                         spectrum_length);
                 }
             }
+            if (use_ddt) {
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    speck32_sweep_initialize_discovery(
+                        use_ddt_zero ? ddt_zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_ddt_v2 ? ddt_min_v2 + chunk_index * spectrum_length : NULL,
+                        use_ddt_v2 ? ddt_key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
+                        spectrum_length);
+                }
+            }
 
             for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
                 status = speck32_dl_sweep_fill_spectrum(&schedule,
@@ -1322,6 +1759,34 @@ int main(int argc, char** argv) {
                     free(spectra);
                     free(input_differences);
                     return 1;
+                }
+            }
+
+            /* DDT tracking reuses this pre-FWHT histogram in place, before the
+             * transform below overwrites spectra with the coefficient spectrum. */
+            if (use_ddt) {
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    speck32_sweep_update_discovery(
+                        use_ddt_zero ? ddt_zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_ddt_v2 ? ddt_min_v2 + chunk_index * spectrum_length : NULL,
+                        use_ddt_v2 ? ddt_key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
+                        spectra + chunk_index * spectrum_length,
+                        spectrum_length);
+                }
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    speck32_dl_sweep_collect_ddt_auxiliary(
+                        &options,
+                        input_differences[chunk_start + chunk_index],
+                        effective_key_count,
+                        use_ddt_zero ? ddt_zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_ddt_v2 ? ddt_min_v2 + chunk_index * spectrum_length : NULL,
+                        use_ddt_v2 ? ddt_key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
+                        spectrum_length,
+                        ddt_v2_entries,
+                        &ddt_v2_entry_count,
+                        ddt_zero_entries,
+                        &ddt_zero_entry_count,
+                        &ddt_total_zero_count);
                 }
             }
 
@@ -1353,15 +1818,17 @@ int main(int argc, char** argv) {
                 speck32_sweep_normalize_f64_contiguous(spectra, spectrum_length, current_chunk);
             }
 
-            speck32_dl_sweep_write_rows(output,
-                                        &options,
-                                        input_differences + chunk_start,
-                                        spectra,
-                                        current_chunk,
-                                        spectrum_length,
-                                        NULL,
-                                        NULL,
-                                        entries);
+            if (use_ranking) {
+                speck32_dl_sweep_write_rows(output,
+                                            &options,
+                                            input_differences + chunk_start,
+                                            spectra,
+                                            current_chunk,
+                                            spectrum_length,
+                                            NULL,
+                                            NULL,
+                                            entries);
+            }
             if (use_auxiliary) {
                 for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
                     speck32_dl_sweep_collect_auxiliary(
@@ -1390,12 +1857,28 @@ int main(int argc, char** argv) {
                 memset(stable_mean_abs, 0, current_chunk * spectrum_length * sizeof(*stable_mean_abs));
                 memset(stable_m2_abs, 0, current_chunk * spectrum_length * sizeof(*stable_m2_abs));
             }
+            if (use_lower_tail) {
+                for (key_index = 0u; key_index < current_chunk; ++key_index) {
+                    speck32_sweep_initialize_lower_tail(
+                        stable_mean_abs + key_index * options.tail_key_count * spectrum_length,
+                        options.tail_key_count, spectrum_length);
+                }
+            }
             if (use_auxiliary) {
                 for (key_index = 0u; key_index < current_chunk; ++key_index) {
                     speck32_sweep_initialize_auxiliary(
                         zero_survivors + key_index * zero_words_per_selector,
                         min_walsh_v2 + key_index * spectrum_length,
                         key_count_at_min_v2 + key_index * spectrum_length,
+                        spectrum_length);
+                }
+            }
+            if (use_ddt) {
+                for (key_index = 0u; key_index < current_chunk; ++key_index) {
+                    speck32_sweep_initialize_discovery(
+                        use_ddt_zero ? ddt_zero_survivors + key_index * zero_words_per_selector : NULL,
+                        use_ddt_v2 ? ddt_min_v2 + key_index * spectrum_length : NULL,
+                        use_ddt_v2 ? ddt_key_count_at_min_v2 + key_index * spectrum_length : NULL,
                         spectrum_length);
                 }
             }
@@ -1457,7 +1940,20 @@ int main(int argc, char** argv) {
                     }
                 }
 
-                status = (use_auxiliary || use_stable)
+                /* DDT tracking reuses this pre-FWHT histogram in place, before the
+                 * transform below overwrites spectra with the coefficient spectrum. */
+                if (use_ddt) {
+                    for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                        speck32_sweep_update_discovery(
+                            use_ddt_zero ? ddt_zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                            use_ddt_v2 ? ddt_min_v2 + chunk_index * spectrum_length : NULL,
+                            use_ddt_v2 ? ddt_key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
+                            spectra + chunk_index * spectrum_length,
+                            spectrum_length);
+                    }
+                }
+
+                status = (use_auxiliary || use_stable || use_lower_tail)
                     ? speck32_sweep_transform_chunk_f64_raw(ctx, spectra, spectrum_length, current_chunk)
                     : speck32_sweep_transform_chunk_f64(ctx, spectra, spectrum_length, current_chunk);
                 if (status != FWHT_SUCCESS) {
@@ -1496,6 +1992,10 @@ int main(int argc, char** argv) {
                                                             spectrum,
                                                             spectrum_length,
                                                             key_index + 1u);
+                    } else if (use_lower_tail) {
+                        speck32_sweep_accumulate_lower_tail(
+                            stable_mean_abs + chunk_index * options.tail_key_count * spectrum_length,
+                            options.tail_key_count, spectrum, spectrum_length);
                     }
                 }
             }
@@ -1510,15 +2010,17 @@ int main(int argc, char** argv) {
                 }
             }
 
-            speck32_dl_sweep_write_rows(output,
-                                        &options,
-                                        input_differences + chunk_start,
-                                        spectra,
-                                        current_chunk,
-                                        spectrum_length,
-                                        stable_mean_abs,
-                                        stable_m2_abs,
-                                        entries);
+            if (use_ranking) {
+                speck32_dl_sweep_write_rows(output,
+                                            &options,
+                                            input_differences + chunk_start,
+                                            spectra,
+                                            current_chunk,
+                                            spectrum_length,
+                                            stable_mean_abs,
+                                            stable_m2_abs,
+                                            entries);
+            }
             if (use_auxiliary) {
                 size_t chunk_index;
 
@@ -1534,6 +2036,25 @@ int main(int argc, char** argv) {
                         spectrum_length,
                         v2_entries,
                         &v2_entry_count);
+                }
+            }
+            if (use_ddt) {
+                size_t chunk_index;
+
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    speck32_dl_sweep_collect_ddt_auxiliary(
+                        &options,
+                        input_differences[chunk_start + chunk_index],
+                        effective_key_count,
+                        use_ddt_zero ? ddt_zero_survivors + chunk_index * zero_words_per_selector : NULL,
+                        use_ddt_v2 ? ddt_min_v2 + chunk_index * spectrum_length : NULL,
+                        use_ddt_v2 ? ddt_key_count_at_min_v2 + chunk_index * spectrum_length : NULL,
+                        spectrum_length,
+                        ddt_v2_entries,
+                        &ddt_v2_entry_count,
+                        ddt_zero_entries,
+                        &ddt_zero_entry_count,
+                        &ddt_total_zero_count);
                 }
             }
         }
@@ -1555,11 +2076,49 @@ int main(int argc, char** argv) {
             fwht_destroy_context(ctx); free(master_keys); fclose(output); free(entries); free(codebook);
             free(stable_m2_abs); free(stable_mean_abs); free(sum_squared); free(spectra);
             free(input_differences); free(v2_entries); free(key_count_at_min_v2); free(min_walsh_v2);
-            free(zero_survivors); free(default_v2_csv_output); free(default_zc_csv_output);
+            free(zero_survivors);
+            free(ddt_v2_entries); free(ddt_zero_entries); free(ddt_key_count_at_min_v2); free(ddt_min_v2);
+            free(ddt_zero_survivors);
+            free(default_v2_csv_output); free(default_zc_csv_output);
             return 1;
         }
         free(temporary_v2_csv_output);
         free(temporary_zc_csv_output);
+    }
+
+    if (use_ddt) {
+        size_t entry_index;
+
+        if (use_ddt_v2) {
+            for (entry_index = 0u; entry_index < ddt_v2_entry_count; ++entry_index) {
+                speck32_dl_sweep_write_ddt_v2_entry(ddt_v2_output, &options, ddt_v2_entries + entry_index,
+                                                    entry_index + 1u);
+            }
+        }
+        if (use_ddt_zero) {
+            for (entry_index = 0u; entry_index < ddt_zero_entry_count; ++entry_index) {
+                speck32_dl_sweep_write_ddt_zero_entry(ddt_zero_output, &options, ddt_zero_entries + entry_index,
+                                                      ddt_total_zero_count);
+            }
+        }
+        if ((use_ddt_v2 && fclose(ddt_v2_output) != 0) || (use_ddt_zero && fclose(ddt_zero_output) != 0) ||
+            (use_ddt_v2 && rename(temporary_ddt_v2_csv_output, options.ddt_v2_csv_output_path) != 0) ||
+            (use_ddt_zero && rename(temporary_ddt_zero_csv_output, options.ddt_zero_csv_output_path) != 0)) {
+            fprintf(stderr, "Error: unable to finalize DDT CSV output (%s).\n", strerror(errno));
+            if (temporary_ddt_v2_csv_output != NULL) remove(temporary_ddt_v2_csv_output);
+            if (temporary_ddt_zero_csv_output != NULL) remove(temporary_ddt_zero_csv_output);
+            free(temporary_ddt_v2_csv_output); free(temporary_ddt_zero_csv_output);
+            fwht_destroy_context(ctx); free(master_keys); fclose(output); free(entries); free(codebook);
+            free(stable_m2_abs); free(stable_mean_abs); free(sum_squared); free(spectra);
+            free(input_differences); free(v2_entries); free(key_count_at_min_v2); free(min_walsh_v2);
+            free(zero_survivors);
+            free(ddt_v2_entries); free(ddt_zero_entries); free(ddt_key_count_at_min_v2); free(ddt_min_v2);
+            free(ddt_zero_survivors);
+            free(default_v2_csv_output); free(default_zc_csv_output);
+            return 1;
+        }
+        free(temporary_ddt_v2_csv_output);
+        free(temporary_ddt_zero_csv_output);
     }
 
     fwht_destroy_context(ctx);
@@ -1576,10 +2135,24 @@ int main(int argc, char** argv) {
     free(key_count_at_min_v2);
     free(min_walsh_v2);
     free(zero_survivors);
-    printf("wrote %s\n", options.csv_output_path);
+    free(ddt_v2_entries);
+    free(ddt_zero_entries);
+    free(ddt_key_count_at_min_v2);
+    free(ddt_min_v2);
+    free(ddt_zero_survivors);
+    if (use_ranking) {
+        printf("wrote %s\n", options.csv_output_path);
+    }
     if (use_auxiliary) {
         printf("wrote %s\n", options.zc_csv_output_path);
         printf("wrote %s\n", options.v2_csv_output_path);
+    }
+    if (use_ddt_v2) {
+        printf("wrote %s\n", options.ddt_v2_csv_output_path);
+    }
+    if (use_ddt_zero) {
+        printf("wrote %s (total zero DDT cells found: %" PRIu64 ")\n",
+               options.ddt_zero_csv_output_path, ddt_total_zero_count);
     }
     free(default_v2_csv_output);
     free(default_zc_csv_output);

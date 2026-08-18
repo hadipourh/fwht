@@ -31,11 +31,21 @@ static int read_stream(FILE* stream, char* buffer, size_t buffer_size) {
 int main(void) {
     katan32_sweep_options_t options;
     char* max_abs_args[] = {"test", "--discovery-mode", "max-abs"};
+    char* lower_tail_args[] = {
+        "test", "--rounds", "100", "--start-round", "0", "--num-keys", "3",
+        "--csv-output", "test.csv", "--discovery-mode", "lower-tail", "--tail-fraction", "0.50"
+    };
     katan32_sweep_entry_t entries[2];
     discovery_v2_entry_t v2_entries[2];
     uint32_t selectors[528];
     const float stable_mean_abs[3] = {0.0f, 6553.6f, 21299.2f};
     const float stable_m2_abs[3] = {0.0f, 0.0f, 805306368.0f};
+    const double lower_tail_spectra[3][3] = {
+        {0.0, 0.25, 0.125},
+        {0.0, 0.125, 0.5},
+        {0.0, 0.75, 0.75}
+    };
+    float lower_tail[6];
     uint8_t min_walsh_v2 = DISCOVERY_V2_UNSEEN;
     uint8_t key_count_at_min_v2 = 0u;
     size_t v2_entry_count = 0u;
@@ -48,6 +58,16 @@ int main(void) {
     }
     if (katan32_sweep_parse(3, max_abs_args, KATAN32_SWEEP_LINEAR, &options) != -1) {
         fputs("max-abs discovery mode was accepted\n", stderr);
+        fclose(output);
+        return 1;
+    }
+    if (katan32_sweep_parse((int)(sizeof(lower_tail_args) / sizeof(lower_tail_args[0])),
+                            lower_tail_args,
+                            KATAN32_SWEEP_LINEAR,
+                            &options) != 0 ||
+        options.discovery_mode != SPECK32_SWEEP_DISCOVERY_LOWER_TAIL ||
+        fabs(options.tail_fraction - 0.5) > 1e-12) {
+        fputs("lower-tail discovery mode parsing mismatch\n", stderr);
         fclose(output);
         return 1;
     }
@@ -119,6 +139,17 @@ int main(void) {
         fclose(output);
         return 1;
     }
+    katan32_sweep_initialize_lower_tail(lower_tail, 2u, 3u);
+    for (size_t key_index = 0u; key_index < 3u; ++key_index) {
+        katan32_sweep_accumulate_lower_tail(lower_tail, 2u, lower_tail_spectra[key_index], 3u);
+    }
+    if (!katan32_sweep_find_lower_tail_top(lower_tail, 2u, 3u, 2u, false, entries) ||
+        entries[0].mask != UINT32_C(0x00000002) || fabs(entries[0].value - 0.3125) > 1e-6 ||
+        entries[1].mask != UINT32_C(0x00000001) || fabs(entries[1].value - 0.1875) > 1e-6) {
+        fputs("lower-tail discovery ranking mismatch\n", stderr);
+        fclose(output);
+        return 1;
+    }
     memset(&options, 0, sizeof(options));
     options.rounds = 100u;
     options.start_round = 0u;
@@ -130,7 +161,7 @@ int main(void) {
     entries[0].value = 0.25;
     entries[0].score = 0.25;
 
-    katan32_sweep_write_csv_header(output, KATAN32_SWEEP_LINEAR, false);
+    katan32_sweep_write_csv_header(output, KATAN32_SWEEP_LINEAR, false, false);
     katan32_sweep_write_entries(output,
                                  &options,
                                  KATAN32_SWEEP_LINEAR,
@@ -138,6 +169,7 @@ int main(void) {
                                  entries,
                                  1u,
                                  true,
+                                 false,
                                  false);
     if (!read_stream(output, buffer, sizeof(buffer)) ||
         !check_equal("linear CSV",
@@ -160,7 +192,7 @@ int main(void) {
     entries[0].score = 0.125;
     entries[0].mean_abs = 0.25;
     entries[0].stddev_abs = 0.125;
-    katan32_sweep_write_csv_header(output, KATAN32_SWEEP_LINEAR, true);
+    katan32_sweep_write_csv_header(output, KATAN32_SWEEP_LINEAR, true, false);
     katan32_sweep_write_entries(output,
                                  &options,
                                  KATAN32_SWEEP_LINEAR,
@@ -168,12 +200,43 @@ int main(void) {
                                  entries,
                                  1u,
                                  false,
-                                 true);
+                                 true,
+                                 false);
     if (!read_stream(output, buffer, sizeof(buffer)) ||
         !check_equal("discovery CSV",
                      buffer,
                      "rounds,start_round,key_mode,key_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,metric_name,metric_pow2,abs_metric_pow2,mean_abs_pow2,stddev_abs_pow2\n"
                      "100,0,random_keys,,5,0x123456789abcdef0,stable,5,input,0x00000003,2,1,0x00000010,mean_abs_minus_stddev,+2^(-3.0000),2^(-3.0000),2^(-2.0000),2^(-3.0000)\n")) {
+        fclose(output);
+        return 1;
+    }
+    if (freopen(NULL, "w+", output) == NULL) {
+        fclose(output);
+        return 1;
+    }
+
+    options.key_count = 3u;
+    options.seed = UINT64_C(0x0000000000001234);
+    options.tail_fraction = 0.5;
+    options.tail_key_count = 2u;
+    entries[0].mask = UINT32_C(0x00000002);
+    entries[0].value = 0.3125;
+    entries[0].score = 0.3125;
+    katan32_sweep_write_csv_header(output, KATAN32_SWEEP_LINEAR, false, true);
+    katan32_sweep_write_entries(output,
+                                 &options,
+                                 KATAN32_SWEEP_LINEAR,
+                                 UINT32_C(0x00000003),
+                                 entries,
+                                 1u,
+                                 false,
+                                 false,
+                                 true);
+    if (!read_stream(output, buffer, sizeof(buffer)) ||
+        !check_equal("lower-tail CSV",
+                     buffer,
+                     "rounds,start_round,key_mode,key_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,tail_fraction,tail_key_count,fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,metric_name,metric_pow2,abs_metric_pow2\n"
+                     "100,0,random_keys,,3,0x0000000000001234,lower-tail,3,0.5,2,input,0x00000003,2,1,0x00000002,lower_tail_mean_abs,2^(-1.6781),2^(-1.6781)\n")) {
         fclose(output);
         return 1;
     }
@@ -188,13 +251,14 @@ int main(void) {
     entries[0].mask = UINT32_C(0x00000008);
     entries[0].value = -0.5;
     entries[0].score = 0.5;
-    katan32_sweep_write_csv_header(output, KATAN32_SWEEP_DL, false);
+    katan32_sweep_write_csv_header(output, KATAN32_SWEEP_DL, false, false);
     katan32_sweep_write_entries(output,
                                  &options,
                                  KATAN32_SWEEP_DL,
                                  UINT32_C(0x00000005),
                                  entries,
                                  1u,
+                                 false,
                                  false,
                                  false);
     if (!read_stream(output, buffer, sizeof(buffer)) ||
@@ -218,12 +282,13 @@ int main(void) {
     options.has_key_count = true;
     options.has_key = false;
     options.key_count = 5u;
+    options.seed = UINT64_C(0x123456789abcdef0);
     if (freopen(NULL, "w+", output) == NULL) {
         fclose(output);
         return 1;
     }
     v2_entries[0] = (discovery_v2_entry_t){UINT32_C(0x00000003), UINT32_C(0x00000020), 5u, 3u};
-    katan32_sweep_write_aux_header(output, KATAN32_SWEEP_LINEAR, false, true);
+    katan32_sweep_write_aux_header(output, KATAN32_SWEEP_LINEAR, false, false, true);
     katan32_sweep_write_v2_entry(output,
                                   &options,
                                   KATAN32_SWEEP_LINEAR,
