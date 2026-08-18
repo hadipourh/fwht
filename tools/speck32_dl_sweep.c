@@ -91,8 +91,9 @@ static void speck32_dl_sweep_print_usage(const char* program) {
             "  Requesting either auxiliary CSV writes both: an omitted path is derived as\n"
             "  <csv-output>_zc.csv or <csv-output>_v2_top.csv.\n"
             "  --ddt-v2-csv-output/--ddt-zero-csv-output reuse the pre-FWHT derivative histogram\n"
-            "  already held for each (key, input difference) pair; they require --backend cpu or\n"
-            "  --backend openmp and are independent of --csv-output, --zc-csv-output, and --v2-csv-output.\n"
+            "  already held for each (key, input difference) pair. GPU runs retain DDT metadata on\n"
+            "  device and copy back only bounded finalists/counts; these options are independent of\n"
+            "  --csv-output, --zc-csv-output, and --v2-csv-output.\n"
             "  The zero DDT cell at output difference 0 is always excluded: for a permutation it is\n"
             "  identically zero for every nonzero input difference, so it is never an interesting cell.\n"
             "\n"
@@ -638,6 +639,47 @@ static void speck32_dl_sweep_collect_gpu_v2(const speck32_dl_sweep_options_t* op
     }
 }
 
+static void speck32_dl_sweep_collect_gpu_ddt_v2(const speck32_dl_sweep_options_t* options,
+                                                size_t key_count,
+                                                const speck32_exact_v2_entry_t* gpu_entries,
+                                                discovery_v2_entry_t* entries,
+                                                size_t* entry_count) {
+    size_t index;
+
+    for (index = 0u; index < options->ddt_top_k; ++index) {
+        if (gpu_entries[index].min_walsh_v2 != UINT8_MAX) {
+            const discovery_v2_entry_t candidate = {
+                gpu_entries[index].fixed_mask,
+                gpu_entries[index].free_mask,
+                gpu_entries[index].min_walsh_v2,
+                (uint8_t)(key_count - gpu_entries[index].key_count_at_min_v2)
+            };
+            discovery_v2_insert_top(entries, entry_count, options->ddt_top_k, candidate);
+        }
+    }
+}
+
+static void speck32_dl_sweep_collect_gpu_ddt_zero(
+    const speck32_dl_sweep_options_t* options,
+    const speck32_exact_zero_entry_t* gpu_entries,
+    size_t entry_count,
+    uint64_t total_zero_count,
+    discovery_v2_entry_t* entries,
+    size_t* retained_entry_count,
+    uint64_t* total_count) {
+    size_t index;
+
+    *total_count += total_zero_count;
+    entry_count = total_zero_count < entry_count ? (size_t)total_zero_count : entry_count;
+    for (index = 0u; index < entry_count && *retained_entry_count < options->ddt_top_k; ++index) {
+        entries[*retained_entry_count].fixed_mask = gpu_entries[index].fixed_mask;
+        entries[*retained_entry_count].free_mask = gpu_entries[index].free_mask;
+        entries[*retained_entry_count].min_walsh_v2 = 0u;
+        entries[*retained_entry_count].keys_above_min_v2 = 0u;
+        ++*retained_entry_count;
+    }
+}
+
 static int speck32_dl_sweep_parse_options(int argc,
                                           char** argv,
                                           speck32_dl_sweep_options_t* options) {
@@ -878,13 +920,6 @@ static int speck32_dl_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --ddt-top has no effect without --ddt-v2-csv-output or --ddt-zero-csv-output.\n");
         return -1;
     }
-    if ((options->ddt_v2_csv_output_path != NULL || options->ddt_zero_csv_output_path != NULL) &&
-        options->backend != FWHT_BACKEND_CPU && options->backend != FWHT_BACKEND_OPENMP) {
-        fprintf(stderr,
-                "Error: --ddt-v2-csv-output/--ddt-zero-csv-output require --backend cpu or --backend openmp "
-                "(the pre-FWHT histogram they reuse is not retained by the GPU sweep pipeline).\n");
-        return -1;
-    }
     if (!speck32_exact_rounds_supported(options->rounds)) {
         fprintf(stderr, "Error: --rounds must be in [1, 22].\n");
         return -1;
@@ -956,6 +991,9 @@ int main(int argc, char** argv) {
     uint8_t* key_count_at_min_v2 = NULL;
     discovery_v2_entry_t* v2_entries = NULL;
     speck32_exact_v2_entry_t* gpu_v2_entries = NULL;
+    speck32_exact_v2_entry_t* gpu_ddt_v2_entries = NULL;
+    speck32_exact_zero_entry_t* gpu_ddt_zero_entries = NULL;
+    uint64_t* gpu_ddt_zero_counts = NULL;
     uint64_t* ddt_zero_survivors = NULL;
     uint8_t* ddt_min_v2 = NULL;
     uint8_t* ddt_key_count_at_min_v2 = NULL;
@@ -1299,6 +1337,48 @@ int main(int argc, char** argv) {
             speck32_dl_sweep_write_aux_header(zc_output, &options, false);
             speck32_dl_sweep_write_aux_header(v2_output, &options, true);
         }
+        if (use_ddt) {
+            if (use_ddt_v2) {
+                ddt_v2_entries = (discovery_v2_entry_t*)malloc(options.ddt_top_k * sizeof(*ddt_v2_entries));
+                gpu_ddt_v2_entries = (speck32_exact_v2_entry_t*)malloc(
+                    options.ddt_top_k * sizeof(*gpu_ddt_v2_entries));
+                temporary_ddt_v2_csv_output = speck32_sweep_temporary_output_path(
+                    options.ddt_v2_csv_output_path);
+            }
+            if (use_ddt_zero) {
+                ddt_zero_entries = (discovery_v2_entry_t*)malloc(options.ddt_top_k * sizeof(*ddt_zero_entries));
+                gpu_ddt_zero_entries = (speck32_exact_zero_entry_t*)malloc(
+                    options.chunk_size * options.ddt_top_k * sizeof(*gpu_ddt_zero_entries));
+                gpu_ddt_zero_counts = (uint64_t*)malloc(options.chunk_size * sizeof(*gpu_ddt_zero_counts));
+                temporary_ddt_zero_csv_output = speck32_sweep_temporary_output_path(
+                    options.ddt_zero_csv_output_path);
+            }
+            if ((use_ddt_v2 && (ddt_v2_entries == NULL || gpu_ddt_v2_entries == NULL ||
+                                temporary_ddt_v2_csv_output == NULL ||
+                                (ddt_v2_output = fopen(temporary_ddt_v2_csv_output, "w")) == NULL)) ||
+                (use_ddt_zero && (ddt_zero_entries == NULL || gpu_ddt_zero_entries == NULL ||
+                                  gpu_ddt_zero_counts == NULL || temporary_ddt_zero_csv_output == NULL ||
+                                  (ddt_zero_output = fopen(temporary_ddt_zero_csv_output, "w")) == NULL))) {
+                fprintf(stderr, "Error: unable to create GPU DDT auxiliary output (%s).\n", strerror(errno));
+                if (ddt_zero_output != NULL) fclose(ddt_zero_output);
+                if (ddt_v2_output != NULL) fclose(ddt_v2_output);
+                if (temporary_ddt_zero_csv_output != NULL) remove(temporary_ddt_zero_csv_output);
+                if (temporary_ddt_v2_csv_output != NULL) remove(temporary_ddt_v2_csv_output);
+                free(temporary_ddt_zero_csv_output); free(temporary_ddt_v2_csv_output);
+                free(gpu_ddt_zero_counts); free(gpu_ddt_zero_entries); free(gpu_ddt_v2_entries);
+                free(ddt_zero_entries); free(ddt_v2_entries);
+                if (use_auxiliary) {
+                    fclose(zc_output); fclose(v2_output);
+                    remove(temporary_zc_csv_output); remove(temporary_v2_csv_output);
+                    free(temporary_v2_csv_output); free(temporary_zc_csv_output);
+                    free(gpu_v2_entries); free(v2_entries); free(zero_survivors);
+                }
+                free(gpu_top_entries); free(master_keys); fclose(output); free(input_differences);
+                return 1;
+            }
+            if (use_ddt_v2) speck32_dl_sweep_write_ddt_aux_header(ddt_v2_output, &options, true);
+            if (use_ddt_zero) speck32_dl_sweep_write_ddt_aux_header(ddt_zero_output, &options, false);
+        }
 
         gpu_ctx = speck32_exact_gpu_context_create(spectrum_length,
                                                    options.chunk_size,
@@ -1309,6 +1389,13 @@ int main(int argc, char** argv) {
                     "Error: unable to create the Speck32 GPU context."
                     " Check CUDA availability and device memory.\n");
             free(gpu_top_entries);
+            free(gpu_ddt_zero_counts); free(gpu_ddt_zero_entries); free(gpu_ddt_v2_entries);
+            free(ddt_zero_entries); free(ddt_v2_entries);
+            if (ddt_zero_output != NULL) fclose(ddt_zero_output);
+            if (ddt_v2_output != NULL) fclose(ddt_v2_output);
+            if (temporary_ddt_zero_csv_output != NULL) remove(temporary_ddt_zero_csv_output);
+            if (temporary_ddt_v2_csv_output != NULL) remove(temporary_ddt_v2_csv_output);
+            free(temporary_ddt_zero_csv_output); free(temporary_ddt_v2_csv_output);
             free(master_keys);
             fclose(output);
             free(input_differences);
@@ -1326,19 +1413,18 @@ int main(int argc, char** argv) {
                     chunk_start + current_chunk,
                     selector_count);
 
-            if (use_auxiliary) {
-                status = use_lower_tail
-                    ? speck32_exact_gpu_dl_sweep_chunk_aux_lower_tail(
-                        gpu_ctx, options.rounds, master_keys, effective_key_count,
-                        input_differences + chunk_start, current_chunk, options.use_codebook ? 1 : 0,
-                        options.tail_key_count, options.top_k, gpu_top_entries, zero_survivors,
-                        zero_words_per_selector, options.v2_top_k, gpu_v2_entries)
-                    : speck32_exact_gpu_dl_sweep_chunk_aux(
-                        gpu_ctx, options.rounds, master_keys, effective_key_count,
-                        input_differences + chunk_start, current_chunk, options.use_codebook ? 1 : 0,
-                        (speck32_exact_discovery_mode_t)options.discovery_mode, options.top_k,
-                        gpu_top_entries, zero_survivors, zero_words_per_selector,
-                        options.v2_top_k, gpu_v2_entries);
+            if (use_auxiliary || use_ddt) {
+                status = speck32_exact_gpu_dl_sweep_chunk_aux_ddt(
+                    gpu_ctx, options.rounds, master_keys, effective_key_count,
+                    input_differences + chunk_start, current_chunk, options.use_codebook ? 1 : 0,
+                    (speck32_exact_discovery_mode_t)options.discovery_mode,
+                    use_lower_tail ? options.tail_key_count : 0u, options.top_k, gpu_top_entries,
+                    use_auxiliary ? zero_survivors : NULL,
+                    (use_auxiliary || use_ddt_zero) ? zero_words_per_selector : 0u,
+                    use_auxiliary ? options.v2_top_k : 0u,
+                    use_auxiliary ? gpu_v2_entries : NULL,
+                    use_ddt_v2 ? 1 : 0, use_ddt_zero ? 1 : 0, options.ddt_top_k,
+                    gpu_ddt_v2_entries, gpu_ddt_zero_entries, gpu_ddt_zero_counts);
             } else if (options.discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE) {
                 status = speck32_exact_gpu_dl_discovery_chunk_stable(
                     gpu_ctx, options.rounds, master_keys, effective_key_count,
@@ -1404,6 +1490,24 @@ int main(int argc, char** argv) {
                 speck32_dl_sweep_collect_gpu_v2(
                     &options, effective_key_count, gpu_v2_entries, v2_entries, &v2_entry_count);
             }
+            if (use_ddt_v2) {
+                speck32_dl_sweep_collect_gpu_ddt_v2(
+                    &options, effective_key_count, gpu_ddt_v2_entries,
+                    ddt_v2_entries, &ddt_v2_entry_count);
+            }
+            if (use_ddt_zero) {
+                size_t chunk_index;
+                for (chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                    speck32_dl_sweep_collect_gpu_ddt_zero(
+                        &options,
+                        gpu_ddt_zero_entries + chunk_index * options.ddt_top_k,
+                        options.ddt_top_k,
+                        gpu_ddt_zero_counts[chunk_index],
+                        ddt_zero_entries,
+                        &ddt_zero_entry_count,
+                        &ddt_total_zero_count);
+                }
+            }
         }
 
         if (use_auxiliary) {
@@ -1423,8 +1527,39 @@ int main(int argc, char** argv) {
             }
             free(temporary_v2_csv_output); free(temporary_zc_csv_output);
         }
+        if (use_ddt_v2) {
+            size_t rank;
+            for (rank = 0u; rank < ddt_v2_entry_count; ++rank) {
+                speck32_dl_sweep_write_ddt_v2_entry(
+                    ddt_v2_output, &options, ddt_v2_entries + rank, rank + 1u);
+            }
+            fclose(ddt_v2_output);
+            if (rename(temporary_ddt_v2_csv_output, options.ddt_v2_csv_output_path) != 0) {
+                fprintf(stderr, "Error: unable to finalize GPU DDT-v2 CSV output (%s).\n", strerror(errno));
+                return 1;
+            }
+        }
+        if (use_ddt_zero) {
+            size_t index;
+            for (index = 0u; index < ddt_zero_entry_count; ++index) {
+                speck32_dl_sweep_write_ddt_zero_entry(
+                    ddt_zero_output, &options, ddt_zero_entries + index, ddt_total_zero_count);
+            }
+            fclose(ddt_zero_output);
+            if (rename(temporary_ddt_zero_csv_output, options.ddt_zero_csv_output_path) != 0) {
+                fprintf(stderr, "Error: unable to finalize GPU DDT-zero CSV output (%s).\n", strerror(errno));
+                return 1;
+            }
+        }
 
         speck32_exact_gpu_context_destroy(gpu_ctx);
+        free(temporary_ddt_zero_csv_output);
+        free(temporary_ddt_v2_csv_output);
+        free(gpu_ddt_zero_counts);
+        free(gpu_ddt_zero_entries);
+        free(gpu_ddt_v2_entries);
+        free(ddt_zero_entries);
+        free(ddt_v2_entries);
         free(gpu_v2_entries);
         free(v2_entries);
         free(zero_survivors);
@@ -1439,6 +1574,8 @@ int main(int argc, char** argv) {
             printf("wrote %s\n", options.zc_csv_output_path);
             printf("wrote %s\n", options.v2_csv_output_path);
         }
+        if (use_ddt_v2) printf("wrote %s\n", options.ddt_v2_csv_output_path);
+        if (use_ddt_zero) printf("wrote %s\n", options.ddt_zero_csv_output_path);
         return 0;
     }
 

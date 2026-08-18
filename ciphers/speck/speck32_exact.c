@@ -912,6 +912,28 @@ extern fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_aux(
     size_t zero_words_per_selector,
     size_t v2_top_k,
     speck32_exact_v2_entry_t* out_v2_entries);
+extern fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_aux_ddt(
+    speck32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    speck32_exact_discovery_mode_t discovery_mode,
+    size_t tail_key_count,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    speck32_exact_v2_entry_t* out_v2_entries,
+    int track_ddt_v2,
+    int track_ddt_zero,
+    size_t ddt_top_k,
+    speck32_exact_v2_entry_t* out_ddt_v2_entries,
+    speck32_exact_zero_entry_t* out_ddt_zero_entries,
+    uint64_t* out_ddt_zero_counts);
 extern size_t fwht_speck32_gpu_auxiliary_temporary_bytes(size_t selector_count,
                                                           size_t v2_top_k);
                         extern fwht_status_t fwht_speck32_gpu_linear_discovery_chunk_stable(speck32_exact_gpu_context_t* ctx,
@@ -1302,6 +1324,46 @@ fwht_status_t speck32_exact_gpu_dl_sweep_chunk_aux(
     (void)difference_count; (void)use_codebook; (void)discovery_mode; (void)top_k;
     (void)out_top_entries; (void)out_zero_survivors; (void)zero_words_per_selector;
     (void)v2_top_k; (void)out_v2_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t speck32_exact_gpu_dl_sweep_chunk_aux_ddt(
+    speck32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    speck32_exact_discovery_mode_t discovery_mode,
+    size_t tail_key_count,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    speck32_exact_v2_entry_t* out_v2_entries,
+    int track_ddt_v2,
+    int track_ddt_zero,
+    size_t ddt_top_k,
+    speck32_exact_v2_entry_t* out_ddt_v2_entries,
+    speck32_exact_zero_entry_t* out_ddt_zero_entries,
+    uint64_t* out_ddt_zero_counts) {
+#ifdef USE_CUDA
+    return fwht_speck32_gpu_dl_sweep_chunk_aux_ddt(
+        ctx, rounds, master_keys, key_count, input_differences, difference_count,
+        use_codebook, discovery_mode, tail_key_count, top_k, out_top_entries,
+        out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries,
+        track_ddt_v2, track_ddt_zero, ddt_top_k, out_ddt_v2_entries,
+        out_ddt_zero_entries, out_ddt_zero_counts);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count; (void)input_differences;
+    (void)difference_count; (void)use_codebook; (void)discovery_mode; (void)tail_key_count;
+    (void)top_k; (void)out_top_entries; (void)out_zero_survivors;
+    (void)zero_words_per_selector; (void)v2_top_k; (void)out_v2_entries;
+    (void)track_ddt_v2; (void)track_ddt_zero; (void)ddt_top_k;
+    (void)out_ddt_v2_entries; (void)out_ddt_zero_entries; (void)out_ddt_zero_counts;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif
 }

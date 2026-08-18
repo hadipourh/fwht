@@ -259,6 +259,36 @@ fwht_status_t speck32_exact_gpu_dl_sweep_chunk_aux(
     size_t v2_top_k,
     speck32_exact_v2_entry_t* out_v2_entries);
 
+typedef struct {
+    uint32_t fixed_mask;
+    uint32_t free_mask;
+    uint32_t reserved;
+} speck32_exact_zero_entry_t;
+
+/* DDT metadata is reduced on the device; only bounded candidates and counts are copied back. */
+fwht_status_t speck32_exact_gpu_dl_sweep_chunk_aux_ddt(
+    speck32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    speck32_exact_discovery_mode_t discovery_mode,
+    size_t tail_key_count,
+    size_t top_k,
+    speck32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    speck32_exact_v2_entry_t* out_v2_entries,
+    int track_ddt_v2,
+    int track_ddt_zero,
+    size_t ddt_top_k,
+    speck32_exact_v2_entry_t* out_ddt_v2_entries,
+    speck32_exact_zero_entry_t* out_ddt_zero_entries,
+    uint64_t* out_ddt_zero_counts);
+
 size_t speck32_exact_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k);
 
 fwht_status_t speck32_exact_gpu_linear_discovery_chunk_stable(speck32_exact_gpu_context_t* ctx,

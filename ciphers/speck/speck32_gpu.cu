@@ -31,6 +31,8 @@ struct SpeckGpuCandidate {
 
 typedef speck32_exact_v2_entry_t SpeckGpuV2Candidate;
 
+typedef speck32_exact_zero_entry_t SpeckGpuZeroCandidate;
+
 struct speck32_exact_gpu_context {
     size_t spectrum_length;
     size_t max_chunk_size;
@@ -75,6 +77,22 @@ struct speck32_exact_gpu_context {
     size_t d_min_walsh_v2_capacity;
     uint8_t* d_key_count_at_min_v2;
     size_t d_key_count_at_min_v2_capacity;
+
+    uint64_t* d_ddt_zero_survivors;
+    size_t d_ddt_zero_survivors_capacity;
+    uint8_t* d_ddt_min_v2;
+    size_t d_ddt_min_v2_capacity;
+    uint8_t* d_ddt_key_count_at_min_v2;
+    size_t d_ddt_key_count_at_min_v2_capacity;
+
+    SpeckGpuZeroCandidate* d_ddt_zero_stage;
+    size_t d_ddt_zero_stage_capacity;
+    SpeckGpuZeroCandidate* d_ddt_zero_per_selector;
+    size_t d_ddt_zero_per_selector_capacity;
+    SpeckGpuZeroCandidate* d_ddt_zero_entries;
+    size_t d_ddt_zero_entries_capacity;
+    uint64_t* d_ddt_zero_counts;
+    size_t d_ddt_zero_counts_capacity;
 
     SpeckGpuV2Candidate* d_v2_stage;
     size_t d_v2_stage_capacity;
@@ -662,6 +680,56 @@ __global__ void speck32_auxiliary_update_kernel(uint64_t* zero_survivors,
                     counts[value_index] = 1u;
                 } else if (floor == previous_floor) {
                     counts[value_index] = static_cast<uint8_t>(counts[value_index] + 1u);
+                }
+            }
+        }
+        index += stride;
+    }
+}
+
+__global__ void speck32_ddt_auxiliary_update_kernel(uint64_t* zero_survivors,
+                                                     size_t words_per_selector,
+                                                     uint8_t* min_ddt_v2,
+                                                     uint8_t* key_count_at_min_ddt_v2,
+                                                     const uint32_t* pair_histograms,
+                                                     uint64_t n,
+                                                     size_t batch) {
+    const size_t selector = static_cast<size_t>(blockIdx.y);
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    if (selector >= batch) {
+        return;
+    }
+
+    uint64_t* zero_words = zero_survivors != NULL
+        ? zero_survivors + selector * words_per_selector : NULL;
+    uint8_t* floors = min_ddt_v2 != NULL
+        ? min_ddt_v2 + selector * static_cast<size_t>(n) : NULL;
+    uint8_t* counts = key_count_at_min_ddt_v2 != NULL
+        ? key_count_at_min_ddt_v2 + selector * static_cast<size_t>(n) : NULL;
+    const uint32_t* pair_counts = pair_histograms + selector * static_cast<size_t>(n);
+
+    while (index < n) {
+        if (index != 0u) {
+            const uint32_t pair_count = pair_counts[static_cast<size_t>(index)];
+
+            if (pair_count != 0u) {
+                if (zero_words != NULL) {
+                    atomicAnd(reinterpret_cast<unsigned long long*>(zero_words + index / 64u),
+                              ~(UINT64_C(1) << (index & 63u)));
+                }
+                if (floors != NULL) {
+                    const uint8_t floor = static_cast<uint8_t>(__ffs(static_cast<int>(pair_count)));
+                    const size_t value_index = static_cast<size_t>(index);
+                    const uint8_t previous_floor = floors[value_index];
+
+                    if (floor < previous_floor) {
+                        floors[value_index] = floor;
+                        counts[value_index] = 1u;
+                    } else if (floor == previous_floor) {
+                        counts[value_index] = static_cast<uint8_t>(counts[value_index] + 1u);
+                    }
                 }
             }
         }
@@ -1470,6 +1538,133 @@ __global__ void speck32_v2_merge_global_kernel(const SpeckGpuV2Candidate* candid
     }
 }
 
+__device__ __forceinline__ SpeckGpuZeroCandidate speck32_zero_empty_candidate(void) {
+    SpeckGpuZeroCandidate candidate;
+
+    candidate.fixed_mask = UINT32_MAX;
+    candidate.free_mask = UINT32_MAX;
+    candidate.reserved = 0u;
+    return candidate;
+}
+
+__device__ __forceinline__ bool speck32_zero_candidate_better(
+    const SpeckGpuZeroCandidate& left,
+    const SpeckGpuZeroCandidate& right) {
+    if ((left.reserved != 0u) != (right.reserved != 0u)) {
+        return left.reserved != 0u;
+    }
+    if (left.reserved == 0u) {
+        return false;
+    }
+    if (left.fixed_mask != right.fixed_mask) {
+        return left.fixed_mask < right.fixed_mask;
+    }
+    return left.free_mask < right.free_mask;
+}
+
+__device__ __forceinline__ void speck32_zero_insert(const SpeckGpuZeroCandidate& candidate,
+                                                     SpeckGpuZeroCandidate* entries,
+                                                     unsigned int top_k) {
+    if (!speck32_zero_candidate_better(candidate, entries[top_k - 1u])) {
+        return;
+    }
+    entries[top_k - 1u] = candidate;
+    for (int index = static_cast<int>(top_k) - 1; index > 0; --index) {
+        if (!speck32_zero_candidate_better(entries[index], entries[index - 1])) {
+            break;
+        }
+        const SpeckGpuZeroCandidate saved = entries[index - 1];
+        entries[index - 1] = entries[index];
+        entries[index] = saved;
+    }
+}
+
+__global__ void speck32_zero_stage_kernel(const uint64_t* zero_survivors,
+                                          const uint32_t* fixed_masks,
+                                          uint64_t n,
+                                          size_t words_per_selector,
+                                          size_t batch,
+                                          size_t top_k,
+                                          SpeckGpuZeroCandidate* stage,
+                                          size_t stage_blocks,
+                                          uint64_t* zero_counts) {
+    __shared__ SpeckGpuZeroCandidate thread_candidates[kThreadsPerBlock];
+    __shared__ SpeckGpuZeroCandidate entries[kV2TopKMax];
+    const unsigned int count = static_cast<unsigned int>(top_k);
+    const size_t selector = static_cast<size_t>(blockIdx.y);
+    uint64_t local_count = 0u;
+
+    if (count == 0u || count > kV2TopKMax || selector >= batch) {
+        return;
+    }
+    const uint64_t* words = zero_survivors + selector * words_per_selector;
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    SpeckGpuZeroCandidate first = speck32_zero_empty_candidate();
+    while (index < n) {
+        if (index != 0u && (words[index >> 6u] & (UINT64_C(1) << (index & 63u))) != 0u) {
+            ++local_count;
+            if (first.reserved == 0u) {
+                first.fixed_mask = fixed_masks[selector];
+                first.free_mask = static_cast<uint32_t>(index);
+                first.reserved = 1u;
+            }
+        }
+        index += stride;
+    }
+    thread_candidates[threadIdx.x] = first;
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        for (unsigned int entry = 0u; entry < count; ++entry) {
+            entries[entry] = speck32_zero_empty_candidate();
+        }
+        for (unsigned int thread = 0u; thread < blockDim.x; ++thread) {
+            speck32_zero_insert(thread_candidates[thread], entries, count);
+        }
+    }
+    if (local_count != 0u) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(zero_counts + selector),
+                  static_cast<unsigned long long>(local_count));
+    }
+    __syncthreads();
+
+    const size_t out_base = (selector * stage_blocks + static_cast<size_t>(blockIdx.x)) * top_k;
+    for (unsigned int entry = threadIdx.x; entry < count; entry += blockDim.x) {
+        stage[out_base + entry] = entries[entry];
+    }
+}
+
+__global__ void speck32_zero_merge_selector_kernel(const SpeckGpuZeroCandidate* stage,
+                                                    size_t stage_blocks,
+                                                    size_t top_k,
+                                                    size_t batch,
+                                                    SpeckGpuZeroCandidate* per_selector) {
+    __shared__ SpeckGpuZeroCandidate entries[kV2TopKMax];
+    const unsigned int count = static_cast<unsigned int>(top_k);
+    const size_t selector = static_cast<size_t>(blockIdx.x);
+
+    if (count == 0u || count > kV2TopKMax || selector >= batch) {
+        return;
+    }
+    const SpeckGpuZeroCandidate* candidates = stage + selector * stage_blocks * top_k;
+    if (threadIdx.x == 0u) {
+        for (unsigned int entry = 0u; entry < count; ++entry) {
+            entries[entry] = speck32_zero_empty_candidate();
+        }
+        for (size_t index = 0u; index < stage_blocks * top_k; ++index) {
+            speck32_zero_insert(candidates[index], entries, count);
+        }
+    }
+    __syncthreads();
+
+    SpeckGpuZeroCandidate* dst = per_selector + selector * top_k;
+    for (unsigned int entry = threadIdx.x; entry < count; entry += blockDim.x) {
+        dst[entry] = entries[entry];
+    }
+}
+
+
 __global__ void speck32_dl_pinned_sum_kernel(const uint16_t* round_keys,
                                              unsigned int rounds,
                                              uint32_t input_difference,
@@ -1807,10 +2002,66 @@ static fwht_status_t speck32_prepare_auxiliary_buffers(speck32_exact_gpu_context
     return FWHT_SUCCESS;
 }
 
-static fwht_status_t speck32_reduce_v2_topk(speck32_exact_gpu_context_t* ctx,
-                                             size_t batch,
-                                             size_t top_k,
-                                             uint8_t key_count) {
+static fwht_status_t speck32_prepare_ddt_auxiliary_buffers(
+    speck32_exact_gpu_context_t* ctx,
+    size_t batch,
+    size_t zero_words_per_selector,
+    bool track_v2,
+    bool track_zero) {
+    fwht_status_t status = FWHT_SUCCESS;
+    const size_t spectrum_elements = batch * ctx->spectrum_length;
+    const unsigned int zero_grid_x = speck32_choose_grid_x(
+        ctx, static_cast<uint64_t>(zero_words_per_selector), 8u, 128u);
+    const unsigned int spectrum_grid_x = speck32_choose_grid_x(
+        ctx, static_cast<uint64_t>(ctx->spectrum_length), 8u, 128u);
+
+    if (track_zero) {
+        status = speck32_reserve_device_buffer(&ctx->d_ddt_zero_survivors,
+                                               &ctx->d_ddt_zero_survivors_capacity,
+                                               batch * zero_words_per_selector);
+    }
+    if (status == FWHT_SUCCESS && track_v2) {
+        status = speck32_reserve_device_buffer(&ctx->d_ddt_min_v2,
+                                               &ctx->d_ddt_min_v2_capacity,
+                                               spectrum_elements);
+    }
+    if (status == FWHT_SUCCESS && track_v2) {
+        status = speck32_reserve_device_buffer(&ctx->d_ddt_key_count_at_min_v2,
+                                               &ctx->d_ddt_key_count_at_min_v2_capacity,
+                                               spectrum_elements);
+    }
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    if (track_zero) {
+        speck32_auxiliary_initialize_zero_kernel<<<dim3(zero_grid_x, static_cast<unsigned int>(batch)),
+                                                         kThreadsPerBlock,
+                                                         0,
+                                                         ctx->stream>>>(ctx->d_ddt_zero_survivors,
+                                                                        zero_words_per_selector,
+                                                                        batch);
+        SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
+    if (track_v2) {
+        speck32_auxiliary_initialize_v2_kernel<<<dim3(spectrum_grid_x, static_cast<unsigned int>(batch)),
+                                                       kThreadsPerBlock,
+                                                       0,
+                                                       ctx->stream>>>(ctx->d_ddt_min_v2,
+                                                                      ctx->d_ddt_key_count_at_min_v2,
+                                                                      static_cast<uint64_t>(ctx->spectrum_length),
+                                                                      batch);
+        SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t speck32_reduce_v2_topk_from_buffers(speck32_exact_gpu_context_t* ctx,
+                                                          const uint8_t* min_values,
+                                                          const uint8_t* counts_at_min,
+                                                          size_t batch,
+                                                          size_t top_k,
+                                                          uint8_t key_count) {
     fwht_status_t status;
     const uint64_t n = static_cast<uint64_t>(ctx->spectrum_length);
     const unsigned int blocks_for_n = speck32_choose_grid_x(ctx, n, 8u, 128u);
@@ -1840,8 +2091,8 @@ static fwht_status_t speck32_reduce_v2_topk(speck32_exact_gpu_context_t* ctx,
     speck32_v2_stage_kernel<<<dim3(stage_blocks, static_cast<unsigned int>(batch)),
                               kThreadsPerBlock,
                               0,
-                              ctx->stream>>>(ctx->d_min_walsh_v2,
-                                             ctx->d_key_count_at_min_v2,
+                              ctx->stream>>>(min_values,
+                                             counts_at_min,
                                              ctx->d_fixed_values,
                                              n,
                                              batch,
@@ -1869,6 +2120,86 @@ static fwht_status_t speck32_reduce_v2_topk(speck32_exact_gpu_context_t* ctx,
     return FWHT_SUCCESS;
 }
 
+static fwht_status_t speck32_reduce_v2_topk(speck32_exact_gpu_context_t* ctx,
+                                             size_t batch,
+                                             size_t top_k,
+                                             uint8_t key_count) {
+    return speck32_reduce_v2_topk_from_buffers(ctx,
+                                               ctx->d_min_walsh_v2,
+                                               ctx->d_key_count_at_min_v2,
+                                               batch,
+                                               top_k,
+                                               key_count);
+}
+
+static fwht_status_t speck32_reduce_ddt_zero_topk(speck32_exact_gpu_context_t* ctx,
+                                                   size_t batch,
+                                                   size_t zero_words_per_selector,
+                                                   size_t top_k) {
+    fwht_status_t status;
+    const uint64_t n = static_cast<uint64_t>(ctx->spectrum_length);
+    const unsigned int blocks_for_n = speck32_choose_grid_x(ctx, n, 8u, 128u);
+    const unsigned int stage_blocks = std::min(blocks_for_n, ctx->top_stage_blocks);
+    const size_t stage_entries = batch * static_cast<size_t>(stage_blocks) * top_k;
+
+    if (top_k == 0u || top_k > kV2TopKMax) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    status = speck32_reserve_device_buffer(&ctx->d_ddt_zero_stage,
+                                           &ctx->d_ddt_zero_stage_capacity,
+                                           stage_entries);
+    if (status == FWHT_SUCCESS) {
+        status = speck32_reserve_device_buffer(&ctx->d_ddt_zero_per_selector,
+                                               &ctx->d_ddt_zero_per_selector_capacity,
+                                               batch * top_k);
+    }
+    if (status == FWHT_SUCCESS) {
+        status = speck32_reserve_device_buffer(&ctx->d_ddt_zero_entries,
+                                               &ctx->d_ddt_zero_entries_capacity,
+                                               batch * top_k);
+    }
+    if (status == FWHT_SUCCESS) {
+        status = speck32_reserve_device_buffer(&ctx->d_ddt_zero_counts,
+                                               &ctx->d_ddt_zero_counts_capacity,
+                                               batch);
+    }
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    SPECK32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_ddt_zero_counts,
+                                           0,
+                                           batch * sizeof(*ctx->d_ddt_zero_counts),
+                                           ctx->stream));
+    speck32_zero_stage_kernel<<<dim3(stage_blocks, static_cast<unsigned int>(batch)),
+                                     kThreadsPerBlock,
+                                     0,
+                                     ctx->stream>>>(ctx->d_ddt_zero_survivors,
+                                                    ctx->d_fixed_values,
+                                                    n,
+                                                    zero_words_per_selector,
+                                                    batch,
+                                                    top_k,
+                                                    ctx->d_ddt_zero_stage,
+                                                    stage_blocks,
+                                                    ctx->d_ddt_zero_counts);
+    SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+    speck32_zero_merge_selector_kernel<<<static_cast<unsigned int>(batch),
+                                              kThreadsPerBlock,
+                                              0,
+                                              ctx->stream>>>(ctx->d_ddt_zero_stage,
+                                                             stage_blocks,
+                                                             top_k,
+                                                             batch,
+                                                             ctx->d_ddt_zero_per_selector);
+    SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+    SPECK32_GPU_CUDA_CHECK(cudaMemcpyAsync(ctx->d_ddt_zero_entries,
+                                           ctx->d_ddt_zero_per_selector,
+                                           batch * top_k * sizeof(*ctx->d_ddt_zero_entries),
+                                           cudaMemcpyDeviceToDevice,
+                                           ctx->stream));
+    return FWHT_SUCCESS;
+}
+
 static fwht_status_t speck32_copy_auxiliary_to_host(speck32_exact_gpu_context_t* ctx,
                                                      size_t batch,
                                                      size_t zero_words_per_selector,
@@ -1886,6 +2217,37 @@ static fwht_status_t speck32_copy_auxiliary_to_host(speck32_exact_gpu_context_t*
                                            cudaMemcpyDeviceToHost,
                                            ctx->stream));
     SPECK32_GPU_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t speck32_copy_ddt_auxiliary_to_host(
+    speck32_exact_gpu_context_t* ctx,
+    size_t batch,
+    size_t ddt_top_k,
+    bool copy_v2,
+    speck32_exact_v2_entry_t* out_v2_entries,
+    bool copy_zero,
+    speck32_exact_zero_entry_t* out_zero_entries,
+    uint64_t* out_zero_counts) {
+    if (copy_v2) {
+        SPECK32_GPU_CUDA_CHECK(cudaMemcpyAsync(out_v2_entries,
+                                               ctx->d_v2_entries,
+                                               ddt_top_k * sizeof(*out_v2_entries),
+                                               cudaMemcpyDeviceToHost,
+                                               ctx->stream));
+    }
+    if (copy_zero) {
+        SPECK32_GPU_CUDA_CHECK(cudaMemcpyAsync(out_zero_entries,
+                                               ctx->d_ddt_zero_entries,
+                                               batch * ddt_top_k * sizeof(SpeckGpuZeroCandidate),
+                                               cudaMemcpyDeviceToHost,
+                                               ctx->stream));
+        SPECK32_GPU_CUDA_CHECK(cudaMemcpyAsync(out_zero_counts,
+                                               ctx->d_ddt_zero_counts,
+                                               batch * sizeof(*out_zero_counts),
+                                               cudaMemcpyDeviceToHost,
+                                               ctx->stream));
+    }
     return FWHT_SUCCESS;
 }
 
@@ -2512,6 +2874,27 @@ void fwht_speck32_gpu_context_destroy(speck32_exact_gpu_context_t* ctx) {
     }
     if (ctx->d_key_count_at_min_v2 != NULL) {
         cudaFree(ctx->d_key_count_at_min_v2);
+    }
+    if (ctx->d_ddt_zero_survivors != NULL) {
+        cudaFree(ctx->d_ddt_zero_survivors);
+    }
+    if (ctx->d_ddt_min_v2 != NULL) {
+        cudaFree(ctx->d_ddt_min_v2);
+    }
+    if (ctx->d_ddt_key_count_at_min_v2 != NULL) {
+        cudaFree(ctx->d_ddt_key_count_at_min_v2);
+    }
+    if (ctx->d_ddt_zero_stage != NULL) {
+        cudaFree(ctx->d_ddt_zero_stage);
+    }
+    if (ctx->d_ddt_zero_per_selector != NULL) {
+        cudaFree(ctx->d_ddt_zero_per_selector);
+    }
+    if (ctx->d_ddt_zero_entries != NULL) {
+        cudaFree(ctx->d_ddt_zero_entries);
+    }
+    if (ctx->d_ddt_zero_counts != NULL) {
+        cudaFree(ctx->d_ddt_zero_counts);
     }
     if (ctx->d_v2_stage != NULL) {
         cudaFree(ctx->d_v2_stage);
@@ -3160,11 +3543,18 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
                                                       uint64_t* out_zero_survivors,
                                                       size_t zero_words_per_selector,
                                                       size_t v2_top_k,
-                                                      speck32_exact_v2_entry_t* out_v2_entries) {
+                                                      speck32_exact_v2_entry_t* out_v2_entries,
+                                                      bool use_ddt_v2,
+                                                      bool use_ddt_zero,
+                                                      size_t ddt_top_k,
+                                                      speck32_exact_v2_entry_t* out_ddt_v2_entries,
+                                                      speck32_exact_zero_entry_t* out_ddt_zero_entries,
+                                                      uint64_t* out_ddt_zero_counts) {
     fwht_status_t status;
     const bool use_rms = discovery_mode == kSpeckDiscoveryRms && key_count > 1u;
     const bool use_stable = discovery_mode == kSpeckDiscoveryStable;
     const bool use_lower_tail = discovery_mode == kSpeckDiscoveryLowerTail;
+    const bool use_ddt = use_ddt_v2 || use_ddt_zero;
     const uint64_t n = static_cast<uint64_t>(ctx->spectrum_length);
     const unsigned int grid_x = speck32_choose_grid_x(ctx, n, 32u, 512u);
 
@@ -3178,6 +3568,13 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
         (key_count > UINT8_MAX || out_zero_survivors == NULL || out_v2_entries == NULL ||
          zero_words_per_selector != (ctx->spectrum_length + 63u) / 64u ||
          v2_top_k == 0u || v2_top_k > kV2TopKMax)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (use_ddt &&
+        (key_count > UINT8_MAX || ddt_top_k == 0u || ddt_top_k > kV2TopKMax ||
+         (use_ddt_v2 && out_ddt_v2_entries == NULL) ||
+         (use_ddt_zero && (out_ddt_zero_entries == NULL || out_ddt_zero_counts == NULL ||
+                           zero_words_per_selector != (ctx->spectrum_length + 63u) / 64u)))) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if ((use_stable && key_count < 2u) ||
@@ -3231,6 +3628,16 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
 
     if (use_auxiliary) {
         status = speck32_prepare_auxiliary_buffers(ctx, difference_count, zero_words_per_selector);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+    if (use_ddt) {
+        status = speck32_prepare_ddt_auxiliary_buffers(ctx,
+                                                       difference_count,
+                                                       zero_words_per_selector,
+                                                       use_ddt_v2,
+                                                       use_ddt_zero);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -3338,6 +3745,21 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
 
         SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
 
+        if (use_ddt) {
+            speck32_ddt_auxiliary_update_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                       kThreadsPerBlock,
+                                                       0,
+                                                       ctx->stream>>>(
+                use_ddt_zero ? ctx->d_ddt_zero_survivors : NULL,
+                zero_words_per_selector,
+                use_ddt_v2 ? ctx->d_ddt_min_v2 : NULL,
+                use_ddt_v2 ? ctx->d_ddt_key_count_at_min_v2 : NULL,
+                ctx->d_dl_pair_counts,
+                n,
+                difference_count);
+            SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
+        }
+
         speck32_dl_expand_pair_counts_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
                                                 kThreadsPerBlock,
                                                 0,
@@ -3432,6 +3854,39 @@ static fwht_status_t speck32_gpu_dl_sweep_chunk_mode(speck32_exact_gpu_context_t
                                                                                 n, difference_count, tail_key_count);
         SPECK32_GPU_CUDA_CHECK(cudaGetLastError());
     }
+    if (use_ddt_v2) {
+        status = speck32_reduce_v2_topk_from_buffers(ctx,
+                                                      ctx->d_ddt_min_v2,
+                                                      ctx->d_ddt_key_count_at_min_v2,
+                                                      difference_count,
+                                                      ddt_top_k,
+                                                      static_cast<uint8_t>(key_count));
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+    if (use_ddt_zero) {
+        status = speck32_reduce_ddt_zero_topk(ctx,
+                                               difference_count,
+                                               zero_words_per_selector,
+                                               ddt_top_k);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+    if (use_ddt) {
+        status = speck32_copy_ddt_auxiliary_to_host(ctx,
+                                                     difference_count,
+                                                     ddt_top_k,
+                                                     use_ddt_v2,
+                                                     out_ddt_v2_entries,
+                                                     use_ddt_zero,
+                                                     out_ddt_zero_entries,
+                                                     out_ddt_zero_counts);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
     if (use_auxiliary) {
         status = speck32_reduce_v2_topk(ctx, difference_count, v2_top_k, static_cast<uint8_t>(key_count));
         if (status != FWHT_SUCCESS) {
@@ -3503,7 +3958,8 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_topk(speck32_exact_gpu_context_t* 
                                             use_codebook, top_k, out_top_entries,
                                             kSpeckDiscoveryRms,
                                             0u,
-                                            false, NULL, 0u, 0u, NULL);
+                                            false, NULL, 0u, 0u, NULL,
+                                            false, false, 0u, NULL, NULL, NULL);
 }
 
 fwht_status_t fwht_speck32_gpu_boomerang_linear_sweep_chunk_topk(
@@ -3523,7 +3979,8 @@ fwht_status_t fwht_speck32_gpu_boomerang_linear_sweep_chunk_topk(
         pair_count, use_codebook, top_k, out_top_entries,
         static_cast<SpeckDiscoveryMode>(discovery_mode),
         0u,
-        false, NULL, 0u, 0u, NULL);
+        false, NULL, 0u, 0u, NULL,
+        false, false, 0u, NULL, NULL, NULL);
 }
 
 fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_aux(
@@ -3568,8 +4025,40 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_aux(
         ctx, rounds, master_keys, key_count, input_differences, NULL, difference_count,
         use_codebook, top_k, out_top_entries, static_cast<SpeckDiscoveryMode>(discovery_mode),
         0u,
-        true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
+        true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries,
+        false, false, 0u, NULL, NULL, NULL);
 }
+
+    fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_aux_ddt(
+        speck32_exact_gpu_context_t* ctx,
+        unsigned int rounds,
+        const uint64_t* master_keys,
+        size_t key_count,
+        const uint32_t* input_differences,
+        size_t difference_count,
+        int use_codebook,
+        speck32_exact_discovery_mode_t discovery_mode,
+        size_t tail_key_count,
+        size_t top_k,
+        speck32_exact_top_entry_t* out_top_entries,
+        uint64_t* out_zero_survivors,
+        size_t zero_words_per_selector,
+        size_t v2_top_k,
+        speck32_exact_v2_entry_t* out_v2_entries,
+        int track_ddt_v2,
+        int track_ddt_zero,
+        size_t ddt_top_k,
+        speck32_exact_v2_entry_t* out_ddt_v2_entries,
+        speck32_exact_zero_entry_t* out_ddt_zero_entries,
+        uint64_t* out_ddt_zero_counts) {
+        return speck32_gpu_dl_sweep_chunk_mode(
+        ctx, rounds, master_keys, key_count, input_differences, NULL, difference_count,
+        use_codebook, top_k, out_top_entries, static_cast<SpeckDiscoveryMode>(discovery_mode),
+        tail_key_count, out_zero_survivors != NULL || out_v2_entries != NULL,
+        out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries,
+        track_ddt_v2 != 0, track_ddt_zero != 0, ddt_top_k,
+        out_ddt_v2_entries, out_ddt_zero_entries, out_ddt_zero_counts);
+    }
 
 fwht_status_t fwht_speck32_gpu_linear_sweep_chunk_aux_lower_tail(
     speck32_exact_gpu_context_t* ctx, unsigned int rounds, const uint64_t* master_keys,
@@ -3592,7 +4081,8 @@ fwht_status_t fwht_speck32_gpu_dl_sweep_chunk_aux_lower_tail(
     return speck32_gpu_dl_sweep_chunk_mode(
         ctx, rounds, master_keys, key_count, input_differences, NULL, difference_count,
         use_codebook, top_k, out_top_entries, kSpeckDiscoveryLowerTail, tail_key_count,
-        true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
+        true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries,
+        false, false, 0u, NULL, NULL, NULL);
 }
 
 fwht_status_t fwht_speck32_gpu_linear_discovery_chunk_stable(speck32_exact_gpu_context_t* ctx,
@@ -3627,7 +4117,8 @@ fwht_status_t fwht_speck32_gpu_dl_discovery_chunk_stable(speck32_exact_gpu_conte
                                             use_codebook, top_k, out_top_entries,
                                             kSpeckDiscoveryStable,
                                             0u,
-                                            false, NULL, 0u, 0u, NULL);
+                                            false, NULL, 0u, 0u, NULL,
+                                            false, false, 0u, NULL, NULL, NULL);
 }
 
 fwht_status_t fwht_speck32_gpu_linear_discovery_chunk_lower_tail(
@@ -3662,7 +4153,8 @@ fwht_status_t fwht_speck32_gpu_dl_discovery_chunk_lower_tail(
     return speck32_gpu_dl_sweep_chunk_mode(
         ctx, rounds, master_keys, key_count, input_differences, NULL, difference_count,
         use_codebook, top_k, out_top_entries, kSpeckDiscoveryLowerTail, tail_key_count,
-        false, NULL, 0u, 0u, NULL);
+        false, NULL, 0u, 0u, NULL,
+        false, false, 0u, NULL, NULL, NULL);
 }
 
 size_t fwht_speck32_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {

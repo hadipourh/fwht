@@ -118,6 +118,14 @@ int main(void) {
         fclose(output);
         return 1;
     }
+    if (speck32_exact_gpu_dl_sweep_chunk_aux_ddt(
+            NULL, 1u, NULL, 0u, NULL, 0u, 0, SPECK32_EXACT_DISCOVERY_RMS,
+            0u, 0u, NULL, NULL, 0u, 0u, NULL, 0, 0, 0u, NULL, NULL, NULL) !=
+        FWHT_ERROR_BACKEND_UNAVAILABLE) {
+        fputs("no-CUDA GPU DDT auxiliary wrapper did not report backend unavailability\n", stderr);
+        fclose(output);
+        return 1;
+    }
 #endif
 
     derived_output = speck32_sweep_default_derived_csv_output("linear.csv", "_zc.csv");
