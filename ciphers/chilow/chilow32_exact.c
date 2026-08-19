@@ -857,6 +857,36 @@ fwht_status_t chilow32_exact_gpu_ddt_state_finalize(chilow32_gpu_ddt_state_t* st
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 }
 
+chilow32_gpu_linear_state_t* chilow32_exact_gpu_linear_state_create(
+    size_t selector_count, int fixed_input_side, int use_codebook, int track_rms,
+    int track_zero, int track_v2, const chilow32_exact_context_t* inverse_context,
+    int gpu_device) {
+    (void)selector_count; (void)fixed_input_side; (void)use_codebook; (void)track_rms;
+    (void)track_zero; (void)track_v2; (void)inverse_context; (void)gpu_device;
+    return NULL;
+}
+
+void chilow32_exact_gpu_linear_state_destroy(chilow32_gpu_linear_state_t* state) {
+    (void)state;
+}
+
+fwht_status_t chilow32_exact_gpu_linear_state_update(chilow32_gpu_linear_state_t* state,
+                                                      const chilow32_exact_key_t* schedule,
+                                                      uint32_t selector,
+                                                      size_t local_index,
+                                                      int gpu_device) {
+    (void)state; (void)schedule; (void)selector; (void)local_index; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t chilow32_exact_gpu_linear_state_finalize(
+    chilow32_gpu_linear_state_t* state, size_t key_count, double* out_rms_spectra,
+    uint64_t* out_zero_survivors, uint8_t* out_min_v2, uint8_t* out_key_count_at_min_v2) {
+    (void)state; (void)key_count; (void)out_rms_spectra; (void)out_zero_survivors;
+    (void)out_min_v2; (void)out_key_count_at_min_v2;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
 fwht_status_t chilow32_exact_gpu_dl_input_spectrum_from_output_difference(
     const chilow32_exact_context_t* inverse_context,
     const chilow32_exact_key_t* schedule,

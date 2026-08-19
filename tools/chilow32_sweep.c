@@ -795,6 +795,7 @@ int main(int argc, char** argv) {
     bool need_ddt_v2;
     bool need_ddt_zero;
     bool need_ddt;
+    bool use_gpu_linear_accumulator;
     double* spectra = NULL;
     double* sum_squared = NULL;
     float* stable_mean_abs = NULL;
@@ -814,6 +815,7 @@ int main(int argc, char** argv) {
     size_t ddt_zero_entry_count = 0u;
     uint64_t ddt_total_zero_count = 0u;
     chilow32_gpu_ddt_state_t* gpu_ddt_state = NULL;
+    chilow32_gpu_linear_state_t* gpu_linear_state = NULL;
     fwht_context_t* context = NULL;
     chilow32_exact_context_t inverse_context;
     bool inverse_context_ready = false;
@@ -853,6 +855,9 @@ int main(int argc, char** argv) {
     need_ddt_v2 = options.ddt_v2_csv_output_path != NULL;
     need_ddt_zero = options.ddt_zero_csv_output_path != NULL;
     need_ddt = need_ddt_v2 || need_ddt_zero;
+    use_gpu_linear_accumulator = options.backend == FWHT_BACKEND_GPU &&
+        kind == CHILOW32_SWEEP_LINEAR && !stable && (!need_ranking || rms) &&
+        (rms || need_zc || need_v2);
     zero_word_count = (spectrum_length + 63u) / 64u;
     codebook_bytes = options.use_codebook ? chilow32_exact_required_codebook_bytes() : 0u;
     if (spectrum_length == 0u || spectrum_bytes == 0u ||
@@ -935,9 +940,13 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
     inverse_context_ready = true;
-    spectra = (double*)malloc(spectrum_buffer_bytes);
-    if (rms) sum_squared = (double*)calloc(options.chunk_size * spectrum_length,
-                                           sizeof(*sum_squared));
+    if (!use_gpu_linear_accumulator || rms) {
+        spectra = (double*)malloc(spectrum_buffer_bytes);
+    }
+    if (rms && !use_gpu_linear_accumulator) {
+        sum_squared = (double*)calloc(options.chunk_size * spectrum_length,
+                                      sizeof(*sum_squared));
+    }
     if (stable) {
         stable_mean_abs = (float*)calloc(options.chunk_size * spectrum_length,
                                          sizeof(*stable_mean_abs));
@@ -960,7 +969,8 @@ int main(int argc, char** argv) {
         ddt_v2_entries = (discovery_v2_entry_t*)malloc(options.ddt_top_k * sizeof(*ddt_v2_entries));
     }
     if (options.use_codebook) codebook = (uint32_t*)malloc(codebook_bytes);
-    if (spectra == NULL || (rms && sum_squared == NULL) ||
+    if (((!use_gpu_linear_accumulator || rms) && spectra == NULL) ||
+        (rms && !use_gpu_linear_accumulator && sum_squared == NULL) ||
         (stable && (stable_mean_abs == NULL || stable_m2_abs == NULL)) ||
         (need_zc && zero_survivors == NULL) ||
         (need_v2 && (min_walsh_v2 == NULL || key_count_at_min_v2 == NULL ||
@@ -1021,12 +1031,29 @@ int main(int argc, char** argv) {
                 selector_start + 1u,
                 selector_start + active_selector_count,
                 selector_count);
-        if (need_zc) memset(zero_survivors, 0xff, active_selector_count * zero_bytes);
-        if (need_v2) {
+        if (need_zc && !use_gpu_linear_accumulator) {
+            memset(zero_survivors, 0xff, active_selector_count * zero_bytes);
+        }
+        if (need_v2 && !use_gpu_linear_accumulator) {
             memset(min_walsh_v2,
                    DISCOVERY_V2_UNSEEN,
                    active_selector_count * spectrum_length);
             memset(key_count_at_min_v2, 0, active_selector_count * spectrum_length);
+        }
+        if (use_gpu_linear_accumulator) {
+            gpu_linear_state = chilow32_exact_gpu_linear_state_create(
+                active_selector_count,
+                options.fixed_input_side ? 1 : 0,
+                options.use_codebook ? 1 : 0,
+                rms ? 1 : 0,
+                need_zc ? 1 : 0,
+                need_v2 ? 1 : 0,
+                options.fixed_input_side ? &inverse_context : NULL,
+                options.gpu_device);
+            if (gpu_linear_state == NULL) {
+                fputs("Unable to create the ChiLow-32 GPU linear accumulator.\n", stderr);
+                goto cleanup;
+            }
         }
         if (need_ddt && options.backend == FWHT_BACKEND_GPU) {
             /* Device-resident equivalent of the host memsets below: the
@@ -1051,7 +1078,9 @@ int main(int argc, char** argv) {
                 memset(ddt_key_count_at_min_v2, 0, active_selector_count * spectrum_length);
             }
         }
-        if (rms) memset(sum_squared, 0, active_selector_count * spectrum_bytes);
+        if (rms && !use_gpu_linear_accumulator) {
+            memset(sum_squared, 0, active_selector_count * spectrum_bytes);
+        }
         if (stable) {
             memset(stable_mean_abs, 0, active_selector_count * spectrum_length * sizeof(*stable_mean_abs));
             memset(stable_m2_abs, 0, active_selector_count * spectrum_length * sizeof(*stable_m2_abs));
@@ -1084,10 +1113,17 @@ int main(int argc, char** argv) {
                 goto cleanup;
             }
             for (size_t local_index = 0u; local_index < active_selector_count; ++local_index) {
-                double* spectrum = spectra + local_index * spectrum_length;
+                double* spectrum = spectra == NULL ? NULL : spectra + local_index * spectrum_length;
                 fwht_status_t status;
 
-                if (need_ddt && options.backend == FWHT_BACKEND_GPU) {
+                if (use_gpu_linear_accumulator) {
+                    status = chilow32_exact_gpu_linear_state_update(
+                        gpu_linear_state,
+                        &schedule,
+                        selectors[selector_start + local_index],
+                        local_index,
+                        options.gpu_device);
+                } else if (need_ddt && options.backend == FWHT_BACKEND_GPU) {
                     /* Device-resident equivalent of the CPU branch below: the
                      * histogram is built and reduced into gpu_ddt_state's
                      * persistent device accumulators without ever leaving the
@@ -1146,7 +1182,7 @@ int main(int argc, char** argv) {
                             fwht_error_string(status));
                     goto cleanup;
                 }
-                if (need_zc || need_v2) {
+                if (!use_gpu_linear_accumulator && (need_zc || need_v2)) {
                     chilow32_sweep_update_auxiliary(
                         need_zc ? zero_survivors + local_index * zero_word_count : NULL,
                         need_v2 ? min_walsh_v2 + local_index * spectrum_length : NULL,
@@ -1154,7 +1190,7 @@ int main(int argc, char** argv) {
                         spectrum,
                         spectrum_length);
                 }
-                if (rms) {
+                if (rms && !use_gpu_linear_accumulator) {
                     chilow32_sweep_accumulate_squared(sum_squared + local_index * spectrum_length,
                                                     spectrum,
                                                     spectrum_length);
@@ -1166,6 +1202,23 @@ int main(int argc, char** argv) {
                                                    spectrum_length,
                                                    key_index + 1u);
                 }
+            }
+        }
+        if (gpu_linear_state != NULL) {
+            const fwht_status_t linear_status = chilow32_exact_gpu_linear_state_finalize(
+                gpu_linear_state,
+                key_count,
+                rms ? spectra : NULL,
+                need_zc ? zero_survivors : NULL,
+                need_v2 ? min_walsh_v2 : NULL,
+                need_v2 ? key_count_at_min_v2 : NULL);
+
+            chilow32_exact_gpu_linear_state_destroy(gpu_linear_state);
+            gpu_linear_state = NULL;
+            if (linear_status != FWHT_SUCCESS) {
+                fprintf(stderr, "ChiLow-32 GPU linear finalize failed: %s.\n",
+                        fwht_error_string(linear_status));
+                goto cleanup;
             }
         }
         if (gpu_ddt_state != NULL) {
@@ -1207,7 +1260,7 @@ int main(int argc, char** argv) {
                 } else {
                     double* spectrum = spectra + local_index * spectrum_length;
 
-                    if (rms) {
+                    if (rms && !use_gpu_linear_accumulator) {
                         chilow32_sweep_finish_rms(spectrum,
                                                sum_squared + local_index * spectrum_length,
                                                spectrum_length,
@@ -1316,6 +1369,7 @@ int main(int argc, char** argv) {
 
 cleanup:
     if (gpu_ddt_state != NULL) chilow32_exact_gpu_ddt_state_destroy(gpu_ddt_state);
+    if (gpu_linear_state != NULL) chilow32_exact_gpu_linear_state_destroy(gpu_linear_state);
     if (output != NULL) fclose(output);
     if (zc_output != NULL) fclose(zc_output);
     if (v2_output != NULL) fclose(v2_output);

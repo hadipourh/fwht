@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <new>
 
 namespace {
 
@@ -394,6 +395,75 @@ __global__ void chilow32_accumulate_rms_kernel(double* sum_squared, const double
     while (value < kChilow32DomainSize) {
         const double normalized = spectrum[value] * kNormalization;
         sum_squared[value] += normalized * normalized;
+        value += stride;
+    }
+}
+
+__global__ void chilow32_linear_auxiliary_update_kernel(const double* spectrum,
+                                                        double* sum_squared,
+                                                        uint8_t* min_v2,
+                                                        uint8_t* key_count_at_min_v2,
+                                                        uint64_t local_offset) {
+    uint64_t value = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    while (value < kChilow32DomainSize) {
+        const uint64_t accumulator_index = local_offset + value;
+
+        if (sum_squared != nullptr) {
+            const double normalized = spectrum[value] * kNormalization;
+            sum_squared[accumulator_index] += normalized * normalized;
+        }
+        if (min_v2 != nullptr && value != 0u) {
+            const long long numerator = __double2ll_rn(spectrum[value]);
+
+            if (numerator != 0LL) {
+                const uint8_t valuation = static_cast<uint8_t>(__ffsll(numerator) - 1);
+                const uint8_t previous = min_v2[accumulator_index];
+
+                if (valuation < previous) {
+                    min_v2[accumulator_index] = valuation;
+                    key_count_at_min_v2[accumulator_index] = 1u;
+                } else if (valuation == previous) {
+                    key_count_at_min_v2[accumulator_index] =
+                        static_cast<uint8_t>(key_count_at_min_v2[accumulator_index] + 1u);
+                }
+            }
+        }
+        value += stride;
+    }
+}
+
+__global__ void chilow32_linear_zero_update_kernel(const double* spectrum,
+                                                   uint64_t* zero_survivors,
+                                                   uint64_t local_word_offset) {
+    uint64_t word_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+    const uint64_t word_count = kChilow32DomainSize / 64u;
+
+    while (word_index < word_count) {
+        uint64_t survivors = UINT64_MAX;
+        const uint64_t first_value = word_index * 64u;
+
+        for (unsigned int bit = 0u; bit < 64u; ++bit) {
+            if (__double2ll_rn(spectrum[first_value + bit]) != 0LL) {
+                survivors &= ~(UINT64_C(1) << bit);
+            }
+        }
+        zero_survivors[local_word_offset + word_index] &= survivors;
+        word_index += stride;
+    }
+}
+
+__global__ void chilow32_linear_finalize_rms_kernel(double* out_rms,
+                                                     const double* sum_squared,
+                                                     uint64_t total_elements,
+                                                     size_t key_count) {
+    uint64_t value = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(gridDim.x) * blockDim.x;
+
+    while (value < total_elements) {
+        out_rms[value] = sqrt(sum_squared[value] / static_cast<double>(key_count));
         value += stride;
     }
 }
@@ -1436,6 +1506,23 @@ struct chilow32_gpu_ddt_state {
     bool track_v2;
 };
 
+struct chilow32_gpu_linear_state {
+    Chilow32GpuResources resources;
+    double* d_sum_squared = nullptr;
+    uint64_t* d_zero_survivors = nullptr;
+    uint8_t* d_min_v2 = nullptr;
+    uint8_t* d_key_count_at_min_v2 = nullptr;
+    const chilow32_exact_context_t* inverse_context = nullptr;
+    size_t selector_count = 0u;
+    size_t zero_word_count = 0u;
+    int gpu_device = 0;
+    bool fixed_input_side = false;
+    bool use_codebook = false;
+    bool track_rms = false;
+    bool track_zero = false;
+    bool track_v2 = false;
+};
+
 extern "C" {
 
 fwht_status_t chilow32_exact_gpu_cube_output_xor(const chilow32_exact_key_t* schedule,
@@ -1533,6 +1620,214 @@ fwht_status_t chilow32_exact_gpu_cube_divisibility_with_progress(
                                           gpu_device,
                                           progress_callback,
                                           progress_user_data);
+}
+
+void chilow32_exact_gpu_linear_state_destroy(chilow32_gpu_linear_state_t* state) {
+    if (state == nullptr) {
+        return;
+    }
+    if (state->d_sum_squared != nullptr) (void)cudaFree(state->d_sum_squared);
+    if (state->d_zero_survivors != nullptr) (void)cudaFree(state->d_zero_survivors);
+    if (state->d_min_v2 != nullptr) (void)cudaFree(state->d_min_v2);
+    if (state->d_key_count_at_min_v2 != nullptr) (void)cudaFree(state->d_key_count_at_min_v2);
+    delete state;
+}
+
+chilow32_gpu_linear_state_t* chilow32_exact_gpu_linear_state_create(
+    size_t selector_count,
+    int fixed_input_side,
+    int use_codebook,
+    int track_rms,
+    int track_zero,
+    int track_v2,
+    const chilow32_exact_context_t* inverse_context,
+    int gpu_device) {
+    chilow32_gpu_linear_state_t* state;
+    cudaError_t error;
+    const size_t domain_size = static_cast<size_t>(kChilow32DomainSize);
+    const size_t zero_word_count = domain_size / 64u;
+
+    if (selector_count == 0u || (fixed_input_side != 0 && inverse_context == nullptr) ||
+        (track_rms == 0 && track_zero == 0 && track_v2 == 0)) {
+        return nullptr;
+    }
+    if (fwht_cuda_select_device(gpu_device) != FWHT_SUCCESS) {
+        return nullptr;
+    }
+    state = new (std::nothrow) chilow32_gpu_linear_state_t();
+    if (state == nullptr) {
+        return nullptr;
+    }
+    state->selector_count = selector_count;
+    state->zero_word_count = zero_word_count;
+    state->gpu_device = gpu_device;
+    state->fixed_input_side = fixed_input_side != 0;
+    state->use_codebook = use_codebook != 0;
+    state->track_rms = track_rms != 0;
+    state->track_zero = track_zero != 0;
+    state->track_v2 = track_v2 != 0;
+    state->inverse_context = inverse_context;
+
+    if (state->track_rms) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_sum_squared),
+                           selector_count * domain_size * sizeof(*state->d_sum_squared));
+        if (error == cudaSuccess) {
+            error = cudaMemset(state->d_sum_squared, 0,
+                               selector_count * domain_size * sizeof(*state->d_sum_squared));
+        }
+        if (error != cudaSuccess) {
+            chilow32_exact_gpu_linear_state_destroy(state);
+            return nullptr;
+        }
+    }
+    if (state->track_zero) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_zero_survivors),
+                           selector_count * zero_word_count * sizeof(*state->d_zero_survivors));
+        if (error == cudaSuccess) {
+            error = cudaMemset(state->d_zero_survivors, 0xff,
+                               selector_count * zero_word_count * sizeof(*state->d_zero_survivors));
+        }
+        if (error != cudaSuccess) {
+            chilow32_exact_gpu_linear_state_destroy(state);
+            return nullptr;
+        }
+    }
+    if (state->track_v2) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_min_v2),
+                           selector_count * domain_size * sizeof(*state->d_min_v2));
+        if (error == cudaSuccess) {
+            error = cudaMalloc(reinterpret_cast<void**>(&state->d_key_count_at_min_v2),
+                               selector_count * domain_size *
+                                   sizeof(*state->d_key_count_at_min_v2));
+        }
+        if (error == cudaSuccess) {
+            error = cudaMemset(state->d_min_v2, UINT8_C(0xfe),
+                               selector_count * domain_size * sizeof(*state->d_min_v2));
+        }
+        if (error == cudaSuccess) {
+            error = cudaMemset(state->d_key_count_at_min_v2, 0,
+                               selector_count * domain_size *
+                                   sizeof(*state->d_key_count_at_min_v2));
+        }
+        if (error != cudaSuccess) {
+            chilow32_exact_gpu_linear_state_destroy(state);
+            return nullptr;
+        }
+    }
+    return state;
+}
+
+fwht_status_t chilow32_exact_gpu_linear_state_update(chilow32_gpu_linear_state_t* state,
+                                                      const chilow32_exact_key_t* schedule,
+                                                      uint32_t selector,
+                                                      size_t local_index,
+                                                      int gpu_device) {
+    fwht_status_t status;
+    const uint64_t local_offset = static_cast<uint64_t>(local_index) * kChilow32DomainSize;
+
+    if (state == nullptr || schedule == nullptr || local_index >= state->selector_count ||
+        gpu_device != state->gpu_device || !chilow32_gpu_valid_schedule(schedule)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (state->resources.stream == nullptr) {
+        status = chilow32_gpu_prepare_params(&state->resources,
+                                             schedule,
+                                             state->fixed_input_side ? state->inverse_context : nullptr,
+                                             gpu_device);
+    } else {
+        status = chilow32_gpu_upload_forward_params(&state->resources, schedule);
+    }
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    status = chilow32_gpu_build_optional_codebook(&state->resources,
+                                                   schedule,
+                                                   state->fixed_input_side ? 1 : 0,
+                                                   state->use_codebook ? 1 : 0);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    if (state->resources.spectrum == nullptr) {
+        const cudaError_t error = cudaMalloc(reinterpret_cast<void**>(&state->resources.spectrum),
+                                             kChilow32DomainSize *
+                                                 sizeof(*state->resources.spectrum));
+        if (error != cudaSuccess) {
+            return chilow32_gpu_error(error, __FILE__, __LINE__);
+        }
+    }
+    chilow32_linear_truth_kernel<<<kGridBlocks, kThreadsPerBlock, 0, state->resources.stream>>>(
+        state->resources.params, schedule->rounds, selector, state->fixed_input_side ? 1 : 0,
+        state->resources.codebook, state->resources.spectrum);
+    CHILOW32_GPU_CHECK(cudaGetLastError());
+    status = fwht_batch_f64_cuda_device_async(state->resources.spectrum,
+                                               static_cast<size_t>(kChilow32DomainSize),
+                                               1u,
+                                               state->resources.stream);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    chilow32_linear_auxiliary_update_kernel<<<kGridBlocks, kThreadsPerBlock, 0, state->resources.stream>>>(
+        state->resources.spectrum, state->d_sum_squared, state->d_min_v2,
+        state->d_key_count_at_min_v2, local_offset);
+    CHILOW32_GPU_CHECK(cudaGetLastError());
+    if (state->track_zero) {
+        chilow32_linear_zero_update_kernel<<<kGridBlocks, kThreadsPerBlock, 0, state->resources.stream>>>(
+            state->resources.spectrum, state->d_zero_survivors,
+            static_cast<uint64_t>(local_index) * state->zero_word_count);
+        CHILOW32_GPU_CHECK(cudaGetLastError());
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t chilow32_exact_gpu_linear_state_finalize(
+    chilow32_gpu_linear_state_t* state,
+    size_t key_count,
+    double* out_rms_spectra,
+    uint64_t* out_zero_survivors,
+    uint8_t* out_min_v2,
+    uint8_t* out_key_count_at_min_v2) {
+    cudaError_t error;
+    const size_t domain_size = static_cast<size_t>(kChilow32DomainSize);
+
+    if (state == nullptr || key_count == 0u ||
+        (state->track_rms && out_rms_spectra == nullptr) ||
+        (state->track_zero && out_zero_survivors == nullptr) ||
+        (state->track_v2 && (out_min_v2 == nullptr || out_key_count_at_min_v2 == nullptr))) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (state->track_rms) {
+        const uint64_t total_elements = static_cast<uint64_t>(state->selector_count) *
+            kChilow32DomainSize;
+
+        chilow32_linear_finalize_rms_kernel<<<kGridBlocks, kThreadsPerBlock, 0, state->resources.stream>>>(
+            state->d_sum_squared, state->d_sum_squared, total_elements, key_count);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) return chilow32_gpu_error(error, __FILE__, __LINE__);
+        error = cudaMemcpyAsync(out_rms_spectra, state->d_sum_squared,
+                                state->selector_count * domain_size * sizeof(*out_rms_spectra),
+                                cudaMemcpyDeviceToHost, state->resources.stream);
+        if (error != cudaSuccess) return chilow32_gpu_error(error, __FILE__, __LINE__);
+    }
+    if (state->track_zero) {
+        error = cudaMemcpyAsync(out_zero_survivors, state->d_zero_survivors,
+                                state->selector_count * state->zero_word_count *
+                                    sizeof(*out_zero_survivors),
+                                cudaMemcpyDeviceToHost, state->resources.stream);
+        if (error != cudaSuccess) return chilow32_gpu_error(error, __FILE__, __LINE__);
+    }
+    if (state->track_v2) {
+        error = cudaMemcpyAsync(out_min_v2, state->d_min_v2,
+                                state->selector_count * domain_size * sizeof(*out_min_v2),
+                                cudaMemcpyDeviceToHost, state->resources.stream);
+        if (error != cudaSuccess) return chilow32_gpu_error(error, __FILE__, __LINE__);
+        error = cudaMemcpyAsync(out_key_count_at_min_v2, state->d_key_count_at_min_v2,
+                                state->selector_count * domain_size *
+                                    sizeof(*out_key_count_at_min_v2),
+                                cudaMemcpyDeviceToHost, state->resources.stream);
+        if (error != cudaSuccess) return chilow32_gpu_error(error, __FILE__, __LINE__);
+    }
+    error = cudaStreamSynchronize(state->resources.stream);
+    return error == cudaSuccess ? FWHT_SUCCESS : chilow32_gpu_error(error, __FILE__, __LINE__);
 }
 
 fwht_status_t chilow32_exact_gpu_linear_input_spectrum_from_output_mask(

@@ -207,6 +207,11 @@ fwht_status_t chilow32_exact_gpu_dl_output_spectrum_from_input_difference(
  * outputs at the CLI layer instead. */
 typedef struct chilow32_gpu_ddt_state chilow32_gpu_ddt_state_t;
 
+/* Persistent device-side accumulator for linear RMS, zero-correlation, and
+ * Walsh-v2 discovery. One state serves a selector chunk across all sampled
+ * configurations and copies its host summaries only at finalization. */
+typedef struct chilow32_gpu_linear_state chilow32_gpu_linear_state_t;
+
 chilow32_gpu_ddt_state_t* chilow32_exact_gpu_ddt_state_create(size_t selector_count,
                                                                int track_zero,
                                                                int track_v2,
@@ -230,6 +235,29 @@ fwht_status_t chilow32_exact_gpu_ddt_state_finalize(chilow32_gpu_ddt_state_t* st
                                                     uint64_t* out_zero_survivors,
                                                     uint8_t* out_min_v2,
                                                     uint8_t* out_key_count_at_min_v2);
+
+chilow32_gpu_linear_state_t* chilow32_exact_gpu_linear_state_create(
+    size_t selector_count,
+    int fixed_input_side,
+    int use_codebook,
+    int track_rms,
+    int track_zero,
+    int track_v2,
+    const chilow32_exact_context_t* inverse_context,
+    int gpu_device);
+void chilow32_exact_gpu_linear_state_destroy(chilow32_gpu_linear_state_t* state);
+fwht_status_t chilow32_exact_gpu_linear_state_update(chilow32_gpu_linear_state_t* state,
+                                                      const chilow32_exact_key_t* schedule,
+                                                      uint32_t selector,
+                                                      size_t local_index,
+                                                      int gpu_device);
+fwht_status_t chilow32_exact_gpu_linear_state_finalize(
+    chilow32_gpu_linear_state_t* state,
+    size_t key_count,
+    double* out_rms_spectra,
+    uint64_t* out_zero_survivors,
+    uint8_t* out_min_v2,
+    uint8_t* out_key_count_at_min_v2);
 fwht_status_t chilow32_exact_gpu_dl_input_spectrum_from_output_difference(
     const chilow32_exact_context_t* inverse_context,
     const chilow32_exact_key_t* schedule,
