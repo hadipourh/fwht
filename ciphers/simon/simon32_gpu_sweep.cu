@@ -31,6 +31,8 @@ struct SimonGpuCandidate {
 
 typedef simon32_exact_v2_entry_t SimonGpuV2Candidate;
 
+typedef simon32_exact_zero_entry_t SimonGpuZeroCandidate;
+
 struct simon32_exact_gpu_context {
     size_t spectrum_length;
     size_t max_chunk_size;
@@ -82,6 +84,22 @@ struct simon32_exact_gpu_context {
     size_t d_v2_per_selector_capacity;
     SimonGpuV2Candidate* d_v2_entries;
     size_t d_v2_entries_capacity;
+
+    uint64_t* d_ddt_zero_survivors;
+    size_t d_ddt_zero_survivors_capacity;
+    uint8_t* d_ddt_min_v2;
+    size_t d_ddt_min_v2_capacity;
+    uint8_t* d_ddt_key_count_at_min_v2;
+    size_t d_ddt_key_count_at_min_v2_capacity;
+
+    SimonGpuZeroCandidate* d_ddt_zero_stage;
+    size_t d_ddt_zero_stage_capacity;
+    SimonGpuZeroCandidate* d_ddt_zero_per_selector;
+    size_t d_ddt_zero_per_selector_capacity;
+    SimonGpuZeroCandidate* d_ddt_zero_entries;
+    size_t d_ddt_zero_entries_capacity;
+    uint64_t* d_ddt_zero_counts;
+    size_t d_ddt_zero_counts_capacity;
 
     simon32_exact_top_entry_t* d_top_entries;
     size_t d_top_entries_capacity;
@@ -420,6 +438,42 @@ __global__ void simon32_dl_full_histogram_kernel(const uint16_t* round_keys,
 }
 
 template <bool UseCodebook>
+__global__ void simon32_dl_direct_histogram_kernel(const uint16_t* round_keys,
+                                                    unsigned int rounds,
+                                                    const uint32_t* codebook,
+                                                    const uint32_t* input_differences,
+                                                    uint64_t n,
+                                                    double* histograms) {
+    const size_t spectrum_index = static_cast<size_t>(blockIdx.y);
+    const uint32_t input_difference = input_differences[spectrum_index];
+    double* histogram = histograms + spectrum_index * static_cast<size_t>(n);
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    if (input_difference == 0u) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            histogram[0] = static_cast<double>(n);
+        }
+        return;
+    }
+
+    const unsigned int split_bit = static_cast<unsigned int>(__ffs(static_cast<int>(input_difference)) - 1);
+    while (pair_index < (n >> 1u)) {
+        const uint64_t left_index = simon32_expand_zero_bit_device(pair_index, split_bit);
+        const uint64_t right_index = left_index ^ static_cast<uint64_t>(input_difference);
+        const uint32_t left = UseCodebook
+            ? codebook[static_cast<size_t>(left_index)]
+            : simon32_encrypt_device(round_keys, rounds, static_cast<uint32_t>(left_index));
+        const uint32_t right = UseCodebook
+            ? codebook[static_cast<size_t>(right_index)]
+            : simon32_encrypt_device(round_keys, rounds, static_cast<uint32_t>(right_index));
+
+        atomicAdd(histogram + static_cast<size_t>(left ^ right), 2.0);
+        pair_index += stride;
+    }
+}
+
+template <bool UseCodebook>
 __global__ void simon32_boomerang_linear_histogram_kernel(
     const uint16_t* round_keys,
     unsigned int rounds,
@@ -616,6 +670,66 @@ __global__ void simon32_auxiliary_update_kernel(uint64_t* zero_survivors,
 
                     if (floor < previous_floor) {
                         min_values[value_index] = floor;
+                        counts[value_index] = 1u;
+                    } else if (floor == previous_floor) {
+                        counts[value_index] = static_cast<uint8_t>(counts[value_index] + 1u);
+                    }
+                }
+            }
+        }
+        index += stride;
+    }
+}
+
+/* Tracks zero-survivor and 2-adic-valuation metadata directly from the raw
+ * pre-FWHT pair-count histogram (not the post-FWHT spectrum), so the DDT
+ * cells themselves (not the Walsh coefficients derived from them) are
+ * discovered. pair_histograms stores each unordered pair {x, x^delta} once
+ * (see simon32_dl_histogram_kernel's atomicAdd(..., 1u)), i.e. it holds
+ * P = DDT/2, not DDT itself. Since DDT is always even for a nonzero index,
+ * v2(DDT) = v2(2P) = 1 + v2(P) = 1 + (ffs(P) - 1) = ffs(P) -- no "-1" here,
+ * unlike the post-FWHT Walsh/one-count valuations elsewhere in this file,
+ * which measure an unhalved quantity directly. */
+__global__ void simon32_ddt_auxiliary_update_kernel(uint64_t* zero_survivors,
+                                                     size_t words_per_selector,
+                                                     uint8_t* min_ddt_v2,
+                                                     uint8_t* key_count_at_min_ddt_v2,
+                                                     const uint32_t* pair_histograms,
+                                                     uint64_t n,
+                                                     size_t batch) {
+    const size_t selector = static_cast<size_t>(blockIdx.y);
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    if (selector >= batch) {
+        return;
+    }
+
+    uint64_t* zero_words = zero_survivors != NULL
+        ? zero_survivors + selector * words_per_selector : NULL;
+    uint8_t* floors = min_ddt_v2 != NULL
+        ? min_ddt_v2 + selector * static_cast<size_t>(n) : NULL;
+    uint8_t* counts = key_count_at_min_ddt_v2 != NULL
+        ? key_count_at_min_ddt_v2 + selector * static_cast<size_t>(n) : NULL;
+    const uint32_t* pair_counts = pair_histograms + selector * static_cast<size_t>(n);
+
+    while (index < n) {
+        if (index != 0u) {
+            const uint32_t pair_count = pair_counts[static_cast<size_t>(index)];
+
+            if (pair_count != 0u) {
+                if (zero_words != NULL) {
+                    atomicAnd(reinterpret_cast<unsigned long long*>(zero_words + index / 64u),
+                              ~(UINT64_C(1) << (index & 63u)));
+                }
+                if (floors != NULL) {
+                    const uint8_t floor = static_cast<uint8_t>(
+                        __ffs(static_cast<int>(pair_count)));
+                    const size_t value_index = static_cast<size_t>(index);
+                    const uint8_t previous_floor = floors[value_index];
+
+                    if (floor < previous_floor) {
+                        floors[value_index] = floor;
                         counts[value_index] = 1u;
                     } else if (floor == previous_floor) {
                         counts[value_index] = static_cast<uint8_t>(counts[value_index] + 1u);
@@ -1432,6 +1546,138 @@ __global__ void simon32_v2_merge_global_kernel(const SimonGpuV2Candidate* candid
     }
 }
 
+__device__ __forceinline__ SimonGpuZeroCandidate simon32_zero_empty_candidate(void) {
+    SimonGpuZeroCandidate candidate;
+
+    candidate.fixed_mask = UINT32_MAX;
+    candidate.free_mask = UINT32_MAX;
+    candidate.reserved = 0u;
+    return candidate;
+}
+
+__device__ __forceinline__ bool simon32_zero_candidate_better(
+    const SimonGpuZeroCandidate& left,
+    const SimonGpuZeroCandidate& right) {
+    if ((left.reserved != 0u) != (right.reserved != 0u)) {
+        return left.reserved != 0u;
+    }
+    if (left.reserved == 0u) {
+        return false;
+    }
+    if (left.fixed_mask != right.fixed_mask) {
+        return left.fixed_mask < right.fixed_mask;
+    }
+    return left.free_mask < right.free_mask;
+}
+
+__device__ __forceinline__ void simon32_zero_insert(const SimonGpuZeroCandidate& candidate,
+                                                     SimonGpuZeroCandidate* entries,
+                                                     unsigned int top_k) {
+    if (!simon32_zero_candidate_better(candidate, entries[top_k - 1u])) {
+        return;
+    }
+    entries[top_k - 1u] = candidate;
+    for (int index = static_cast<int>(top_k) - 1; index > 0; --index) {
+        if (!simon32_zero_candidate_better(entries[index], entries[index - 1])) {
+            break;
+        }
+        const SimonGpuZeroCandidate saved = entries[index - 1];
+        entries[index - 1] = entries[index];
+        entries[index] = saved;
+    }
+}
+
+/* Two-stage reduction that finds, per selector, the ascending-free_mask
+ * smallest top_k zero-survivor cells (deterministic order, not score-ranked),
+ * plus an exact atomic total count. Each thread captures only the first
+ * (smallest-index) zero survivor in its own grid-stride residue class, which
+ * recovers the true smallest top_k indices as long as top_k is well under
+ * blockDim.x * gridDim.x -- true here since kV2TopKMax << typical stride. */
+__global__ void simon32_zero_stage_kernel(const uint64_t* zero_survivors,
+                                          const uint32_t* fixed_masks,
+                                          uint64_t n,
+                                          size_t words_per_selector,
+                                          size_t batch,
+                                          size_t top_k,
+                                          SimonGpuZeroCandidate* stage,
+                                          size_t stage_blocks,
+                                          uint64_t* zero_counts) {
+    __shared__ SimonGpuZeroCandidate thread_candidates[kThreadsPerBlock];
+    __shared__ SimonGpuZeroCandidate entries[kV2TopKMax];
+    const unsigned int count = static_cast<unsigned int>(top_k);
+    const size_t selector = static_cast<size_t>(blockIdx.y);
+    uint64_t local_count = 0u;
+
+    if (count == 0u || count > kV2TopKMax || selector >= batch) {
+        return;
+    }
+    const uint64_t* words = zero_survivors + selector * words_per_selector;
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    SimonGpuZeroCandidate first = simon32_zero_empty_candidate();
+    while (index < n) {
+        if (index != 0u && (words[index >> 6u] & (UINT64_C(1) << (index & 63u))) != 0u) {
+            ++local_count;
+            if (first.reserved == 0u) {
+                first.fixed_mask = fixed_masks[selector];
+                first.free_mask = static_cast<uint32_t>(index);
+                first.reserved = 1u;
+            }
+        }
+        index += stride;
+    }
+    thread_candidates[threadIdx.x] = first;
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        for (unsigned int entry = 0u; entry < count; ++entry) {
+            entries[entry] = simon32_zero_empty_candidate();
+        }
+        for (unsigned int thread = 0u; thread < blockDim.x; ++thread) {
+            simon32_zero_insert(thread_candidates[thread], entries, count);
+        }
+    }
+    if (local_count != 0u) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(zero_counts + selector),
+                  static_cast<unsigned long long>(local_count));
+    }
+    __syncthreads();
+
+    const size_t out_base = (selector * stage_blocks + static_cast<size_t>(blockIdx.x)) * top_k;
+    for (unsigned int entry = threadIdx.x; entry < count; entry += blockDim.x) {
+        stage[out_base + entry] = entries[entry];
+    }
+}
+
+__global__ void simon32_zero_merge_selector_kernel(const SimonGpuZeroCandidate* stage,
+                                                    size_t stage_blocks,
+                                                    size_t top_k,
+                                                    size_t batch,
+                                                    SimonGpuZeroCandidate* per_selector) {
+    __shared__ SimonGpuZeroCandidate entries[kV2TopKMax];
+    const unsigned int count = static_cast<unsigned int>(top_k);
+    const size_t selector = static_cast<size_t>(blockIdx.x);
+
+    if (count == 0u || count > kV2TopKMax || selector >= batch) {
+        return;
+    }
+    const SimonGpuZeroCandidate* candidates = stage + selector * stage_blocks * top_k;
+    if (threadIdx.x == 0u) {
+        for (unsigned int entry = 0u; entry < count; ++entry) {
+            entries[entry] = simon32_zero_empty_candidate();
+        }
+        for (size_t index = 0u; index < stage_blocks * top_k; ++index) {
+            simon32_zero_insert(candidates[index], entries, count);
+        }
+    }
+    __syncthreads();
+
+    SimonGpuZeroCandidate* dst = per_selector + selector * top_k;
+    for (unsigned int entry = threadIdx.x; entry < count; entry += blockDim.x) {
+        dst[entry] = entries[entry];
+    }
+}
+
 __global__ void simon32_dl_pinned_sum_kernel(const uint16_t* round_keys,
                                              unsigned int rounds,
                                              uint32_t input_difference,
@@ -1813,10 +2059,66 @@ static fwht_status_t simon32_prepare_auxiliary_buffers(simon32_exact_gpu_context
     return FWHT_SUCCESS;
 }
 
-static fwht_status_t simon32_reduce_v2_topk(simon32_exact_gpu_context_t* ctx,
-                                             size_t batch,
-                                             size_t top_k,
-                                             uint8_t key_count) {
+static fwht_status_t simon32_prepare_ddt_auxiliary_buffers(
+    simon32_exact_gpu_context_t* ctx,
+    size_t batch,
+    size_t zero_words_per_selector,
+    bool track_v2,
+    bool track_zero) {
+    fwht_status_t status = FWHT_SUCCESS;
+    const size_t spectrum_elements = batch * ctx->spectrum_length;
+    const unsigned int zero_grid_x = simon32_choose_grid_x(
+        ctx, static_cast<uint64_t>(zero_words_per_selector), 8u, 128u);
+    const unsigned int spectrum_grid_x = simon32_choose_grid_x(
+        ctx, static_cast<uint64_t>(ctx->spectrum_length), 8u, 128u);
+
+    if (track_zero) {
+        status = simon32_reserve_device_buffer(&ctx->d_ddt_zero_survivors,
+                                               &ctx->d_ddt_zero_survivors_capacity,
+                                               batch * zero_words_per_selector);
+    }
+    if (status == FWHT_SUCCESS && track_v2) {
+        status = simon32_reserve_device_buffer(&ctx->d_ddt_min_v2,
+                                               &ctx->d_ddt_min_v2_capacity,
+                                               spectrum_elements);
+    }
+    if (status == FWHT_SUCCESS && track_v2) {
+        status = simon32_reserve_device_buffer(&ctx->d_ddt_key_count_at_min_v2,
+                                               &ctx->d_ddt_key_count_at_min_v2_capacity,
+                                               spectrum_elements);
+    }
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    if (track_zero) {
+        simon32_auxiliary_initialize_zero_kernel<<<dim3(zero_grid_x, static_cast<unsigned int>(batch)),
+                                                         kThreadsPerBlock,
+                                                         0,
+                                                         ctx->stream>>>(ctx->d_ddt_zero_survivors,
+                                                                        zero_words_per_selector,
+                                                                        batch);
+        SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
+    if (track_v2) {
+        simon32_auxiliary_initialize_v2_kernel<<<dim3(spectrum_grid_x, static_cast<unsigned int>(batch)),
+                                                       kThreadsPerBlock,
+                                                       0,
+                                                       ctx->stream>>>(ctx->d_ddt_min_v2,
+                                                                      ctx->d_ddt_key_count_at_min_v2,
+                                                                      static_cast<uint64_t>(ctx->spectrum_length),
+                                                                      batch);
+        SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
+    return FWHT_SUCCESS;
+}
+
+static fwht_status_t simon32_reduce_v2_topk_from_buffers(simon32_exact_gpu_context_t* ctx,
+                                                          const uint8_t* min_values,
+                                                          const uint8_t* counts_at_min,
+                                                          size_t batch,
+                                                          size_t top_k,
+                                                          uint8_t key_count) {
     fwht_status_t status;
     const uint64_t n = static_cast<uint64_t>(ctx->spectrum_length);
     const unsigned int blocks_for_n = simon32_choose_grid_x(ctx, n, 8u, 128u);
@@ -1846,8 +2148,8 @@ static fwht_status_t simon32_reduce_v2_topk(simon32_exact_gpu_context_t* ctx,
     simon32_v2_stage_kernel<<<dim3(stage_blocks, static_cast<unsigned int>(batch)),
                               kThreadsPerBlock,
                               0,
-                              ctx->stream>>>(ctx->d_min_walsh_v2,
-                                             ctx->d_key_count_at_min_v2,
+                              ctx->stream>>>(min_values,
+                                             counts_at_min,
                                              ctx->d_fixed_values,
                                              n,
                                              batch,
@@ -1875,6 +2177,86 @@ static fwht_status_t simon32_reduce_v2_topk(simon32_exact_gpu_context_t* ctx,
     return FWHT_SUCCESS;
 }
 
+static fwht_status_t simon32_reduce_v2_topk(simon32_exact_gpu_context_t* ctx,
+                                             size_t batch,
+                                             size_t top_k,
+                                             uint8_t key_count) {
+    return simon32_reduce_v2_topk_from_buffers(ctx,
+                                               ctx->d_min_walsh_v2,
+                                               ctx->d_key_count_at_min_v2,
+                                               batch,
+                                               top_k,
+                                               key_count);
+}
+
+static fwht_status_t simon32_reduce_ddt_zero_topk(simon32_exact_gpu_context_t* ctx,
+                                                   size_t batch,
+                                                   size_t zero_words_per_selector,
+                                                   size_t top_k) {
+    fwht_status_t status;
+    const uint64_t n = static_cast<uint64_t>(ctx->spectrum_length);
+    const unsigned int blocks_for_n = simon32_choose_grid_x(ctx, n, 8u, 128u);
+    const unsigned int stage_blocks = std::min(blocks_for_n, ctx->top_stage_blocks);
+    const size_t stage_entries = batch * static_cast<size_t>(stage_blocks) * top_k;
+
+    if (top_k == 0u || top_k > kV2TopKMax) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    status = simon32_reserve_device_buffer(&ctx->d_ddt_zero_stage,
+                                           &ctx->d_ddt_zero_stage_capacity,
+                                           stage_entries);
+    if (status == FWHT_SUCCESS) {
+        status = simon32_reserve_device_buffer(&ctx->d_ddt_zero_per_selector,
+                                               &ctx->d_ddt_zero_per_selector_capacity,
+                                               batch * top_k);
+    }
+    if (status == FWHT_SUCCESS) {
+        status = simon32_reserve_device_buffer(&ctx->d_ddt_zero_entries,
+                                               &ctx->d_ddt_zero_entries_capacity,
+                                               batch * top_k);
+    }
+    if (status == FWHT_SUCCESS) {
+        status = simon32_reserve_device_buffer(&ctx->d_ddt_zero_counts,
+                                               &ctx->d_ddt_zero_counts_capacity,
+                                               batch);
+    }
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+    SIMON32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_ddt_zero_counts,
+                                           0,
+                                           batch * sizeof(*ctx->d_ddt_zero_counts),
+                                           ctx->stream));
+    simon32_zero_stage_kernel<<<dim3(stage_blocks, static_cast<unsigned int>(batch)),
+                                     kThreadsPerBlock,
+                                     0,
+                                     ctx->stream>>>(ctx->d_ddt_zero_survivors,
+                                                    ctx->d_fixed_values,
+                                                    n,
+                                                    zero_words_per_selector,
+                                                    batch,
+                                                    top_k,
+                                                    ctx->d_ddt_zero_stage,
+                                                    stage_blocks,
+                                                    ctx->d_ddt_zero_counts);
+    SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+    simon32_zero_merge_selector_kernel<<<static_cast<unsigned int>(batch),
+                                              kThreadsPerBlock,
+                                              0,
+                                              ctx->stream>>>(ctx->d_ddt_zero_stage,
+                                                             stage_blocks,
+                                                             top_k,
+                                                             batch,
+                                                             ctx->d_ddt_zero_per_selector);
+    SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+    SIMON32_GPU_CUDA_CHECK(cudaMemcpyAsync(ctx->d_ddt_zero_entries,
+                                           ctx->d_ddt_zero_per_selector,
+                                           batch * top_k * sizeof(*ctx->d_ddt_zero_entries),
+                                           cudaMemcpyDeviceToDevice,
+                                           ctx->stream));
+    return FWHT_SUCCESS;
+}
+
 static fwht_status_t simon32_copy_auxiliary_to_host(simon32_exact_gpu_context_t* ctx,
                                                      size_t batch,
                                                      size_t zero_words_per_selector,
@@ -1899,9 +2281,43 @@ static fwht_status_t simon32_copy_auxiliary_to_host(simon32_exact_gpu_context_t*
     return FWHT_SUCCESS;
 }
 
+static fwht_status_t simon32_copy_ddt_auxiliary_to_host(
+    simon32_exact_gpu_context_t* ctx,
+    size_t batch,
+    size_t ddt_top_k,
+    bool copy_v2,
+    simon32_exact_v2_entry_t* out_v2_entries,
+    bool copy_zero,
+    simon32_exact_zero_entry_t* out_zero_entries,
+    uint64_t* out_zero_counts) {
+    if (copy_v2) {
+        SIMON32_GPU_CUDA_CHECK(cudaMemcpyAsync(out_v2_entries,
+                                               ctx->d_v2_entries,
+                                               ddt_top_k * sizeof(*out_v2_entries),
+                                               cudaMemcpyDeviceToHost,
+                                               ctx->stream));
+    }
+    if (copy_zero) {
+        SIMON32_GPU_CUDA_CHECK(cudaMemcpyAsync(out_zero_entries,
+                                               ctx->d_ddt_zero_entries,
+                                               batch * ddt_top_k * sizeof(SimonGpuZeroCandidate),
+                                               cudaMemcpyDeviceToHost,
+                                               ctx->stream));
+        SIMON32_GPU_CUDA_CHECK(cudaMemcpyAsync(out_zero_counts,
+                                               ctx->d_ddt_zero_counts,
+                                               batch * sizeof(*out_zero_counts),
+                                               cudaMemcpyDeviceToHost,
+                                               ctx->stream));
+    }
+    SIMON32_GPU_CUDA_CHECK(cudaStreamSynchronize(ctx->stream));
+    return FWHT_SUCCESS;
+}
+
 static fwht_status_t simon32_prepare_common_buffers(simon32_exact_gpu_context_t* ctx,
                                                     size_t batch,
                                                     size_t top_k,
+                                                    bool need_spectra,
+                                                    bool need_top_entries,
                                                     bool need_rms_accum,
                                                     bool need_dl_pair_counts) {
     fwht_status_t status;
@@ -1914,11 +2330,13 @@ static fwht_status_t simon32_prepare_common_buffers(simon32_exact_gpu_context_t*
         return status;
     }
 
-    status = simon32_reserve_device_buffer(&ctx->d_spectra,
-                                           &ctx->d_spectra_capacity,
-                                           spectrum_elements);
-    if (status != FWHT_SUCCESS) {
-        return status;
+    if (need_spectra) {
+        status = simon32_reserve_device_buffer(&ctx->d_spectra,
+                                               &ctx->d_spectra_capacity,
+                                               spectrum_elements);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
     }
 
     if (need_rms_accum) {
@@ -1939,11 +2357,13 @@ static fwht_status_t simon32_prepare_common_buffers(simon32_exact_gpu_context_t*
         }
     }
 
-    status = simon32_reserve_device_buffer(&ctx->d_top_entries,
-                                           &ctx->d_top_entries_capacity,
-                                           batch * top_k);
-    if (status != FWHT_SUCCESS) {
-        return status;
+    if (need_top_entries) {
+        status = simon32_reserve_device_buffer(&ctx->d_top_entries,
+                                               &ctx->d_top_entries_capacity,
+                                               batch * top_k);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
     }
 
     status = simon32_reserve_device_buffer(&ctx->d_round_keys,
@@ -1961,6 +2381,59 @@ static fwht_status_t simon32_prepare_common_buffers(simon32_exact_gpu_context_t*
     }
 
     return FWHT_SUCCESS;
+}
+
+static bool simon32_should_use_direct_dl_histogram(
+    const simon32_exact_gpu_context_t* ctx,
+    simon32_exact_gpu_dl_histogram_mode_t requested_mode,
+    bool use_ddt,
+    bool use_rms,
+    bool use_stable,
+    bool use_lower_tail,
+    size_t tail_key_count,
+    bool use_auxiliary,
+    bool use_codebook,
+    size_t batch,
+    size_t zero_words_per_selector) {
+    size_t free_bytes;
+    size_t total_bytes;
+    size_t required_bytes = 0u;
+    const size_t spectrum_bytes = batch * ctx->spectrum_length * sizeof(double);
+    const size_t pair_bytes = batch * ctx->spectrum_length * sizeof(uint32_t);
+    const size_t auxiliary_bytes = batch * (zero_words_per_selector * sizeof(uint64_t) +
+                                             2u * ctx->spectrum_length * sizeof(uint8_t));
+    const size_t codebook_bytes = ctx->spectrum_length * sizeof(uint32_t);
+    const size_t safety_margin = UINT64_C(1) << 30;
+
+    if (requested_mode == SIMON32_EXACT_GPU_DL_HISTOGRAM_DIRECT) {
+        return true;
+    }
+    if (requested_mode == SIMON32_EXACT_GPU_DL_HISTOGRAM_PAIR || use_ddt) {
+        return false;
+    }
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+        return false;
+    }
+    if (use_rms && ctx->d_rms_accum == NULL) {
+        required_bytes += spectrum_bytes;
+    }
+    if (use_stable && ctx->d_stable_mean_abs == NULL) {
+        required_bytes += 2u * batch * ctx->spectrum_length * sizeof(float);
+    }
+    if (use_lower_tail && ctx->d_stable_mean_abs == NULL) {
+        required_bytes += tail_key_count * batch * ctx->spectrum_length * sizeof(float);
+    }
+    if (use_auxiliary && ctx->d_zero_survivors == NULL) {
+        required_bytes += auxiliary_bytes;
+    }
+    if (use_codebook && ctx->d_codebook == NULL) {
+        required_bytes += codebook_bytes;
+    }
+    if (required_bytes > SIZE_MAX - pair_bytes ||
+        required_bytes + pair_bytes > SIZE_MAX - safety_margin) {
+        return true;
+    }
+    return free_bytes < required_bytes + pair_bytes + safety_margin;
 }
 
 } /* namespace */
@@ -2028,7 +2501,7 @@ simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_len
         cudaGetLastError();
     }
 
-    status = simon32_prepare_common_buffers(ctx, max_chunk_size, max_top_k, false, false);
+    status = simon32_prepare_common_buffers(ctx, max_chunk_size, max_top_k, false, false, false, false);
     if (status != FWHT_SUCCESS) {
         fwht_simon32_gpu_context_destroy(ctx);
         return NULL;
@@ -2091,6 +2564,27 @@ void fwht_simon32_gpu_context_destroy(simon32_exact_gpu_context_t* ctx) {
     }
     if (ctx->d_v2_entries != NULL) {
         cudaFree(ctx->d_v2_entries);
+    }
+    if (ctx->d_ddt_zero_survivors != NULL) {
+        cudaFree(ctx->d_ddt_zero_survivors);
+    }
+    if (ctx->d_ddt_min_v2 != NULL) {
+        cudaFree(ctx->d_ddt_min_v2);
+    }
+    if (ctx->d_ddt_key_count_at_min_v2 != NULL) {
+        cudaFree(ctx->d_ddt_key_count_at_min_v2);
+    }
+    if (ctx->d_ddt_zero_stage != NULL) {
+        cudaFree(ctx->d_ddt_zero_stage);
+    }
+    if (ctx->d_ddt_zero_per_selector != NULL) {
+        cudaFree(ctx->d_ddt_zero_per_selector);
+    }
+    if (ctx->d_ddt_zero_entries != NULL) {
+        cudaFree(ctx->d_ddt_zero_entries);
+    }
+    if (ctx->d_ddt_zero_counts != NULL) {
+        cudaFree(ctx->d_ddt_zero_counts);
     }
     if (ctx->d_top_entries != NULL) {
         cudaFree(ctx->d_top_entries);
@@ -2164,7 +2658,7 @@ static fwht_status_t simon32_gpu_linear_sweep_chunk_mode(simon32_exact_gpu_conte
         return status;
     }
 
-    status = simon32_prepare_common_buffers(ctx, mask_count, top_k, use_rms, false);
+    status = simon32_prepare_common_buffers(ctx, mask_count, top_k, true, true, use_rms, false);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2421,17 +2915,29 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
                                                       uint64_t* out_zero_survivors,
                                                       size_t zero_words_per_selector,
                                                       size_t v2_top_k,
-                                                      simon32_exact_v2_entry_t* out_v2_entries) {
+                                                      simon32_exact_v2_entry_t* out_v2_entries,
+                                                      bool use_ddt_v2,
+                                                      bool use_ddt_zero,
+                                                      size_t ddt_top_k,
+                                                      simon32_exact_v2_entry_t* out_ddt_v2_entries,
+                                                      simon32_exact_zero_entry_t* out_ddt_zero_entries,
+                                                      uint64_t* out_ddt_zero_counts,
+                                                      simon32_exact_gpu_dl_histogram_mode_t histogram_mode =
+                                                          SIMON32_EXACT_GPU_DL_HISTOGRAM_AUTO) {
     fwht_status_t status;
+    bool use_direct_histogram;
     const bool track_zero = use_auxiliary && out_zero_survivors != NULL;
     const bool track_v2 = use_auxiliary && out_v2_entries != NULL;
-    const bool use_rms = discovery_mode == kSimonDiscoveryRms && key_count > 1u;
-    const bool use_stable = discovery_mode == kSimonDiscoveryStable;
-    const bool use_lower_tail = discovery_mode == kSimonDiscoveryLowerTail;
+    const bool use_ddt = use_ddt_v2 || use_ddt_zero;
+    const bool ddt_only = use_ddt && out_top_entries == NULL && top_k == 0u;
+    const bool use_rms = !ddt_only && discovery_mode == kSimonDiscoveryRms && key_count > 1u;
+    const bool use_stable = !ddt_only && discovery_mode == kSimonDiscoveryStable;
+    const bool use_lower_tail = !ddt_only && discovery_mode == kSimonDiscoveryLowerTail;
     const uint64_t n = static_cast<uint64_t>(ctx->spectrum_length);
     const unsigned int grid_x = simon32_choose_grid_x(ctx, n, 32u, 512u);
 
-    if (ctx == NULL || master_keys == NULL || input_differences == NULL || out_top_entries == NULL) {
+    if (ctx == NULL || master_keys == NULL || input_differences == NULL ||
+        (!ddt_only && out_top_entries == NULL)) {
         return FWHT_ERROR_NULL_POINTER;
     }
     if (key_count == 0u || difference_count == 0u) {
@@ -2443,17 +2949,33 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
          (track_v2 && (v2_top_k == 0u || v2_top_k > kV2TopKMax)))) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
+    if (use_ddt &&
+        (key_count > UINT8_MAX || ddt_top_k == 0u || ddt_top_k > kV2TopKMax ||
+         (use_ddt_v2 && out_ddt_v2_entries == NULL) ||
+         (use_ddt_zero && (out_ddt_zero_entries == NULL || out_ddt_zero_counts == NULL ||
+                           zero_words_per_selector != (ctx->spectrum_length + 63u) / 64u)))) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (histogram_mode != SIMON32_EXACT_GPU_DL_HISTOGRAM_AUTO &&
+        histogram_mode != SIMON32_EXACT_GPU_DL_HISTOGRAM_PAIR &&
+        histogram_mode != SIMON32_EXACT_GPU_DL_HISTOGRAM_DIRECT) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (histogram_mode == SIMON32_EXACT_GPU_DL_HISTOGRAM_DIRECT && use_ddt) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
     if ((use_stable && key_count < 2u) ||
         (use_lower_tail && (tail_key_count == 0u || tail_key_count > key_count ||
                             difference_count > SIZE_MAX / ctx->spectrum_length ||
                             tail_key_count > SIZE_MAX / (difference_count * ctx->spectrum_length))) ||
-        (discovery_mode != kSimonDiscoveryRms && !use_stable && !use_lower_tail)) {
+        (discovery_mode != kSimonDiscoveryRms && !use_stable && !use_lower_tail && !ddt_only)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if (!simon32_rounds_supported(rounds)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    if (difference_count > ctx->max_chunk_size || top_k == 0u || top_k > ctx->max_top_k || top_k > kTopKMax) {
+    if (difference_count > ctx->max_chunk_size ||
+        (!ddt_only && (top_k == 0u || top_k > ctx->max_top_k || top_k > kTopKMax))) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if (static_cast<uint64_t>(ctx->spectrum_length) > kSimonBlockDomainSize) {
@@ -2465,7 +2987,16 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
         return status;
     }
 
-    status = simon32_prepare_common_buffers(ctx, difference_count, top_k, use_rms, true);
+    use_direct_histogram = simon32_should_use_direct_dl_histogram(
+        ctx, histogram_mode, use_ddt, use_rms, use_stable, use_lower_tail, tail_key_count,
+        use_auxiliary, use_codebook != 0, difference_count, zero_words_per_selector);
+    status = simon32_prepare_common_buffers(ctx,
+                                            difference_count,
+                                            top_k,
+                                            !ddt_only,
+                                            !ddt_only,
+                                            use_rms,
+                                            !use_direct_histogram);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2479,6 +3010,16 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
     if (use_auxiliary) {
         status = simon32_prepare_auxiliary_buffers(ctx, difference_count, zero_words_per_selector,
                                track_zero, track_v2);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+    if (use_ddt) {
+        status = simon32_prepare_ddt_auxiliary_buffers(ctx,
+                                                       difference_count,
+                                                       zero_words_per_selector,
+                                                       use_ddt_v2,
+                                                       use_ddt_zero);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -2530,64 +3071,112 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
             }
         }
 
-        SIMON32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_dl_pair_counts,
-                                               0,
-                               difference_count * ctx->spectrum_length * sizeof(uint32_t),
-                                               ctx->stream));
-
-        const bool use_shared_hash = simon32_use_legacy_dl_shared_hash();
-        if (use_codebook && use_shared_hash) {
-            simon32_dl_histogram_kernel<true, true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
-                                               kThreadsPerBlock,
-                                               0,
-                                               ctx->stream>>>(ctx->d_round_keys,
-                                                              rounds,
-                                                              ctx->d_codebook,
-                                                              ctx->d_fixed_values,
-                                                              n,
-                                                              ctx->d_dl_pair_counts);
-        } else if (use_codebook) {
-            simon32_dl_histogram_kernel<true, false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
-                                                kThreadsPerBlock,
-                                                0,
-                                                ctx->stream>>>(ctx->d_round_keys,
-                                                               rounds,
-                                                               ctx->d_codebook,
-                                                               ctx->d_fixed_values,
-                                                               n,
-                                                               ctx->d_dl_pair_counts);
-        } else if (use_shared_hash) {
-            simon32_dl_histogram_kernel<false, true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
-                                                kThreadsPerBlock,
-                                                0,
-                                                ctx->stream>>>(ctx->d_round_keys,
-                                                               rounds,
-                                                               NULL,
-                                                               ctx->d_fixed_values,
-                                                               n,
-                                                               ctx->d_dl_pair_counts);
+        if (use_direct_histogram) {
+            SIMON32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_spectra,
+                                                   0,
+                                                   difference_count * ctx->spectrum_length * sizeof(double),
+                                                   ctx->stream));
+            if (use_codebook) {
+                simon32_dl_direct_histogram_kernel<true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                           kThreadsPerBlock,
+                                                           0,
+                                                           ctx->stream>>>(ctx->d_round_keys,
+                                                                          rounds,
+                                                                          ctx->d_codebook,
+                                                                          ctx->d_fixed_values,
+                                                                          n,
+                                                                          ctx->d_spectra);
+            } else {
+                simon32_dl_direct_histogram_kernel<false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                            kThreadsPerBlock,
+                                                            0,
+                                                            ctx->stream>>>(ctx->d_round_keys,
+                                                                           rounds,
+                                                                           NULL,
+                                                                           ctx->d_fixed_values,
+                                                                           n,
+                                                                           ctx->d_spectra);
+            }
+            SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
         } else {
-            simon32_dl_histogram_kernel<false, false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
-                                                kThreadsPerBlock,
-                                                0,
-                                                ctx->stream>>>(ctx->d_round_keys,
-                                                               rounds,
-                                                               NULL,
-                                                               ctx->d_fixed_values,
-                                                               n,
-                                                               ctx->d_dl_pair_counts);
+            SIMON32_GPU_CUDA_CHECK(cudaMemsetAsync(ctx->d_dl_pair_counts,
+                                                   0,
+                                   difference_count * ctx->spectrum_length * sizeof(uint32_t),
+                                                   ctx->stream));
+
+            const bool use_shared_hash = simon32_use_legacy_dl_shared_hash();
+            if (use_codebook && use_shared_hash) {
+                simon32_dl_histogram_kernel<true, true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                   kThreadsPerBlock,
+                                                   0,
+                                                   ctx->stream>>>(ctx->d_round_keys,
+                                                                  rounds,
+                                                                  ctx->d_codebook,
+                                                                  ctx->d_fixed_values,
+                                                                  n,
+                                                                  ctx->d_dl_pair_counts);
+            } else if (use_codebook) {
+                simon32_dl_histogram_kernel<true, false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                    kThreadsPerBlock,
+                                                    0,
+                                                    ctx->stream>>>(ctx->d_round_keys,
+                                                                   rounds,
+                                                                   ctx->d_codebook,
+                                                                   ctx->d_fixed_values,
+                                                                   n,
+                                                                   ctx->d_dl_pair_counts);
+            } else if (use_shared_hash) {
+                simon32_dl_histogram_kernel<false, true><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                    kThreadsPerBlock,
+                                                    0,
+                                                    ctx->stream>>>(ctx->d_round_keys,
+                                                                   rounds,
+                                                                   NULL,
+                                                                   ctx->d_fixed_values,
+                                                                   n,
+                                                                   ctx->d_dl_pair_counts);
+            } else {
+                simon32_dl_histogram_kernel<false, false><<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                    kThreadsPerBlock,
+                                                    0,
+                                                    ctx->stream>>>(ctx->d_round_keys,
+                                                                   rounds,
+                                                                   NULL,
+                                                                   ctx->d_fixed_values,
+                                                                   n,
+                                                                   ctx->d_dl_pair_counts);
+            }
+
+            SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+
+            if (use_ddt) {
+                simon32_ddt_auxiliary_update_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                           kThreadsPerBlock,
+                                                           0,
+                                                           ctx->stream>>>(
+                    use_ddt_zero ? ctx->d_ddt_zero_survivors : NULL,
+                    zero_words_per_selector,
+                    use_ddt_v2 ? ctx->d_ddt_min_v2 : NULL,
+                    use_ddt_v2 ? ctx->d_ddt_key_count_at_min_v2 : NULL,
+                    ctx->d_dl_pair_counts,
+                    n,
+                    difference_count);
+                SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+            }
+
+            if (ddt_only) {
+                continue;
+            }
+
+            simon32_dl_expand_pair_counts_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
+                                                    kThreadsPerBlock,
+                                                    0,
+                                                    ctx->stream>>>(ctx->d_dl_pair_counts,
+                                                                   n,
+                                                                   difference_count,
+                                                                   ctx->d_spectra);
+            SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
         }
-
-        SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
-
-        simon32_dl_expand_pair_counts_kernel<<<dim3(grid_x, static_cast<unsigned int>(difference_count)),
-                                                kThreadsPerBlock,
-                                                0,
-                                                ctx->stream>>>(ctx->d_dl_pair_counts,
-                                                               n,
-                                                               difference_count,
-                                                               ctx->d_spectra);
-        SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
 
         status = fwht_batch_f64_cuda_device_async(ctx->d_spectra,
                                                   ctx->spectrum_length,
@@ -2675,6 +3264,42 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
                                                                                     ctx->d_stable_mean_abs,
                                                                                     n, difference_count, tail_key_count);
         SIMON32_GPU_CUDA_CHECK(cudaGetLastError());
+    }
+    if (use_ddt_v2) {
+        status = simon32_reduce_v2_topk_from_buffers(ctx,
+                                                      ctx->d_ddt_min_v2,
+                                                      ctx->d_ddt_key_count_at_min_v2,
+                                                      difference_count,
+                                                      ddt_top_k,
+                                                      static_cast<uint8_t>(key_count));
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+    if (use_ddt_zero) {
+        status = simon32_reduce_ddt_zero_topk(ctx,
+                                               difference_count,
+                                               zero_words_per_selector,
+                                               ddt_top_k);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+    if (use_ddt) {
+        status = simon32_copy_ddt_auxiliary_to_host(ctx,
+                                                     difference_count,
+                                                     ddt_top_k,
+                                                     use_ddt_v2,
+                                                     out_ddt_v2_entries,
+                                                     use_ddt_zero,
+                                                     out_ddt_zero_entries,
+                                                     out_ddt_zero_counts);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+    }
+    if (ddt_only) {
+        return FWHT_SUCCESS;
     }
     if (track_v2) {
         status = simon32_reduce_v2_topk(ctx, difference_count, v2_top_k, static_cast<uint8_t>(key_count));
@@ -2766,7 +3391,7 @@ fwht_status_t fwht_simon32_gpu_dl_window_topk(
         goto cleanup;
     }
 
-    status = simon32_prepare_common_buffers(ctx, 1u, top_k, use_rms, false);
+    status = simon32_prepare_common_buffers(ctx, 1u, top_k, true, true, use_rms, false);
     if (status != FWHT_SUCCESS) {
         goto cleanup;
     }
@@ -2936,7 +3561,7 @@ static fwht_status_t simon32_gpu_boomerang_linear_sweep_chunk_mode(
     if (status != FWHT_SUCCESS) {
         return status;
     }
-    status = simon32_prepare_common_buffers(ctx, pair_count, top_k, use_rms, true);
+    status = simon32_prepare_common_buffers(ctx, pair_count, top_k, true, true, use_rms, true);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -3110,7 +3735,8 @@ fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_context_t* 
                                             use_codebook, top_k, out_top_entries,
                                             kSimonDiscoveryRms,
                                             0u,
-                                            false, NULL, 0u, 0u, NULL);
+                                            false, NULL, 0u, 0u, NULL,
+                                            false, false, 0u, NULL, NULL, NULL);
 }
 
 fwht_status_t fwht_simon32_gpu_boomerang_linear_sweep_chunk_topk(
@@ -3173,7 +3799,8 @@ fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux(
         ctx, rounds, master_keys, key_count, input_differences, difference_count,
         use_codebook, top_k, out_top_entries, static_cast<SimonDiscoveryMode>(discovery_mode),
         0u,
-        true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
+        true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries,
+        false, false, 0u, NULL, NULL, NULL);
 }
 
 fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_stable(simon32_exact_gpu_context_t* ctx,
@@ -3251,7 +3878,8 @@ fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_stable(simon32_exact_gpu_conte
                                             use_codebook, top_k, out_top_entries,
                                             kSimonDiscoveryStable,
                                             0u,
-                                            false, NULL, 0u, 0u, NULL);
+                                            false, NULL, 0u, 0u, NULL,
+                                            false, false, 0u, NULL, NULL, NULL);
 }
 
 fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_lower_tail(
@@ -3270,7 +3898,8 @@ fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_lower_tail(
                                             use_codebook, top_k, out_top_entries,
                                             kSimonDiscoveryLowerTail,
                                             tail_key_count,
-                                            false, NULL, 0u, 0u, NULL);
+                                            false, NULL, 0u, 0u, NULL,
+                                            false, false, 0u, NULL, NULL, NULL);
 }
 
 fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
@@ -3292,7 +3921,40 @@ fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
         ctx, rounds, master_keys, key_count, input_differences, difference_count,
         use_codebook, top_k, out_top_entries, kSimonDiscoveryLowerTail,
         tail_key_count, true, out_zero_survivors, zero_words_per_selector, v2_top_k,
-        out_v2_entries);
+        out_v2_entries,
+        false, false, 0u, NULL, NULL, NULL);
+}
+
+fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_ddt(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries,
+    int track_ddt_v2,
+    int track_ddt_zero,
+    size_t ddt_top_k,
+    simon32_exact_v2_entry_t* out_ddt_v2_entries,
+    simon32_exact_zero_entry_t* out_ddt_zero_entries,
+    uint64_t* out_ddt_zero_counts,
+    simon32_exact_gpu_dl_histogram_mode_t histogram_mode) {
+    return simon32_gpu_dl_sweep_chunk_mode(
+        ctx, rounds, master_keys, key_count, input_differences, difference_count,
+        use_codebook, top_k, out_top_entries, static_cast<SimonDiscoveryMode>(discovery_mode),
+        tail_key_count, out_zero_survivors != NULL || out_v2_entries != NULL,
+        out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries,
+        track_ddt_v2 != 0, track_ddt_zero != 0, ddt_top_k,
+        out_ddt_v2_entries, out_ddt_zero_entries, out_ddt_zero_counts, histogram_mode);
 }
 
 size_t fwht_simon32_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {

@@ -501,3 +501,6 @@ The full $2^{32}$ spectrum is 32 GiB in FP64. A GPU DL sweep additionally
 uses a 16 GiB pair-count histogram while constructing each spectrum; ZC and
 Walsh-$v_2$ add their documented 0.5 GiB and 8 GiB auxiliary buffers. Inspect
 the plan and ensure the selected GPU has enough memory before execution.
+
+- `--dl-histogram-mode auto` selects a direct `double` histogram when the pair-count buffer would not fit in available HBM. Use `pair` to force the bandwidth-optimized path or `direct` to force the memory-saving path. Direct mode does not currently support pre-FWHT DDT artifacts.
+- `--ddt-v2-csv-output` and `--ddt-zero-csv-output` are supported on the DL GPU sweep. The device updates DDT zero-survivor and $v_2$ metadata from those pair counts before FWHT, reduces finalists on-device, and transfers only bounded candidates plus per-selector zero counts. When only DDT output is requested (no ranking, ZC, or Walsh-$v_2$), the sweep skips spectrum expansion and the FWHT entirely.

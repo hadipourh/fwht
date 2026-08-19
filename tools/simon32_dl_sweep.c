@@ -27,6 +27,7 @@ typedef struct {
     int num_threads;
     int gpu_device;
     speck32_sweep_discovery_mode_t discovery_mode;
+    simon32_exact_gpu_dl_histogram_mode_t histogram_mode;
     bool key_is_set;
     bool key_count_is_set;
     bool seed_is_set;
@@ -67,6 +68,30 @@ static const char* simon32_dl_sweep_key_mode_name(const simon32_dl_sweep_options
     return options->key_count_is_set ? "random_keys" : "single_key";
 }
 
+static const char* simon32_dl_sweep_histogram_mode_name(
+    simon32_exact_gpu_dl_histogram_mode_t mode) {
+    switch (mode) {
+        case SIMON32_EXACT_GPU_DL_HISTOGRAM_PAIR: return "pair";
+        case SIMON32_EXACT_GPU_DL_HISTOGRAM_DIRECT: return "direct";
+        default: return "auto";
+    }
+}
+
+static int simon32_dl_sweep_parse_histogram_mode(
+    const char* text,
+    simon32_exact_gpu_dl_histogram_mode_t* out_mode) {
+    if (strcmp(text, "auto") == 0) {
+        *out_mode = SIMON32_EXACT_GPU_DL_HISTOGRAM_AUTO;
+    } else if (strcmp(text, "pair") == 0) {
+        *out_mode = SIMON32_EXACT_GPU_DL_HISTOGRAM_PAIR;
+    } else if (strcmp(text, "direct") == 0) {
+        *out_mode = SIMON32_EXACT_GPU_DL_HISTOGRAM_DIRECT;
+    } else {
+        return 0;
+    }
+    return 1;
+}
+
 static void simon32_dl_sweep_print_usage(const char* program) {
     fprintf(stderr,
             "Usage: %s --rounds <n> (--key <hex64> | --num-keys <n> [--seed <u64>]) \
@@ -91,6 +116,7 @@ static void simon32_dl_sweep_print_usage(const char* program) {
             "                        zero for every tested key to this CSV, plus the true total count.\n"
             "  --top <n>             Top nontrivial output masks to store per fixed input difference (default: 5).\n"
             "  --chunk-size <n>      Fixed input differences to keep in memory at once. Default: auto.\n"
+            "  --dl-histogram-mode <m>  GPU DL histogram: auto, pair, or direct (default: auto).\n"
             "  --backend <name>      WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>         OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
             "  --gpu-device <n>      CUDA device index for --backend gpu (default: 0).\n"
@@ -113,8 +139,11 @@ static void simon32_dl_sweep_print_usage(const char* program) {
             "  --csv-output enables ranking; ZC and 2-adic Walsh analysis are independent\n"
             "  optional consumers and do not enable one another.\n"
             "  --ddt-v2-csv-output/--ddt-zero-csv-output reuse the pre-FWHT derivative histogram\n"
-            "  already held for each (key, input difference) pair; they require --backend cpu or\n"
-            "  --backend openmp and are independent of --csv-output, --zc-csv-output, and --v2-csv-output.\n"
+            "  already held for each (key, input difference) pair. GPU runs retain DDT metadata on\n"
+            "  device and copy back only bounded finalists/counts; these options are independent of\n"
+            "  --csv-output, --zc-csv-output, and --v2-csv-output.\n"
+            "  Direct GPU histograms save the 16 GiB pair-count buffer but currently do not\n"
+            "  support DDT auxiliary outputs.\n"
             "  The zero DDT cell at output difference 0 is always excluded: for a permutation it is\n"
             "  identically zero for every nonzero input difference, so it is never an interesting cell.\n"
             "\n"
@@ -133,12 +162,21 @@ static void simon32_dl_sweep_print_plan(const simon32_dl_sweep_options_t* option
                                         size_t codebook_bytes,
                                         size_t auxiliary_bytes) {
     const uint64_t physical_memory_bytes = speck32_sweep_detect_physical_memory_bytes();
+    const bool use_gpu_pipeline = options->backend == FWHT_BACKEND_GPU ||
+        (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
     const bool use_ranking = options->csv_output_path != NULL;
     const bool use_zc = options->zc_csv_output_path != NULL;
     const bool use_walsh_v2 = options->v2_csv_output_path != NULL || options->v2_top_is_set;
-    const uint64_t total_bytes = (uint64_t)options->chunk_size *
-        ((uint64_t)spectrum_bytes + (uint64_t)accumulator_bytes) +
-        (uint64_t)codebook_bytes + (uint64_t)auxiliary_bytes;
+    const bool use_ddt = options->ddt_v2_csv_output_path != NULL ||
+        options->ddt_zero_csv_output_path != NULL;
+    const bool ddt_only_gpu = use_gpu_pipeline && use_ddt && !use_ranking && !use_zc && !use_walsh_v2;
+    const uint64_t pair_histogram_bytes =
+        use_gpu_pipeline && (use_ddt || options->histogram_mode == SIMON32_EXACT_GPU_DL_HISTOGRAM_PAIR)
+            ? (uint64_t)options->chunk_size * (uint64_t)spectrum_bytes / 2u
+            : 0u;
+    const uint64_t total_bytes = (ddt_only_gpu ? 0u : (uint64_t)options->chunk_size *
+        ((uint64_t)spectrum_bytes + (uint64_t)accumulator_bytes)) +
+        (uint64_t)codebook_bytes + (uint64_t)auxiliary_bytes + pair_histogram_bytes;
 
     printf("Simon32 exact differential-linear sweep\n");
     printf("  rounds: %u\n", options->rounds);
@@ -148,6 +186,17 @@ static void simon32_dl_sweep_print_plan(const simon32_dl_sweep_options_t* option
     }
     if (fwht_has_gpu()) {
         printf("  GPU device: %d\n", options->gpu_device);
+    }
+    if (use_gpu_pipeline) {
+        printf("  GPU DL histogram mode: %s\n",
+               simon32_dl_sweep_histogram_mode_name(options->histogram_mode));
+        if (pair_histogram_bytes != 0u) {
+            printf("  GPU pair-count histogram memory: %.2f GiB\n",
+                   speck32_sweep_bytes_to_gib((uint64_t)options->chunk_size *
+                                               (uint64_t)spectrum_bytes / 2u));
+        } else if (options->histogram_mode == SIMON32_EXACT_GPU_DL_HISTOGRAM_AUTO) {
+            printf("  GPU pair-count histogram memory: 16.00 GiB per selector when auto selects pair mode\n");
+        }
     }
     printf("  total fixed input differences: %zu\n", selector_count);
     if (options->key_is_set) {
@@ -178,8 +227,12 @@ static void simon32_dl_sweep_print_plan(const simon32_dl_sweep_options_t* option
          (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
         printf("  note: auto chunking uses one spectrum for GPU-capable backends; increase --chunk-size manually only if device memory allows it.\n");
     }
-    printf("  chunk spectrum memory: %.2f GiB\n",
-           speck32_sweep_bytes_to_gib((uint64_t)options->chunk_size * (uint64_t)spectrum_bytes));
+    if (ddt_only_gpu) {
+        printf("  chunk spectrum memory: 0.00 GiB (DDT-only GPU path skips expansion and FWHT)\n");
+    } else {
+        printf("  chunk spectrum memory: %.2f GiB\n",
+               speck32_sweep_bytes_to_gib((uint64_t)options->chunk_size * (uint64_t)spectrum_bytes));
+    }
     if (accumulator_bytes != 0u) {
         printf("  chunk aggregation memory: %.2f GiB\n",
                speck32_sweep_bytes_to_gib((uint64_t)options->chunk_size * (uint64_t)accumulator_bytes));
@@ -550,6 +603,7 @@ static int simon32_dl_sweep_parse_options(int argc,
     options->selector_max_weight = 2u;
     options->backend = FWHT_BACKEND_AUTO;
     options->discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+    options->histogram_mode = SIMON32_EXACT_GPU_DL_HISTOGRAM_AUTO;
     options->tail_fraction = 0.20;
 
     for (index = 1; index < argc; ++index) {
@@ -701,6 +755,14 @@ static int simon32_dl_sweep_parse_options(int argc,
             }
             continue;
         }
+        if (strcmp(arg, "--dl-histogram-mode") == 0) {
+            if (++index >= argc ||
+                !simon32_dl_sweep_parse_histogram_mode(argv[index], &options->histogram_mode)) {
+                fprintf(stderr, "Error: --dl-histogram-mode expects auto, pair, or direct.\n");
+                return -1;
+            }
+            continue;
+        }
         if (strcmp(arg, "--threads") == 0) {
             if (++index >= argc || !speck32_sweep_parse_nonnegative_int(argv[index], &options->num_threads)) {
                 fprintf(stderr, "Error: --threads expects a non-negative integer.\n");
@@ -778,10 +840,9 @@ static int simon32_dl_sweep_parse_options(int argc,
         return -1;
     }
     if ((options->ddt_v2_csv_output_path != NULL || options->ddt_zero_csv_output_path != NULL) &&
-        options->backend != FWHT_BACKEND_CPU && options->backend != FWHT_BACKEND_OPENMP) {
+        options->histogram_mode == SIMON32_EXACT_GPU_DL_HISTOGRAM_DIRECT) {
         fprintf(stderr,
-                "Error: --ddt-v2-csv-output/--ddt-zero-csv-output require --backend cpu or --backend openmp "
-                "(the pre-FWHT histogram they reuse is not retained by the GPU sweep pipeline).\n");
+                "Error: --dl-histogram-mode direct does not support DDT auxiliary output; use auto or pair.\n");
         return -1;
     }
     if (options->selectors_file_path != NULL && options->selector_weight_is_set) {
@@ -956,6 +1017,43 @@ static void simon32_dl_sweep_collect_gpu_v2(const simon32_dl_sweep_options_t* op
     }
 }
 
+static void simon32_dl_sweep_collect_gpu_ddt_v2(const simon32_dl_sweep_options_t* options,
+                                                size_t key_count,
+                                                const simon32_exact_v2_entry_t* gpu_entries,
+                                                discovery_v2_entry_t* entries,
+                                                size_t* entry_count) {
+    for (size_t index = 0u; index < options->ddt_top_k; ++index) {
+        if (gpu_entries[index].min_walsh_v2 != UINT8_MAX) {
+            const discovery_v2_entry_t candidate = {
+                gpu_entries[index].fixed_mask,
+                gpu_entries[index].free_mask,
+                gpu_entries[index].min_walsh_v2,
+                (uint8_t)(key_count - gpu_entries[index].key_count_at_min_v2)
+            };
+            discovery_v2_insert_top(entries, entry_count, options->ddt_top_k, candidate);
+        }
+    }
+}
+
+static void simon32_dl_sweep_collect_gpu_ddt_zero(
+    const simon32_dl_sweep_options_t* options,
+    const simon32_exact_zero_entry_t* gpu_entries,
+    size_t entry_count,
+    uint64_t total_zero_count,
+    discovery_v2_entry_t* entries,
+    size_t* retained_entry_count,
+    uint64_t* total_count) {
+    *total_count += total_zero_count;
+    entry_count = total_zero_count < entry_count ? (size_t)total_zero_count : entry_count;
+    for (size_t index = 0u; index < entry_count && *retained_entry_count < options->ddt_top_k; ++index) {
+        entries[*retained_entry_count].fixed_mask = gpu_entries[index].fixed_mask;
+        entries[*retained_entry_count].free_mask = gpu_entries[index].free_mask;
+        entries[*retained_entry_count].min_walsh_v2 = 0u;
+        entries[*retained_entry_count].keys_above_min_v2 = 0u;
+        ++*retained_entry_count;
+    }
+}
+
 static int simon32_dl_sweep_run_gpu(const simon32_dl_sweep_options_t* options,
                                     const uint32_t* input_differences,
                                     size_t selector_count,
@@ -963,21 +1061,37 @@ static int simon32_dl_sweep_run_gpu(const simon32_dl_sweep_options_t* options,
                                     size_t key_count,
                                     bool use_ranking,
                                     bool use_zc,
-                                    bool use_walsh_v2) {
+                                    bool use_walsh_v2,
+                                    bool use_ddt_v2,
+                                    bool use_ddt_zero) {
     simon32_exact_gpu_context_t* gpu_context = NULL;
     simon32_exact_top_entry_t* top_entries = NULL;
     simon32_exact_v2_entry_t* gpu_v2_entries = NULL;
     discovery_v2_entry_t* v2_entries = NULL;
+    simon32_exact_v2_entry_t* gpu_ddt_v2_entries = NULL;
+    simon32_exact_zero_entry_t* gpu_ddt_zero_entries = NULL;
+    uint64_t* gpu_ddt_zero_counts = NULL;
+    discovery_v2_entry_t* ddt_v2_entries = NULL;
+    discovery_v2_entry_t* ddt_zero_entries = NULL;
     uint64_t* master_keys = NULL;
     uint64_t* zero_survivors = NULL;
     FILE* output = NULL;
     FILE* zc_output = NULL;
     FILE* v2_output = NULL;
+    FILE* ddt_v2_output = NULL;
+    FILE* ddt_zero_output = NULL;
     char* temporary_zc_output = NULL;
     char* temporary_v2_output = NULL;
+    char* temporary_ddt_v2_output = NULL;
+    char* temporary_ddt_zero_output = NULL;
     uint64_t random_state = options->seed;
     const size_t zero_words_per_selector = (spectrum_length + 63u) / 64u;
+    const bool use_ddt = use_ddt_v2 || use_ddt_zero;
+    const bool use_auxiliary = use_zc || use_walsh_v2;
     size_t v2_entry_count = 0u;
+    size_t ddt_v2_entry_count = 0u;
+    size_t ddt_zero_entry_count = 0u;
+    uint64_t ddt_total_zero_count = 0u;
     int result = 1;
 
     output = use_ranking ? fopen(options->csv_output_path, "w") : tmpfile();
@@ -1000,9 +1114,23 @@ static int simon32_dl_sweep_run_gpu(const simon32_dl_sweep_options_t* options,
                                                             sizeof(*gpu_v2_entries));
         v2_entries = (discovery_v2_entry_t*)malloc(options->v2_top_k * sizeof(*v2_entries));
     }
+    if (use_ddt_v2) {
+        gpu_ddt_v2_entries = (simon32_exact_v2_entry_t*)malloc(
+            options->ddt_top_k * sizeof(*gpu_ddt_v2_entries));
+        ddt_v2_entries = (discovery_v2_entry_t*)malloc(options->ddt_top_k * sizeof(*ddt_v2_entries));
+    }
+    if (use_ddt_zero) {
+        gpu_ddt_zero_entries = (simon32_exact_zero_entry_t*)malloc(
+            options->chunk_size * options->ddt_top_k * sizeof(*gpu_ddt_zero_entries));
+        gpu_ddt_zero_counts = (uint64_t*)malloc(options->chunk_size * sizeof(*gpu_ddt_zero_counts));
+        ddt_zero_entries = (discovery_v2_entry_t*)malloc(options->ddt_top_k * sizeof(*ddt_zero_entries));
+    }
     if (master_keys == NULL || top_entries == NULL ||
         (use_zc && zero_survivors == NULL) ||
-        (use_walsh_v2 && (gpu_v2_entries == NULL || v2_entries == NULL))) {
+        (use_walsh_v2 && (gpu_v2_entries == NULL || v2_entries == NULL)) ||
+        (use_ddt_v2 && (gpu_ddt_v2_entries == NULL || ddt_v2_entries == NULL)) ||
+        (use_ddt_zero && (gpu_ddt_zero_entries == NULL || gpu_ddt_zero_counts == NULL ||
+                          ddt_zero_entries == NULL))) {
         fputs("Error: unable to allocate GPU sweep control state.\n", stderr);
         goto cleanup;
     }
@@ -1026,6 +1154,24 @@ static int simon32_dl_sweep_run_gpu(const simon32_dl_sweep_options_t* options,
         }
         simon32_dl_sweep_write_aux_header(v2_output, options, true);
     }
+    if (use_ddt_v2) {
+        temporary_ddt_v2_output = speck32_sweep_temporary_output_path(options->ddt_v2_csv_output_path);
+        if (temporary_ddt_v2_output == NULL ||
+            (ddt_v2_output = fopen(temporary_ddt_v2_output, "w")) == NULL) {
+            fprintf(stderr, "Error: unable to create GPU DDT-v2 CSV output (%s).\n", strerror(errno));
+            goto cleanup;
+        }
+        simon32_dl_sweep_write_ddt_aux_header(ddt_v2_output, options, true);
+    }
+    if (use_ddt_zero) {
+        temporary_ddt_zero_output = speck32_sweep_temporary_output_path(options->ddt_zero_csv_output_path);
+        if (temporary_ddt_zero_output == NULL ||
+            (ddt_zero_output = fopen(temporary_ddt_zero_output, "w")) == NULL) {
+            fprintf(stderr, "Error: unable to create GPU DDT-zero CSV output (%s).\n", strerror(errno));
+            goto cleanup;
+        }
+        simon32_dl_sweep_write_ddt_aux_header(ddt_zero_output, options, false);
+    }
     gpu_context = simon32_exact_gpu_context_create(spectrum_length,
                                                     options->chunk_size,
                                                     options->top_k,
@@ -1041,19 +1187,20 @@ static int simon32_dl_sweep_run_gpu(const simon32_dl_sweep_options_t* options,
 
         fprintf(stderr, "[input-difference %zu-%zu/%zu]\n",
                 chunk_start + 1u, chunk_start + current_chunk, selector_count);
-        if (use_zc || use_walsh_v2) {
-            status = simon32_dl_sweep_is_lower_tail(options)
-                ? simon32_exact_gpu_dl_sweep_chunk_aux_lower_tail(
-                    gpu_context, options->rounds, master_keys, key_count,
-                    input_differences + chunk_start, current_chunk, options->use_codebook,
-                    options->tail_key_count, options->top_k, top_entries, zero_survivors,
-                    zero_words_per_selector, options->v2_top_k, gpu_v2_entries)
-                : simon32_exact_gpu_dl_sweep_chunk_aux(
-                    gpu_context, options->rounds, master_keys, key_count,
-                    input_differences + chunk_start, current_chunk, options->use_codebook,
-                    (simon32_exact_discovery_mode_t)options->discovery_mode, options->top_k,
-                    top_entries, zero_survivors, zero_words_per_selector,
-                    options->v2_top_k, gpu_v2_entries);
+        if (use_auxiliary || use_ddt) {
+            status = simon32_exact_gpu_dl_sweep_chunk_aux_ddt(
+                gpu_context, options->rounds, master_keys, key_count,
+                input_differences + chunk_start, current_chunk, options->use_codebook,
+                (simon32_exact_discovery_mode_t)options->discovery_mode,
+                simon32_dl_sweep_is_lower_tail(options) ? options->tail_key_count : 0u,
+                options->top_k, top_entries,
+                use_auxiliary ? zero_survivors : NULL,
+                (use_auxiliary || use_ddt_zero) ? zero_words_per_selector : 0u,
+                use_auxiliary ? options->v2_top_k : 0u,
+                use_auxiliary ? gpu_v2_entries : NULL,
+                use_ddt_v2 ? 1 : 0, use_ddt_zero ? 1 : 0, options->ddt_top_k,
+                gpu_ddt_v2_entries, gpu_ddt_zero_entries, gpu_ddt_zero_counts,
+                options->histogram_mode);
             if (status == FWHT_SUCCESS) {
                 if (use_zc) {
                     for (size_t chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
@@ -1065,6 +1212,22 @@ static int simon32_dl_sweep_run_gpu(const simon32_dl_sweep_options_t* options,
                 if (use_walsh_v2) {
                     simon32_dl_sweep_collect_gpu_v2(options, key_count, gpu_v2_entries,
                                                     v2_entries, &v2_entry_count);
+                }
+                if (use_ddt_v2) {
+                    simon32_dl_sweep_collect_gpu_ddt_v2(options, key_count, gpu_ddt_v2_entries,
+                                                        ddt_v2_entries, &ddt_v2_entry_count);
+                }
+                if (use_ddt_zero) {
+                    for (size_t chunk_index = 0u; chunk_index < current_chunk; ++chunk_index) {
+                        simon32_dl_sweep_collect_gpu_ddt_zero(
+                            options,
+                            gpu_ddt_zero_entries + chunk_index * options->ddt_top_k,
+                            options->ddt_top_k,
+                            gpu_ddt_zero_counts[chunk_index],
+                            ddt_zero_entries,
+                            &ddt_zero_entry_count,
+                            &ddt_total_zero_count);
+                    }
                 }
             }
         } else if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE) {
@@ -1116,18 +1279,56 @@ static int simon32_dl_sweep_run_gpu(const simon32_dl_sweep_options_t* options,
             goto cleanup;
         }
     }
+    if (use_ddt_v2) {
+        for (size_t rank = 0u; rank < ddt_v2_entry_count; ++rank) {
+            simon32_dl_sweep_write_ddt_v2_entry(ddt_v2_output, options, ddt_v2_entries + rank, rank + 1u);
+        }
+    }
+    if (use_ddt_zero) {
+        for (size_t index = 0u; index < ddt_zero_entry_count; ++index) {
+            simon32_dl_sweep_write_ddt_zero_entry(ddt_zero_output, options, ddt_zero_entries + index,
+                                                  ddt_total_zero_count);
+        }
+    }
+    if (ddt_v2_output != NULL) {
+        fclose(ddt_v2_output);
+        ddt_v2_output = NULL;
+        if (rename(temporary_ddt_v2_output, options->ddt_v2_csv_output_path) != 0) {
+            fprintf(stderr, "Error: unable to finalize GPU DDT-v2 CSV output (%s).\n", strerror(errno));
+            goto cleanup;
+        }
+    }
+    if (ddt_zero_output != NULL) {
+        fclose(ddt_zero_output);
+        ddt_zero_output = NULL;
+        if (rename(temporary_ddt_zero_output, options->ddt_zero_csv_output_path) != 0) {
+            fprintf(stderr, "Error: unable to finalize GPU DDT-zero CSV output (%s).\n", strerror(errno));
+            goto cleanup;
+        }
+    }
     result = 0;
 
 cleanup:
     if (gpu_context != NULL) simon32_exact_gpu_context_destroy(gpu_context);
     if (zc_output != NULL) fclose(zc_output);
     if (v2_output != NULL) fclose(v2_output);
+    if (ddt_v2_output != NULL) fclose(ddt_v2_output);
+    if (ddt_zero_output != NULL) fclose(ddt_zero_output);
     if (temporary_zc_output != NULL && result != 0) remove(temporary_zc_output);
     if (temporary_v2_output != NULL && result != 0) remove(temporary_v2_output);
+    if (temporary_ddt_v2_output != NULL && result != 0) remove(temporary_ddt_v2_output);
+    if (temporary_ddt_zero_output != NULL && result != 0) remove(temporary_ddt_zero_output);
     free(temporary_v2_output);
     free(temporary_zc_output);
+    free(temporary_ddt_v2_output);
+    free(temporary_ddt_zero_output);
     free(v2_entries);
     free(gpu_v2_entries);
+    free(ddt_v2_entries);
+    free(gpu_ddt_v2_entries);
+    free(ddt_zero_entries);
+    free(gpu_ddt_zero_entries);
+    free(gpu_ddt_zero_counts);
     free(zero_survivors);
     free(top_entries);
     free(master_keys);
@@ -1418,7 +1619,9 @@ int main(int argc, char** argv) {
                                                         effective_key_count,
                                                         use_ranking,
                                                         use_zc,
-                                                        use_walsh_v2);
+                                                        use_walsh_v2,
+                                                        use_ddt_v2,
+                                                        use_ddt_zero);
         free(input_differences);
         free(default_v2_csv_output);
         return gpu_result;
