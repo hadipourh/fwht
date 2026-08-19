@@ -1046,6 +1046,9 @@ static void simon32_dl_sweep_collect_gpu_ddt_zero(
     *total_count += total_zero_count;
     entry_count = total_zero_count < entry_count ? (size_t)total_zero_count : entry_count;
     for (size_t index = 0u; index < entry_count && *retained_entry_count < options->ddt_top_k; ++index) {
+        if (gpu_entries[index].reserved == 0u) {
+            continue;
+        }
         entries[*retained_entry_count].fixed_mask = gpu_entries[index].fixed_mask;
         entries[*retained_entry_count].free_mask = gpu_entries[index].free_mask;
         entries[*retained_entry_count].min_walsh_v2 = 0u;

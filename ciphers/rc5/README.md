@@ -149,6 +149,20 @@ lower quartile. `--zc-csv-output` records coefficients that are
 exactly zero for every sampled key, and `--v2-csv-output` records all-key
 minimum 2-adic Walsh-numerator candidates.
 
+`--selectors-file <path>` replaces `--selector-weight` enumeration with an
+explicit list of masks/input-differences (one hex or decimal `uint32` per
+line, `#` comments and blank lines skipped); the two flags are mutually
+exclusive.
+
+For `rc532_dl_sweep`, `--ddt-v2-csv-output`/`--ddt-zero-csv-output` reuse the
+pre-FWHT derivative histogram already built for each (key, input-difference)
+pair instead of the post-FWHT Walsh spectrum: they report the raw DDT cell's
+2-adic valuation or exact-zero status across sampled keys, capped at
+`--ddt-top` (default 256). These are DL-only (rejected on
+`rc532_linear_sweep`) and supported on every backend, including `--backend
+gpu`, which keeps the DDT accumulator arrays device-resident across the whole
+`--num-keys` loop for a selector chunk instead of building a spectrum per key.
+
 Each active selector retains a 32 GiB FP64 spectrum. RMS aggregation retains
 another such spectrum, while stable discovery retains two 16 GiB FP32
 accumulators. `--chunk-size` controls how many selectors remain resident;
@@ -196,3 +210,8 @@ differential histograms, cube XOR reduction, and cube histograms. GPU
 linear/DL and all-component integral paths transform on device before copying
 results to the host. The selector sweeps use the same full-block GPU spectrum
 APIs, so their CSV and aggregation semantics match CPU/OpenMP execution.
+Pre-FWHT DDT discovery (`--ddt-v2-csv-output`/`--ddt-zero-csv-output`) has its
+own device-resident accumulator (`rc532_exact_gpu_ddt_state_*`): the raw
+derivative histogram, zero-survivor bitmap, and per-cell minimum-valuation
+arrays for a selector chunk all stay on device across the `--num-keys` loop,
+copied to the host only once per chunk; it does not support `--codebook`.

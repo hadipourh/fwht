@@ -464,6 +464,39 @@ fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(const rc5
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 }
 
+rc532_gpu_ddt_state_t* rc532_exact_gpu_ddt_state_create(size_t selector_count,
+                                                         int track_zero,
+                                                         int track_v2,
+                                                         int gpu_device) {
+    (void)selector_count; (void)track_zero; (void)track_v2; (void)gpu_device;
+    return NULL;
+}
+
+void rc532_exact_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
+    (void)state;
+}
+
+fwht_status_t rc532_exact_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,
+                                               const rc532_exact_key_t* schedule,
+                                               uint32_t input_difference,
+                                               size_t local_index,
+                                               int need_spectrum,
+                                               double* out_spectrum,
+                                               size_t spectrum_length,
+                                               int gpu_device) {
+    (void)state; (void)schedule; (void)input_difference; (void)local_index;
+    (void)need_spectrum; (void)out_spectrum; (void)spectrum_length; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t rc532_exact_gpu_ddt_state_finalize(rc532_gpu_ddt_state_t* state,
+                                                 uint64_t* out_zero_survivors,
+                                                 uint8_t* out_min_v2,
+                                                 uint8_t* out_key_count_at_min_v2) {
+    (void)state; (void)out_zero_survivors; (void)out_min_v2; (void)out_key_count_at_min_v2;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
 fwht_status_t rc532_exact_gpu_dl_pinned_coefficient(const rc532_exact_key_t* schedule,
                                                      uint32_t input_difference,
                                                      uint32_t output_mask,
@@ -498,6 +531,12 @@ extern fwht_status_t fwht_rc532_gpu_linear_output_spectrum_from_input_mask(
     const rc532_exact_key_t*, uint32_t, double*, size_t, int);
 extern fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
     const rc532_exact_key_t*, uint32_t, double*, size_t, int);
+extern rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t, int, int, int);
+extern void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t*);
+extern fwht_status_t fwht_rc532_gpu_ddt_state_update(
+    rc532_gpu_ddt_state_t*, const rc532_exact_key_t*, uint32_t, size_t, int, double*, size_t, int);
+extern fwht_status_t fwht_rc532_gpu_ddt_state_finalize(
+    rc532_gpu_ddt_state_t*, uint64_t*, uint8_t*, uint8_t*);
 extern fwht_status_t fwht_rc532_gpu_dl_pinned_coefficient(
     const rc532_exact_key_t*, uint32_t, uint32_t, double*, int);
 extern fwht_status_t fwht_rc532_gpu_cube_output_xor(
@@ -530,6 +569,36 @@ fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(const rc5
                                                                         int gpu_device) {
     return fwht_rc532_gpu_dl_output_spectrum_from_input_difference(schedule, input_difference, spectrum,
                                                                     spectrum_length, gpu_device);
+}
+
+rc532_gpu_ddt_state_t* rc532_exact_gpu_ddt_state_create(size_t selector_count,
+                                                         int track_zero,
+                                                         int track_v2,
+                                                         int gpu_device) {
+    return fwht_rc532_gpu_ddt_state_create(selector_count, track_zero, track_v2, gpu_device);
+}
+
+void rc532_exact_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
+    fwht_rc532_gpu_ddt_state_destroy(state);
+}
+
+fwht_status_t rc532_exact_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,
+                                               const rc532_exact_key_t* schedule,
+                                               uint32_t input_difference,
+                                               size_t local_index,
+                                               int need_spectrum,
+                                               double* out_spectrum,
+                                               size_t spectrum_length,
+                                               int gpu_device) {
+    return fwht_rc532_gpu_ddt_state_update(state, schedule, input_difference, local_index,
+                                           need_spectrum, out_spectrum, spectrum_length, gpu_device);
+}
+
+fwht_status_t rc532_exact_gpu_ddt_state_finalize(rc532_gpu_ddt_state_t* state,
+                                                 uint64_t* out_zero_survivors,
+                                                 uint8_t* out_min_v2,
+                                                 uint8_t* out_key_count_at_min_v2) {
+    return fwht_rc532_gpu_ddt_state_finalize(state, out_zero_survivors, out_min_v2, out_key_count_at_min_v2);
 }
 
 fwht_status_t rc532_exact_gpu_dl_pinned_coefficient(const rc532_exact_key_t* schedule,

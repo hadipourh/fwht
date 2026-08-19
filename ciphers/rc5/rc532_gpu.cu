@@ -448,7 +448,97 @@ cleanup:
     return status;
 }
 
+/* ============================================================================
+ * DDT (pre-FWHT derivative histogram) device-resident discovery.
+ *
+ * rc532_gpu_dl_histogram_kernel already builds the *full* DDT count directly
+ * (atomicAdd(..., 2.0) per pair -- see the CPU-side
+ * rc532_exact_fill_dl_output_histogram, which does the same "+= 2.0"), unlike
+ * Speck32/Simon32's GPU sweep, which stores each pair once (P = DDT/2) in a
+ * uint32 buffer. So the valuation here uses __ffsll(count) - 1 directly, with
+ * no halving correction -- ffs is 1-indexed, v2 is not, and this count is
+ * already the real, unhalved DDT value.
+ *
+ * Unlike Simon32/Speck32's batched multi-selector chunk architecture, RC5 has
+ * no persistent GPU context: every existing GPU call here is a single-shot
+ * (one key, one selector) round trip. The host loop in tools/rc532_sweep.c
+ * already expects the *full* per-domain zero_survivors/min_v2/key_count_at_min_v2
+ * arrays (its own reduction to top-k candidates runs on host, unlike
+ * Simon32/Speck32 which reduce on device) -- so there is no need for new
+ * device-side stage/merge top-k kernels here. The only thing worth keeping on
+ * device across the whole key loop is these three (large) accumulator arrays
+ * themselves, to avoid a host round trip on every one of --num-keys keys;
+ * one bulk copy-back at the end of the chunk is enough. ============================================================================ */
+
+__global__ void rc532_ddt_auxiliary_initialize_zero_kernel(uint64_t* zero_survivors,
+                                                            uint64_t total_words) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    while (index < total_words) {
+        zero_survivors[index] = UINT64_MAX;
+        index += stride;
+    }
+}
+
+__global__ void rc532_ddt_auxiliary_initialize_v2_kernel(uint8_t* min_v2,
+                                                          uint8_t* key_count_at_min_v2,
+                                                          uint64_t total_elements) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    while (index < total_elements) {
+        min_v2[index] = UINT8_C(0xfe); /* matches DISCOVERY_V2_UNSEEN in tools/discovery_zc_v2.h */
+        key_count_at_min_v2[index] = 0u;
+        index += stride;
+    }
+}
+
+__global__ void rc532_ddt_auxiliary_update_kernel(uint64_t* zero_survivors,
+                                                    uint8_t* min_v2,
+                                                    uint8_t* key_count_at_min_v2,
+                                                    const double* histogram,
+                                                    uint64_t n) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < n) {
+        if (index != 0u) {
+            const long long count = static_cast<long long>(histogram[index]);
+
+            if (count != 0LL) {
+                if (zero_survivors != NULL) {
+                    atomicAnd(reinterpret_cast<unsigned long long*>(zero_survivors + index / 64u),
+                              ~(UINT64_C(1) << (index & 63u)));
+                }
+                if (min_v2 != NULL) {
+                    const uint8_t floor = static_cast<uint8_t>(__ffsll(count) - 1);
+                    const uint8_t previous_floor = min_v2[index];
+
+                    if (floor < previous_floor) {
+                        min_v2[index] = floor;
+                        key_count_at_min_v2[index] = 1u;
+                    } else if (floor == previous_floor) {
+                        key_count_at_min_v2[index] = static_cast<uint8_t>(key_count_at_min_v2[index] + 1u);
+                    }
+                }
+            }
+        }
+        index += stride;
+    }
+}
+
 }  // namespace
+
+struct rc532_gpu_ddt_state {
+    uint64_t* d_zero_survivors;
+    uint8_t* d_min_v2;
+    uint8_t* d_key_count_at_min_v2;
+    double* d_histogram;
+    size_t selector_count;
+    size_t zero_word_count;
+    size_t domain_size;
+    bool track_zero;
+    bool track_v2;
+};
 
 extern "C" {
 
@@ -471,6 +561,202 @@ fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
     size_t spectrum_length, int gpu_device) {
     return rc532_gpu_spectrum(schedule, input_difference, spectrum, spectrum_length, gpu_device,
                               RC532_GPU_DL_OUTPUT);
+}
+
+rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t selector_count,
+                                                        int track_zero,
+                                                        int track_v2,
+                                                        int gpu_device) {
+    rc532_gpu_ddt_state_t* state;
+    fwht_status_t status;
+    cudaError_t error;
+    cudaDeviceProp properties;
+    const size_t domain_size = static_cast<size_t>(kRc532DomainSize);
+    const size_t zero_word_count = (domain_size + 63u) / 64u;
+    unsigned int init_blocks;
+
+    if (selector_count == 0u || (track_zero == 0 && track_v2 == 0)) {
+        return NULL;
+    }
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) {
+        return NULL;
+    }
+    if (cudaGetDeviceProperties(&properties, gpu_device) != cudaSuccess) {
+        return NULL;
+    }
+
+    state = static_cast<rc532_gpu_ddt_state_t*>(calloc(1u, sizeof(*state)));
+    if (state == NULL) {
+        return NULL;
+    }
+    state->selector_count = selector_count;
+    state->zero_word_count = zero_word_count;
+    state->domain_size = domain_size;
+    state->track_zero = track_zero != 0;
+    state->track_v2 = track_v2 != 0;
+
+    error = cudaMalloc(reinterpret_cast<void**>(&state->d_histogram), domain_size * sizeof(double));
+    if (error != cudaSuccess) {
+        fwht_rc532_gpu_ddt_state_destroy(state);
+        return NULL;
+    }
+
+    if (state->track_zero) {
+        const size_t total_words = selector_count * zero_word_count;
+
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_zero_survivors),
+                           total_words * sizeof(uint64_t));
+        if (error != cudaSuccess) {
+            fwht_rc532_gpu_ddt_state_destroy(state);
+            return NULL;
+        }
+        init_blocks = rc532_gpu_grid_size(static_cast<uint64_t>(total_words), properties, 65535u);
+        rc532_ddt_auxiliary_initialize_zero_kernel<<<init_blocks, kRc532Threads>>>(
+            state->d_zero_survivors, static_cast<uint64_t>(total_words));
+        if (cudaGetLastError() != cudaSuccess) {
+            fwht_rc532_gpu_ddt_state_destroy(state);
+            return NULL;
+        }
+    }
+    if (state->track_v2) {
+        const size_t total_elements = selector_count * domain_size;
+
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_min_v2), total_elements * sizeof(uint8_t));
+        if (error == cudaSuccess) {
+            error = cudaMalloc(reinterpret_cast<void**>(&state->d_key_count_at_min_v2),
+                               total_elements * sizeof(uint8_t));
+        }
+        if (error != cudaSuccess) {
+            fwht_rc532_gpu_ddt_state_destroy(state);
+            return NULL;
+        }
+        init_blocks = rc532_gpu_grid_size(static_cast<uint64_t>(total_elements), properties, 65535u);
+        rc532_ddt_auxiliary_initialize_v2_kernel<<<init_blocks, kRc532Threads>>>(
+            state->d_min_v2, state->d_key_count_at_min_v2, static_cast<uint64_t>(total_elements));
+        if (cudaGetLastError() != cudaSuccess) {
+            fwht_rc532_gpu_ddt_state_destroy(state);
+            return NULL;
+        }
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        fwht_rc532_gpu_ddt_state_destroy(state);
+        return NULL;
+    }
+    return state;
+}
+
+void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
+    if (state == NULL) {
+        return;
+    }
+    if (state->d_zero_survivors != NULL) cudaFree(state->d_zero_survivors);
+    if (state->d_min_v2 != NULL) cudaFree(state->d_min_v2);
+    if (state->d_key_count_at_min_v2 != NULL) cudaFree(state->d_key_count_at_min_v2);
+    if (state->d_histogram != NULL) cudaFree(state->d_histogram);
+    free(state);
+}
+
+fwht_status_t fwht_rc532_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,
+                                              const rc532_exact_key_t* schedule,
+                                              uint32_t input_difference,
+                                              size_t local_index,
+                                              int need_spectrum,
+                                              double* out_spectrum,
+                                              size_t spectrum_length,
+                                              int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    uint16_t* d_subkeys = NULL;
+    cudaDeviceProp properties;
+    unsigned int grid_size;
+    unsigned int reduce_blocks;
+    const uint64_t n = static_cast<uint64_t>(state == NULL ? 0u : state->domain_size);
+
+    if (state == NULL || local_index >= state->selector_count || !rc532_gpu_schedule_valid(schedule) ||
+        (need_spectrum != 0 && (out_spectrum == NULL || spectrum_length != state->domain_size))) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    status = rc532_gpu_prepare(schedule, gpu_device, &d_subkeys, &properties);
+    if (status != FWHT_SUCCESS) {
+        return status;
+    }
+
+    /* Builds the same raw pre-FWHT histogram rc532_gpu_spectrum(..., RC532_GPU_DL_OUTPUT)
+     * would, but keeps it device-resident afterward instead of transforming
+     * immediately, so the DDT accumulator kernel below can read the exact
+     * pre-FWHT counts. When need_spectrum is set (some other output --
+     * ranking/zc/v2/rms/stable/lower-tail -- also wants this key's
+     * spectrum), the histogram is transformed and copied back in place after
+     * the DDT update, avoiding a second, redundant encryption pass. */
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize, properties, 65535u);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(state->d_histogram, 0, n * sizeof(double)), status);
+    if (input_difference == 0u) {
+        const double domain_size_d = static_cast<double>(n);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(state->d_histogram, &domain_size_d, sizeof(domain_size_d),
+                                             cudaMemcpyHostToDevice), status);
+    } else {
+        rc532_gpu_dl_histogram_kernel<<<grid_size, kRc532Threads>>>(
+            d_subkeys, schedule->offset, schedule->rounds, input_difference,
+            static_cast<unsigned int>(__builtin_ctz(input_difference)), state->d_histogram);
+    }
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+
+    reduce_blocks = rc532_gpu_grid_size(n, properties, 65535u);
+    rc532_ddt_auxiliary_update_kernel<<<reduce_blocks, kRc532Threads>>>(
+        state->track_zero ? state->d_zero_survivors + local_index * state->zero_word_count : NULL,
+        state->track_v2 ? state->d_min_v2 + local_index * state->domain_size : NULL,
+        state->track_v2 ? state->d_key_count_at_min_v2 + local_index * state->domain_size : NULL,
+        state->d_histogram,
+        n);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+
+    if (need_spectrum) {
+        status = fwht_batch_f64_cuda_device_async(state->d_histogram, spectrum_length, 1u, 0);
+        if (status != FWHT_SUCCESS) goto cleanup;
+        rc532_gpu_normalize_kernel<<<grid_size, kRc532Threads>>>(state->d_histogram);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(out_spectrum, state->d_histogram,
+                                             spectrum_length * sizeof(*out_spectrum),
+                                             cudaMemcpyDeviceToHost), status);
+    }
+
+cleanup:
+    if (d_subkeys != NULL) cudaFree(d_subkeys);
+    return status;
+}
+
+fwht_status_t fwht_rc532_gpu_ddt_state_finalize(rc532_gpu_ddt_state_t* state,
+                                                uint64_t* out_zero_survivors,
+                                                uint8_t* out_min_v2,
+                                                uint8_t* out_key_count_at_min_v2) {
+    cudaError_t error;
+
+    if (state == NULL) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (state->track_zero && out_zero_survivors != NULL) {
+        error = cudaMemcpy(out_zero_survivors, state->d_zero_survivors,
+                           state->selector_count * state->zero_word_count * sizeof(uint64_t),
+                           cudaMemcpyDeviceToHost);
+        if (error != cudaSuccess) {
+            return rc532_gpu_report(error, __FILE__, __LINE__);
+        }
+    }
+    if (state->track_v2 && out_min_v2 != NULL && out_key_count_at_min_v2 != NULL) {
+        error = cudaMemcpy(out_min_v2, state->d_min_v2,
+                           state->selector_count * state->domain_size * sizeof(uint8_t),
+                           cudaMemcpyDeviceToHost);
+        if (error != cudaSuccess) {
+            return rc532_gpu_report(error, __FILE__, __LINE__);
+        }
+        error = cudaMemcpy(out_key_count_at_min_v2, state->d_key_count_at_min_v2,
+                           state->selector_count * state->domain_size * sizeof(uint8_t),
+                           cudaMemcpyDeviceToHost);
+        if (error != cudaSuccess) {
+            return rc532_gpu_report(error, __FILE__, __LINE__);
+        }
+    }
+    return FWHT_SUCCESS;
 }
 
 fwht_status_t fwht_rc532_gpu_dl_pinned_coefficient(

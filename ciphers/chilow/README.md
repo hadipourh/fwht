@@ -126,6 +126,22 @@ The auxiliary CSVs are opt-in because their packed zero-correlation and
 Walsh-valuation state consume substantial full-domain memory. All sweep CSVs
 record either the single triple or the deterministic sampling seed and count.
 
+`--selectors-file <path>` replaces `--selector-weight` enumeration with an
+explicit list of masks/input-differences (one hex or decimal `uint32` per
+line, `#` comments and blank lines skipped); the two flags are mutually
+exclusive.
+
+For `chilow32_dl_sweep`, `--ddt-v2-csv-output`/`--ddt-zero-csv-output` reuse
+the pre-FWHT derivative histogram already built for each (key,
+input-difference) pair instead of the post-FWHT Walsh spectrum: they report
+the raw DDT cell's 2-adic valuation or exact-zero status across sampled keys,
+capped at `--ddt-top` (default 256). These are DL-only (rejected on
+`chilow32_linear_sweep`) and supported on every backend, including
+`--backend gpu`, which keeps the DDT accumulator arrays device-resident
+across the whole `--num-keys` loop for a selector chunk instead of copying a
+spectrum back per key; the GPU ddt path always live-encrypts, so it cannot be
+combined with `--codebook`.
+
 Boomerang-linear discovery is intentionally not implemented for ChiLow-32.
 
 ## Integral Analysis

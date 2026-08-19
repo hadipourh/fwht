@@ -250,8 +250,6 @@ static int rc532_sweep_parse_options(int argc,
          options->key_count > UINT8_MAX) ||
         (options->ddt_top_is_set && options->ddt_v2_csv_output_path == NULL &&
          options->ddt_zero_csv_output_path == NULL) ||
-        ((options->ddt_v2_csv_output_path != NULL || options->ddt_zero_csv_output_path != NULL) &&
-         options->backend != FWHT_BACKEND_CPU && options->backend != FWHT_BACKEND_OPENMP) ||
         rc532_sweep_paths_conflict(options->csv_output_path, options->zc_csv_output_path) ||
         rc532_sweep_paths_conflict(options->csv_output_path, options->v2_csv_output_path) ||
         rc532_sweep_paths_conflict(options->csv_output_path, options->ddt_v2_csv_output_path) ||
@@ -326,9 +324,10 @@ static void rc532_sweep_print_usage(const char* program, rc532_sweep_kind_t kind
                 : "",
             kind == RC532_SWEEP_DL
                 ? "--ddt-v2-csv-output/--ddt-zero-csv-output reuse the pre-FWHT derivative histogram\n"
-                  "already held for each (key, input-difference) pair; they require --backend cpu or\n"
-                  "--backend openmp. The zero DDT cell at output difference 0 is always excluded: for a\n"
-                  "permutation it is identically zero for every nonzero input difference.\n"
+                  "already held for each (key, input-difference) pair; supported on --backend cpu,\n"
+                  "openmp, and gpu (device-resident). The zero DDT cell at output difference 0 is\n"
+                  "always excluded: for a permutation it is identically zero for every nonzero input\n"
+                  "difference.\n"
                 : "",
             kind == RC532_SWEEP_LINEAR
                 ? "A fixed input mask sweeps output masks; a fixed output mask sweeps input masks."
@@ -763,9 +762,10 @@ static fwht_status_t rc532_sweep_fill_spectrum(const rc532_sweep_options_t* opti
  * pre-FWHT DDT histogram in main() and then transforming it here produces a
  * bit-identical spectrum to the all-in-one
  * rc532_exact_dl_output_spectrum_from_input_difference() used when DDT
- * tracking is not requested. context is always non-NULL here because
- * --ddt-v2-csv-output/--ddt-zero-csv-output require --backend cpu or
- * --backend openmp, both of which create an fwht_context_t in main(). */
+ * tracking is not requested. Only used by main()'s CPU/OpenMP DDT branch --
+ * the GPU DDT branch (rc532_exact_gpu_ddt_state_update) transforms and
+ * normalizes on device instead. context is always non-NULL here because
+ * the CPU/OpenMP backends both create an fwht_context_t in main(). */
 static fwht_status_t rc532_sweep_transform_normalize(fwht_context_t* context,
                                                       double* spectrum,
                                                       size_t spectrum_length) {
@@ -891,6 +891,7 @@ int main(int argc, char** argv) {
     size_t ddt_v2_entry_count = 0u;
     size_t ddt_zero_entry_count = 0u;
     uint64_t ddt_total_zero_count = 0u;
+    rc532_gpu_ddt_state_t* gpu_ddt_state = NULL;
     fwht_context_t* context = NULL;
     fwht_config_t config;
     FILE* output = NULL;
@@ -1120,12 +1121,28 @@ int main(int argc, char** argv) {
                    active_selector_count * spectrum_length);
             memset(key_count_at_min_v2, 0, active_selector_count * spectrum_length);
         }
-        if (need_ddt_zero) memset(ddt_zero_survivors, 0xff, active_selector_count * ddt_zero_bytes);
-        if (need_ddt_v2) {
-            memset(ddt_min_v2,
-                   DISCOVERY_V2_UNSEEN,
-                   active_selector_count * spectrum_length);
-            memset(ddt_key_count_at_min_v2, 0, active_selector_count * spectrum_length);
+        if (need_ddt && options.backend == FWHT_BACKEND_GPU) {
+            /* Device-resident equivalent of the host memsets below: the
+             * accumulator arrays are initialized on device inside _create
+             * and stay there across the whole key loop for this chunk,
+             * copied into ddt_zero_survivors/ddt_min_v2/ddt_key_count_at_min_v2
+             * only once, by _finalize, after the key loop. */
+            gpu_ddt_state = rc532_exact_gpu_ddt_state_create(active_selector_count,
+                                                              need_ddt_zero ? 1 : 0,
+                                                              need_ddt_v2 ? 1 : 0,
+                                                              options.gpu_device);
+            if (gpu_ddt_state == NULL) {
+                fputs("Unable to create the RC5-32 GPU DDT accumulator.\n", stderr);
+                goto cleanup;
+            }
+        } else {
+            if (need_ddt_zero) memset(ddt_zero_survivors, 0xff, active_selector_count * ddt_zero_bytes);
+            if (need_ddt_v2) {
+                memset(ddt_min_v2,
+                       DISCOVERY_V2_UNSEEN,
+                       active_selector_count * spectrum_length);
+                memset(ddt_key_count_at_min_v2, 0, active_selector_count * spectrum_length);
+            }
         }
         if (rms) memset(sum_squared, 0, active_selector_count * spectrum_bytes);
         if (stable) {
@@ -1157,7 +1174,27 @@ int main(int argc, char** argv) {
                 double* spectrum = spectra + local_index * spectrum_length;
                 fwht_status_t status;
 
-                if (need_ddt) {
+                if (need_ddt && options.backend == FWHT_BACKEND_GPU) {
+                    /* Device-resident equivalent of the CPU branch below: the
+                     * histogram is built and reduced into gpu_ddt_state's
+                     * persistent device accumulators without ever leaving the
+                     * GPU. need_spectrum requests the transformed, normalized
+                     * spectrum back too (reusing the same device histogram,
+                     * no second encryption pass) only when some other output
+                     * for this selector also needs it this key. */
+                    const bool need_spectrum = need_ranking || need_zc || need_v2 ||
+                        rms || stable || lower_tail;
+
+                    status = rc532_exact_gpu_ddt_state_update(
+                        gpu_ddt_state,
+                        &schedule,
+                        selectors[selector_start + local_index],
+                        local_index,
+                        need_spectrum ? 1 : 0,
+                        need_spectrum ? spectrum : NULL,
+                        need_spectrum ? spectrum_length : 0u,
+                        options.gpu_device);
+                } else if (need_ddt) {
                     /* DDT tracking needs the raw pre-FWHT derivative histogram,
                      * so split the usual all-in-one fill-and-transform call:
                      * fill the histogram, hook the DDT accumulators on it in
@@ -1223,6 +1260,26 @@ int main(int argc, char** argv) {
                         spectrum,
                         spectrum_length);
                 }
+            }
+        }
+        if (gpu_ddt_state != NULL) {
+            /* Copies the device-resident accumulators (built across the whole
+             * key loop above) into the same host arrays the CPU path fills
+             * directly, so the per-selector collection loop right below --
+             * shared between both backends -- doesn't need to know which
+             * backend produced them. */
+            fwht_status_t ddt_status = rc532_exact_gpu_ddt_state_finalize(
+                gpu_ddt_state,
+                need_ddt_zero ? ddt_zero_survivors : NULL,
+                need_ddt_v2 ? ddt_min_v2 : NULL,
+                need_ddt_v2 ? ddt_key_count_at_min_v2 : NULL);
+
+            rc532_exact_gpu_ddt_state_destroy(gpu_ddt_state);
+            gpu_ddt_state = NULL;
+            if (ddt_status != FWHT_SUCCESS) {
+                fprintf(stderr, "RC5-32 GPU DDT finalize failed: %s.\n",
+                        fwht_error_string(ddt_status));
+                goto cleanup;
             }
         }
         for (size_t local_index = 0u; local_index < active_selector_count; ++local_index) {
@@ -1365,6 +1422,7 @@ int main(int argc, char** argv) {
     result = EXIT_SUCCESS;
 
 cleanup:
+    if (gpu_ddt_state != NULL) rc532_exact_gpu_ddt_state_destroy(gpu_ddt_state);
     if (output != NULL) fclose(output);
     if (zc_output != NULL) fclose(zc_output);
     if (v2_output != NULL) fclose(v2_output);

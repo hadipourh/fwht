@@ -225,8 +225,9 @@ int main(void) {
         }
     }
     {
-        /* ddt outputs require --backend cpu/openmp; the default auto
-         * backend must be rejected even without CUDA available. */
+        /* ddt outputs are supported on every backend, including the default
+         * auto backend -- cpu/openmp run the histogram-hook path directly,
+         * and gpu runs the device-resident accumulator path. */
         char* argv[] = {
             "rc532_dl_sweep", "--key", "000102030405060708090a0b0c0d0e0f",
             "--ddt-v2-csv-output", "ddt_v2.csv"
@@ -235,8 +236,8 @@ int main(void) {
         if (rc532_sweep_parse_options((int)(sizeof(argv) / sizeof(argv[0])),
                                       argv,
                                       RC532_SWEEP_DL,
-                                      &options) == 0) {
-            fputs("RC5 sweep accepted --ddt-v2-csv-output with the auto backend\n", stderr);
+                                      &options) != 0) {
+            fputs("RC5 sweep rejected --ddt-v2-csv-output with the auto backend\n", stderr);
             fclose(output);
             return 1;
         }
