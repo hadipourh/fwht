@@ -260,10 +260,52 @@ __global__ void rc532_gpu_normalize_kernel(double* spectrum) {
     }
 }
 
+__global__ void rc532_gpu_integral_v2_initialize_kernel(uint8_t* min_v2,
+                                                         uint8_t* key_count_at_min_v2,
+                                                         uint64_t n) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < n) {
+        min_v2[index] = UINT8_MAX;
+        key_count_at_min_v2[index] = 0u;
+        index += stride;
+    }
+}
+
+__global__ void rc532_gpu_integral_v2_update_kernel(const double* walsh,
+                                                     uint64_t cube_size,
+                                                     uint8_t* min_v2,
+                                                     uint8_t* key_count_at_min_v2,
+                                                     uint64_t n) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < n) {
+        if (index != 0u) {
+            const long long walsh_integer = __double2ll_rn(walsh[index]);
+            const long long one_count =
+                (static_cast<long long>(cube_size) - walsh_integer) / 2LL;
+            const uint8_t value_v2 = one_count == 0LL
+                ? UINT8_MAX
+                : static_cast<uint8_t>(__ffsll(one_count) - 1);
+            const uint8_t previous_v2 = min_v2[index];
+
+            if (value_v2 < previous_v2) {
+                min_v2[index] = value_v2;
+                key_count_at_min_v2[index] = 1u;
+            } else if (value_v2 == previous_v2) {
+                key_count_at_min_v2[index] =
+                    static_cast<uint8_t>(key_count_at_min_v2[index] + 1u);
+            }
+        }
+        index += stride;
+    }
+}
+
 static int rc532_gpu_schedule_valid(const rc532_exact_key_t* schedule) {
-    return schedule != NULL && rc532_exact_round_window_supported(schedule->total_rounds,
-                                                                    schedule->offset,
-                                                                    schedule->rounds);
+    return schedule != NULL && rc532_exact_round_window_half_supported(
+        schedule->total_rounds, schedule->offset, schedule->rounds, schedule->final_half_round);
 }
 
 static unsigned int rc532_gpu_grid_size(uint64_t work_items,
@@ -596,6 +638,16 @@ struct rc532_gpu_ddt_state {
     bool track_v2;
 };
 
+struct rc532_gpu_integral_v2_state {
+    double* d_walsh;
+    uint8_t* d_min_v2;
+    uint8_t* d_key_count_at_min_v2;
+    uint16_t* d_subkeys;
+    size_t domain_size;
+    int gpu_device;
+    cudaDeviceProp properties;
+};
+
 extern "C" {
 
 void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state);
@@ -724,6 +776,123 @@ void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
     if (state->d_pair_counts != NULL) cudaFree(state->d_pair_counts);
     if (state->d_spectrum != NULL) cudaFree(state->d_spectrum);
     free(state);
+}
+
+void fwht_rc532_gpu_integral_v2_state_destroy(rc532_gpu_integral_v2_state_t* state) {
+    if (state == NULL) {
+        return;
+    }
+    if (state->d_walsh != NULL) cudaFree(state->d_walsh);
+    if (state->d_min_v2 != NULL) cudaFree(state->d_min_v2);
+    if (state->d_key_count_at_min_v2 != NULL) cudaFree(state->d_key_count_at_min_v2);
+    if (state->d_subkeys != NULL) cudaFree(state->d_subkeys);
+    free(state);
+}
+
+rc532_gpu_integral_v2_state_t* fwht_rc532_gpu_integral_v2_state_create(int gpu_device) {
+    rc532_gpu_integral_v2_state_t* state;
+    fwht_status_t status;
+    cudaDeviceProp properties;
+    cudaError_t error;
+    const size_t domain_size = static_cast<size_t>(kRc532DomainSize);
+    unsigned int grid_size;
+
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS || cudaGetDeviceProperties(&properties, gpu_device) != cudaSuccess) {
+        return NULL;
+    }
+    state = static_cast<rc532_gpu_integral_v2_state_t*>(calloc(1u, sizeof(*state)));
+    if (state == NULL) {
+        return NULL;
+    }
+    state->domain_size = domain_size;
+    state->gpu_device = gpu_device;
+    state->properties = properties;
+
+    error = cudaMalloc(reinterpret_cast<void**>(&state->d_subkeys),
+                       RC532_EXACT_SUBKEY_COUNT * sizeof(*state->d_subkeys));
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_walsh),
+                           domain_size * sizeof(*state->d_walsh));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_min_v2),
+                           domain_size * sizeof(*state->d_min_v2));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_key_count_at_min_v2),
+                           domain_size * sizeof(*state->d_key_count_at_min_v2));
+    }
+    if (error != cudaSuccess) {
+        fwht_rc532_gpu_integral_v2_state_destroy(state);
+        return NULL;
+    }
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize, properties, 65535u);
+    rc532_gpu_integral_v2_initialize_kernel<<<grid_size, kRc532Threads>>>(
+        state->d_min_v2, state->d_key_count_at_min_v2, kRc532DomainSize);
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        fwht_rc532_gpu_integral_v2_state_destroy(state);
+        return NULL;
+    }
+    return state;
+}
+
+fwht_status_t fwht_rc532_gpu_integral_v2_state_update(
+    rc532_gpu_integral_v2_state_t* state,
+    const rc532_exact_key_t* schedule,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    const uint64_t cube_size = UINT64_C(1) << rc532_exact_hamming_weight(cube_mask);
+    size_t subkey_count;
+    unsigned int grid_size;
+
+    if (state == NULL || !rc532_gpu_schedule_valid(schedule) || gpu_device != state->gpu_device ||
+        (cube_base & cube_mask) != 0u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    subkey_count = 2u * ((size_t)schedule->total_rounds + 1u);
+    grid_size = rc532_gpu_grid_size(cube_size, state->properties, kRc532CubeMaxBlocks);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(state->d_subkeys, schedule->subkeys,
+                                         subkey_count * sizeof(*state->d_subkeys),
+                                         cudaMemcpyHostToDevice), status);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(state->d_walsh, 0,
+                                         state->domain_size * sizeof(*state->d_walsh)), status);
+    rc532_gpu_cube_histogram_kernel<<<grid_size, kRc532Threads>>>(
+        state->d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+        cube_base, cube_mask, cube_size, state->d_walsh);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    status = fwht_batch_f64_cuda_device_async(state->d_walsh, state->domain_size, 1u, 0);
+    if (status != FWHT_SUCCESS) goto cleanup;
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize, state->properties, 65535u);
+    rc532_gpu_integral_v2_update_kernel<<<grid_size, kRc532Threads>>>(
+        state->d_walsh, cube_size, state->d_min_v2, state->d_key_count_at_min_v2,
+        kRc532DomainSize);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+
+cleanup:
+    return status;
+}
+
+fwht_status_t fwht_rc532_gpu_integral_v2_state_finalize(
+    rc532_gpu_integral_v2_state_t* state,
+    uint8_t* out_min_v2,
+    uint8_t* out_key_count_at_min_v2) {
+    cudaError_t error;
+
+    if (state == NULL || out_min_v2 == NULL || out_key_count_at_min_v2 == NULL) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    error = cudaMemcpy(out_min_v2, state->d_min_v2,
+                       state->domain_size * sizeof(*out_min_v2), cudaMemcpyDeviceToHost);
+    if (error != cudaSuccess) {
+        return rc532_gpu_report(error, __FILE__, __LINE__);
+    }
+    error = cudaMemcpy(out_key_count_at_min_v2, state->d_key_count_at_min_v2,
+                       state->domain_size * sizeof(*out_key_count_at_min_v2),
+                       cudaMemcpyDeviceToHost);
+    return error == cudaSuccess ? FWHT_SUCCESS : rc532_gpu_report(error, __FILE__, __LINE__);
 }
 
 fwht_status_t fwht_rc532_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,

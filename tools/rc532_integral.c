@@ -876,6 +876,7 @@ int main(int argc, char** argv) {
     rc532_integral_options_t options;
     rc532_exact_key_t schedule;
     fwht_context_t* context = NULL;
+    rc532_gpu_integral_v2_state_t* gpu_v2_state = NULL;
     fwht_config_t config;
     double* walsh = NULL;
     uint8_t* min_component_v2 = NULL;
@@ -921,20 +922,27 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
     if (options.all_component_v2) {
-        walsh = (double*)malloc(rc532_exact_required_spectrum_bytes());
-        min_component_v2 = (uint8_t*)malloc(domain_size * sizeof(*min_component_v2));
-        key_count_at_min_component_v2 = (uint8_t*)calloc(
-            domain_size, sizeof(*key_count_at_min_component_v2));
-        if (walsh == NULL || min_component_v2 == NULL || key_count_at_min_component_v2 == NULL) {
-            fputs("Error: unable to allocate all-component v2 state.\n", stderr);
-            free(key_count_at_min_component_v2);
-            free(min_component_v2);
-            free(walsh);
-            free(output_xors);
-            return EXIT_FAILURE;
-        }
-        memset(min_component_v2, UINT8_MAX, domain_size * sizeof(*min_component_v2));
-        if (options.backend != FWHT_BACKEND_GPU) {
+        if (options.backend == FWHT_BACKEND_GPU) {
+            gpu_v2_state = rc532_exact_gpu_integral_v2_state_create(options.gpu_device);
+            if (gpu_v2_state == NULL) {
+                fputs("Error: unable to create GPU all-component v2 state.\n", stderr);
+                free(output_xors);
+                return EXIT_FAILURE;
+            }
+        } else {
+            walsh = (double*)malloc(rc532_exact_required_spectrum_bytes());
+            min_component_v2 = (uint8_t*)malloc(domain_size * sizeof(*min_component_v2));
+            key_count_at_min_component_v2 = (uint8_t*)calloc(
+                domain_size, sizeof(*key_count_at_min_component_v2));
+            if (walsh == NULL || min_component_v2 == NULL || key_count_at_min_component_v2 == NULL) {
+                fputs("Error: unable to allocate all-component v2 state.\n", stderr);
+                free(key_count_at_min_component_v2);
+                free(min_component_v2);
+                free(walsh);
+                free(output_xors);
+                return EXIT_FAILURE;
+            }
+            memset(min_component_v2, UINT8_MAX, domain_size * sizeof(*min_component_v2));
             config = fwht_default_config();
             config.backend = options.backend;
             config.num_threads = options.num_threads;
@@ -944,6 +952,7 @@ int main(int argc, char** argv) {
                 free(key_count_at_min_component_v2);
                 free(min_component_v2);
                 free(walsh);
+                rc532_exact_gpu_integral_v2_state_destroy(gpu_v2_state);
                 free(output_xors);
                 return EXIT_FAILURE;
             }
@@ -965,6 +974,7 @@ int main(int argc, char** argv) {
                                                 options.final_half_round ? 1u : 0u)) {
             fputs("Error: unable to initialize the RC5-32 round window.\n", stderr);
             fwht_destroy_context(context);
+            rc532_exact_gpu_integral_v2_state_destroy(gpu_v2_state);
             free(key_count_at_min_component_v2);
             free(min_component_v2);
             free(walsh);
@@ -973,12 +983,11 @@ int main(int argc, char** argv) {
         }
         if (options.all_component_v2) {
             if (options.backend == FWHT_BACKEND_GPU) {
-                status = rc532_exact_gpu_cube_output_walsh(&schedule,
-                                                           options.cube_base,
-                                                           options.cube_mask,
-                                                           walsh,
-                                                           domain_size,
-                                                           options.gpu_device);
+                status = rc532_exact_gpu_integral_v2_state_update(gpu_v2_state,
+                                                                    &schedule,
+                                                                    options.cube_base,
+                                                                    options.cube_mask,
+                                                                    options.gpu_device);
             } else {
                 status = rc532_exact_cube_output_histogram(&schedule,
                                                            options.cube_base,
@@ -990,16 +999,18 @@ int main(int argc, char** argv) {
                 }
             }
             if (status != FWHT_SUCCESS ||
-                !update_component_v2(walsh,
-                                     domain_size,
-                                     cube_size,
-                                     min_component_v2,
-                                     key_count_at_min_component_v2)) {
+                (options.backend != FWHT_BACKEND_GPU &&
+                 !update_component_v2(walsh,
+                                      domain_size,
+                                      cube_size,
+                                      min_component_v2,
+                                      key_count_at_min_component_v2))) {
                 if (status != FWHT_SUCCESS) {
                     fprintf(stderr, "Error: RC5-32 all-component integral analysis failed: %s.\n",
                             fwht_error_string(status));
                 }
                 fwht_destroy_context(context);
+                rc532_exact_gpu_integral_v2_state_destroy(gpu_v2_state);
                 free(key_count_at_min_component_v2);
                 free(min_component_v2);
                 free(walsh);
@@ -1020,6 +1031,7 @@ int main(int argc, char** argv) {
         if (status != FWHT_SUCCESS) {
             fprintf(stderr, "Error: RC5-32 cube output XOR failed: %s.\n", fwht_error_string(status));
             fwht_destroy_context(context);
+            rc532_exact_gpu_integral_v2_state_destroy(gpu_v2_state);
             free(key_count_at_min_component_v2);
             free(min_component_v2);
             free(walsh);
@@ -1049,6 +1061,7 @@ int main(int argc, char** argv) {
                       constant_parity_basis_count)) {
         fprintf(stderr, "Error: unable to write %s.\n", options.report_output_path);
         fwht_destroy_context(context);
+        rc532_exact_gpu_integral_v2_state_destroy(gpu_v2_state);
         free(key_count_at_min_component_v2);
         free(min_component_v2);
         free(walsh);
@@ -1059,6 +1072,24 @@ int main(int argc, char** argv) {
         free(output_xors);
         return EXIT_SUCCESS;
     }
+    if (options.backend == FWHT_BACKEND_GPU) {
+        min_component_v2 = (uint8_t*)malloc(domain_size * sizeof(*min_component_v2));
+        key_count_at_min_component_v2 = (uint8_t*)malloc(
+            domain_size * sizeof(*key_count_at_min_component_v2));
+        if (min_component_v2 == NULL || key_count_at_min_component_v2 == NULL ||
+            rc532_exact_gpu_integral_v2_state_finalize(gpu_v2_state,
+                                                        min_component_v2,
+                                                        key_count_at_min_component_v2) != FWHT_SUCCESS) {
+            fputs("Error: unable to finalize GPU all-component v2 state.\n", stderr);
+            fwht_destroy_context(context);
+            rc532_exact_gpu_integral_v2_state_destroy(gpu_v2_state);
+            free(key_count_at_min_component_v2);
+            free(min_component_v2);
+            free(walsh);
+            free(output_xors);
+            return EXIT_FAILURE;
+        }
+    }
     if (!report_component_v2(min_component_v2,
                              key_count_at_min_component_v2,
                              domain_size,
@@ -1066,6 +1097,7 @@ int main(int argc, char** argv) {
                              options.v2_top_k,
                              options.v2_csv_output_path)) {
         fwht_destroy_context(context);
+        rc532_exact_gpu_integral_v2_state_destroy(gpu_v2_state);
         free(key_count_at_min_component_v2);
         free(min_component_v2);
         free(walsh);
@@ -1073,6 +1105,7 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
     fwht_destroy_context(context);
+    rc532_exact_gpu_integral_v2_state_destroy(gpu_v2_state);
     free(key_count_at_min_component_v2);
     free(min_component_v2);
     free(walsh);

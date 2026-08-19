@@ -150,6 +150,9 @@ fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(
  * pass 0 for either one not needed. */
 typedef struct rc532_gpu_ddt_state rc532_gpu_ddt_state_t;
 
+/* Persistent device-side accumulator for all-component integral v2 analysis. */
+typedef struct rc532_gpu_integral_v2_state rc532_gpu_integral_v2_state_t;
+
 rc532_gpu_ddt_state_t* rc532_exact_gpu_ddt_state_create(size_t selector_count,
                                                          int track_zero,
                                                          int track_v2,
@@ -172,6 +175,19 @@ fwht_status_t rc532_exact_gpu_ddt_state_finalize(rc532_gpu_ddt_state_t* state,
                                                  uint64_t* out_zero_survivors,
                                                  uint8_t* out_min_v2,
                                                  uint8_t* out_key_count_at_min_v2);
+
+rc532_gpu_integral_v2_state_t* rc532_exact_gpu_integral_v2_state_create(int gpu_device);
+void rc532_exact_gpu_integral_v2_state_destroy(rc532_gpu_integral_v2_state_t* state);
+fwht_status_t rc532_exact_gpu_integral_v2_state_update(
+    rc532_gpu_integral_v2_state_t* state,
+    const rc532_exact_key_t* schedule,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int gpu_device);
+fwht_status_t rc532_exact_gpu_integral_v2_state_finalize(
+    rc532_gpu_integral_v2_state_t* state,
+    uint8_t* out_min_v2,
+    uint8_t* out_key_count_at_min_v2);
 
 fwht_status_t rc532_exact_gpu_dl_pinned_coefficient(
     const rc532_exact_key_t* schedule,
