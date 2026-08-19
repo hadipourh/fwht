@@ -542,6 +542,8 @@ struct rc532_gpu_ddt_state {
 
 extern "C" {
 
+void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state);
+
 fwht_status_t fwht_rc532_gpu_linear_input_spectrum_from_output_mask(
     const rc532_exact_key_t* schedule, uint32_t output_mask, double* spectrum,
     size_t spectrum_length, int gpu_device) {
