@@ -25,9 +25,10 @@ static uint16_t rotr16(uint16_t value, unsigned int amount) {
 }
 
 static int schedule_valid(const rc532_exact_key_t* schedule) {
-    return schedule != NULL && rc532_exact_round_window_supported(schedule->total_rounds,
-                                                                    schedule->offset,
-                                                                    schedule->rounds);
+    return schedule != NULL && rc532_exact_round_window_half_supported(schedule->total_rounds,
+                                                                         schedule->offset,
+                                                                         schedule->rounds,
+                                                                         schedule->final_half_round);
 }
 
 static fwht_status_t validate_analysis(const rc532_exact_key_t* schedule, size_t length) {
@@ -85,9 +86,20 @@ int rc532_exact_rounds_supported(unsigned int total_rounds) {
 int rc532_exact_round_window_supported(unsigned int total_rounds,
                                        unsigned int offset,
                                        unsigned int rounds) {
+    return rc532_exact_round_window_half_supported(total_rounds, offset, rounds, 0u);
+}
+
+int rc532_exact_round_window_half_supported(unsigned int total_rounds,
+                                            unsigned int offset,
+                                            unsigned int rounds,
+                                            unsigned int final_half_round) {
     if (!rc532_exact_rounds_supported(total_rounds) || rounds == 0u) return 0;
-    if (offset == 0u) return rounds <= total_rounds;
-    return offset <= total_rounds && rounds <= total_rounds - offset + 1u;
+    if (final_half_round > 1u) return 0;
+    if (offset == 0u) {
+        return rounds <= total_rounds && (!final_half_round || rounds < total_rounds);
+    }
+    return offset <= total_rounds && rounds <= total_rounds - offset + 1u &&
+           (!final_half_round || rounds < total_rounds - offset + 1u);
 }
 
 int rc532_exact_init_key_bytes(rc532_exact_key_t* schedule,
@@ -138,11 +150,20 @@ int rc532_exact_init_key(rc532_exact_key_t* schedule,
 int rc532_exact_set_round_window(rc532_exact_key_t* schedule,
                                   unsigned int offset,
                                   unsigned int rounds) {
-    if (schedule == NULL || !rc532_exact_round_window_supported(schedule->total_rounds, offset, rounds)) {
+    return rc532_exact_set_round_window_half(schedule, offset, rounds, 0u);
+}
+
+int rc532_exact_set_round_window_half(rc532_exact_key_t* schedule,
+                                       unsigned int offset,
+                                       unsigned int rounds,
+                                       unsigned int final_half_round) {
+    if (schedule == NULL || !rc532_exact_round_window_half_supported(
+            schedule->total_rounds, offset, rounds, final_half_round)) {
         return 0;
     }
     schedule->offset = offset;
     schedule->rounds = rounds;
+    schedule->final_half_round = final_half_round;
     return 1;
 }
 
@@ -166,6 +187,9 @@ uint32_t rc532_exact_encrypt_block(const rc532_exact_key_t* schedule, uint32_t p
         a = (uint16_t)(rotl16((uint16_t)(a ^ b), b) + schedule->subkeys[2u * round_index]);
         b = (uint16_t)(rotl16((uint16_t)(b ^ a), a) + schedule->subkeys[2u * round_index + 1u]);
     }
+    if (schedule->final_half_round != 0u) {
+        a = (uint16_t)(rotl16((uint16_t)(a ^ b), b) + schedule->subkeys[2u * round_index]);
+    }
     return (uint32_t)a | ((uint32_t)b << RC532_EXACT_WORD_BITS);
 }
 
@@ -178,6 +202,9 @@ uint32_t rc532_exact_decrypt_block(const rc532_exact_key_t* schedule, uint32_t c
     b = (uint16_t)(ciphertext >> RC532_EXACT_WORD_BITS);
     round_index = schedule->offset == 0u ? schedule->rounds + 1u
                                          : schedule->offset + schedule->rounds;
+    if (schedule->final_half_round != 0u) {
+        a = (uint16_t)(rotr16((uint16_t)(a - schedule->subkeys[2u * round_index]), b) ^ b);
+    }
     while (round_index > (schedule->offset == 0u ? 1u : schedule->offset)) {
         --round_index;
         b = (uint16_t)(rotr16((uint16_t)(b - schedule->subkeys[2u * round_index + 1u]), a) ^ a);

@@ -39,6 +39,7 @@ __device__ __forceinline__ uint16_t rc532_gpu_rotl16(uint16_t value, unsigned in
 __device__ __forceinline__ uint32_t rc532_gpu_encrypt_block(const uint16_t* subkeys,
                                                               unsigned int offset,
                                                               unsigned int rounds,
+                                                              unsigned int final_half_round,
                                                               uint32_t plaintext) {
     uint16_t a = static_cast<uint16_t>(plaintext);
     uint16_t b = static_cast<uint16_t>(plaintext >> RC532_EXACT_WORD_BITS);
@@ -55,6 +56,10 @@ __device__ __forceinline__ uint32_t rc532_gpu_encrypt_block(const uint16_t* subk
                                   subkeys[2u * round_index]);
         b = static_cast<uint16_t>(rc532_gpu_rotl16(static_cast<uint16_t>(b ^ a), a) +
                                   subkeys[2u * round_index + 1u]);
+    }
+    if (final_half_round != 0u) {
+        a = static_cast<uint16_t>(rc532_gpu_rotl16(static_cast<uint16_t>(a ^ b), b) +
+                                  subkeys[2u * round_index]);
     }
     return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << RC532_EXACT_WORD_BITS);
 }
@@ -75,12 +80,13 @@ __device__ __forceinline__ uint32_t rc532_gpu_cube_input(uint64_t cube_index,
 __global__ void rc532_gpu_linear_input_kernel(const uint16_t* subkeys,
                                                 unsigned int offset,
                                                 unsigned int rounds,
+                                                unsigned int final_half_round,
                                                 uint32_t output_mask,
                                                 double* spectrum) {
     uint64_t input = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     while (input < kRc532DomainSize) {
-        const uint32_t output = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+        const uint32_t output = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
                                                          static_cast<uint32_t>(input));
         spectrum[input] = __popc(output & output_mask) & 1u ? -1.0 : 1.0;
         input += stride;
@@ -90,13 +96,15 @@ __global__ void rc532_gpu_linear_input_kernel(const uint16_t* subkeys,
 __global__ void rc532_gpu_linear_output_histogram_kernel(const uint16_t* subkeys,
                                                            unsigned int offset,
                                                            unsigned int rounds,
+                                                           unsigned int final_half_round,
                                                            uint32_t input_mask,
                                                            double* histogram) {
     uint64_t input = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     while (input < kRc532DomainSize) {
         const uint32_t input32 = static_cast<uint32_t>(input);
-        const uint32_t output = rc532_gpu_encrypt_block(subkeys, offset, rounds, input32);
+        const uint32_t output = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+                                 final_half_round, input32);
         atomicAdd(histogram + output, __popc(input32 & input_mask) & 1u ? -1.0 : 1.0);
         input += stride;
     }
@@ -105,6 +113,7 @@ __global__ void rc532_gpu_linear_output_histogram_kernel(const uint16_t* subkeys
 __global__ void rc532_gpu_dl_histogram_kernel(const uint16_t* subkeys,
                                                unsigned int offset,
                                                unsigned int rounds,
+                                               unsigned int final_half_round,
                                                uint32_t input_difference,
                                                unsigned int split_bit,
                                                double* histogram) {
@@ -113,9 +122,9 @@ __global__ void rc532_gpu_dl_histogram_kernel(const uint16_t* subkeys,
     const uint64_t lower_mask = split_bit == 0u ? 0u : (UINT64_C(1) << split_bit) - 1u;
     while (pair_index < kRc532DomainSize / 2u) {
         const uint64_t input = (pair_index & lower_mask) | ((pair_index & ~lower_mask) << 1u);
-        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
                                                        static_cast<uint32_t>(input));
-        const uint32_t right = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+        const uint32_t right = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
                                                         static_cast<uint32_t>(input ^ input_difference));
         atomicAdd(histogram + (left ^ right), 2.0);
         pair_index += stride;
@@ -125,6 +134,7 @@ __global__ void rc532_gpu_dl_histogram_kernel(const uint16_t* subkeys,
 __global__ void rc532_gpu_dl_pair_count_kernel(const uint16_t* subkeys,
                                                 unsigned int offset,
                                                 unsigned int rounds,
+                                                unsigned int final_half_round,
                                                 uint32_t input_difference,
                                                 unsigned int split_bit,
                                                 uint32_t* pair_counts) {
@@ -134,9 +144,9 @@ __global__ void rc532_gpu_dl_pair_count_kernel(const uint16_t* subkeys,
 
     while (pair_index < kRc532DomainSize / 2u) {
         const uint64_t input = (pair_index & lower_mask) | ((pair_index & ~lower_mask) << 1u);
-        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
                                                        static_cast<uint32_t>(input));
-        const uint32_t right = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+        const uint32_t right = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
                                                         static_cast<uint32_t>(input ^ input_difference));
 
         atomicAdd(pair_counts + static_cast<size_t>(left ^ right), 1u);
@@ -160,6 +170,7 @@ __global__ void rc532_gpu_expand_pair_counts_kernel(const uint32_t* pair_counts,
 __global__ void rc532_gpu_dl_pinned_kernel(const uint16_t* subkeys,
                                            unsigned int offset,
                                            unsigned int rounds,
+                                           unsigned int final_half_round,
                                            uint32_t input_difference,
                                            uint32_t output_mask,
                                            unsigned int split_bit,
@@ -172,10 +183,10 @@ __global__ void rc532_gpu_dl_pinned_kernel(const uint16_t* subkeys,
 
     while (pair_index < kRc532DomainSize / 2u) {
         const uint64_t input = (pair_index & lower_mask) | ((pair_index & ~lower_mask) << 1u);
-        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
                                                        static_cast<uint32_t>(input));
         const uint32_t right = rc532_gpu_encrypt_block(
-            subkeys, offset, rounds, static_cast<uint32_t>(input ^ input_difference));
+            subkeys, offset, rounds, final_half_round, static_cast<uint32_t>(input ^ input_difference));
 
         sum += (__popc((left ^ right) & output_mask) & 1u) != 0u ? -1LL : 1LL;
         pair_index += stride;
@@ -197,6 +208,7 @@ __global__ void rc532_gpu_dl_pinned_kernel(const uint16_t* subkeys,
 __global__ void rc532_gpu_cube_output_xor_kernel(const uint16_t* subkeys,
                                                    unsigned int offset,
                                                    unsigned int rounds,
+                                                   unsigned int final_half_round,
                                                    uint32_t cube_base,
                                                    uint32_t cube_mask,
                                                    uint64_t cube_size,
@@ -207,7 +219,8 @@ __global__ void rc532_gpu_cube_output_xor_kernel(const uint16_t* subkeys,
     uint32_t partial_output_xor = 0u;
     while (cube_index < cube_size) {
         partial_output_xor ^= rc532_gpu_encrypt_block(
-            subkeys, offset, rounds, rc532_gpu_cube_input(cube_index, cube_base, cube_mask));
+            subkeys, offset, rounds, final_half_round,
+            rc532_gpu_cube_input(cube_index, cube_base, cube_mask));
         cube_index += stride;
     }
     partial_xors[threadIdx.x] = partial_output_xor;
@@ -222,6 +235,7 @@ __global__ void rc532_gpu_cube_output_xor_kernel(const uint16_t* subkeys,
 __global__ void rc532_gpu_cube_histogram_kernel(const uint16_t* subkeys,
                                                   unsigned int offset,
                                                   unsigned int rounds,
+                                                  unsigned int final_half_round,
                                                   uint32_t cube_base,
                                                   uint32_t cube_mask,
                                                   uint64_t cube_size,
@@ -230,7 +244,8 @@ __global__ void rc532_gpu_cube_histogram_kernel(const uint16_t* subkeys,
     uint64_t cube_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     while (cube_index < cube_size) {
         const uint32_t output = rc532_gpu_encrypt_block(
-            subkeys, offset, rounds, rc532_gpu_cube_input(cube_index, cube_base, cube_mask));
+            subkeys, offset, rounds, final_half_round,
+            rc532_gpu_cube_input(cube_index, cube_base, cube_mask));
         atomicAdd(histogram + output, 1.0);
         cube_index += stride;
     }
@@ -328,19 +343,21 @@ static fwht_status_t rc532_gpu_spectrum(const rc532_exact_key_t* schedule,
                                          spectrum_length * sizeof(*d_spectrum)), status);
     if (kind == RC532_GPU_LINEAR_INPUT) {
         rc532_gpu_linear_input_kernel<<<grid_size, kRc532Threads>>>(d_subkeys, schedule->offset,
-                                                                      schedule->rounds, selector, d_spectrum);
+                                                                      schedule->rounds, schedule->final_half_round,
+                                                                      selector, d_spectrum);
     } else {
         RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_spectrum, 0, spectrum_length * sizeof(*d_spectrum)), status);
         if (kind == RC532_GPU_LINEAR_OUTPUT) {
             rc532_gpu_linear_output_histogram_kernel<<<grid_size, kRc532Threads>>>(
-                d_subkeys, schedule->offset, schedule->rounds, selector, d_spectrum);
+                d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+                selector, d_spectrum);
         } else if (selector == 0u) {
             const double domain_size = static_cast<double>(kRc532DomainSize);
             RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(d_spectrum, &domain_size, sizeof(domain_size),
                                                   cudaMemcpyHostToDevice), status);
         } else {
             rc532_gpu_dl_histogram_kernel<<<grid_size, kRc532Threads>>>(
-                d_subkeys, schedule->offset, schedule->rounds, selector,
+                d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round, selector,
                 static_cast<unsigned int>(__builtin_ctz(selector)), d_spectrum);
         }
     }
@@ -384,7 +401,8 @@ static fwht_status_t rc532_gpu_dl_pinned_coefficient(const rc532_exact_key_t* sc
     RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_block_sums),
                                          grid_size * sizeof(*d_block_sums)), status);
     rc532_gpu_dl_pinned_kernel<<<grid_size, kRc532Threads>>>(
-        d_subkeys, schedule->offset, schedule->rounds, input_difference, output_mask,
+        d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+        input_difference, output_mask,
         static_cast<unsigned int>(__builtin_ctz(input_difference)), d_block_sums);
     RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
     block_sums = static_cast<long long*>(malloc(grid_size * sizeof(*block_sums)));
@@ -428,7 +446,8 @@ static fwht_status_t rc532_gpu_cube_output_xor(const rc532_exact_key_t* schedule
     RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_block_output_xors),
                                          grid_size * sizeof(*d_block_output_xors)), status);
     rc532_gpu_cube_output_xor_kernel<<<grid_size, kRc532Threads>>>(
-        d_subkeys, schedule->offset, schedule->rounds, cube_base, cube_mask, cube_size, d_block_output_xors);
+        d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+        cube_base, cube_mask, cube_size, d_block_output_xors);
     RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
     block_output_xors = static_cast<uint32_t*>(malloc(grid_size * sizeof(*block_output_xors)));
     if (block_output_xors == NULL) {
@@ -471,7 +490,8 @@ static fwht_status_t rc532_gpu_cube_output_walsh(const rc532_exact_key_t* schedu
                                          walsh_length * sizeof(*d_walsh)), status);
     RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_walsh, 0, walsh_length * sizeof(*d_walsh)), status);
     rc532_gpu_cube_histogram_kernel<<<grid_size, kRc532Threads>>>(
-        d_subkeys, schedule->offset, schedule->rounds, cube_base, cube_mask, cube_size, d_walsh);
+        d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+        cube_base, cube_mask, cube_size, d_walsh);
     RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
     status = fwht_batch_f64_cuda_device_async(d_walsh, walsh_length, 1u, 0);
     if (status != FWHT_SUCCESS) goto cleanup;
@@ -742,7 +762,8 @@ fwht_status_t fwht_rc532_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,
                                              cudaMemcpyHostToDevice), status);
     } else {
         rc532_gpu_dl_pair_count_kernel<<<grid_size, kRc532Threads>>>(
-            state->d_subkeys, schedule->offset, schedule->rounds, input_difference,
+            state->d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+            input_difference,
             static_cast<unsigned int>(__builtin_ctz(input_difference)), state->d_pair_counts);
     }
     RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);

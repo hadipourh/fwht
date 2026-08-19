@@ -55,7 +55,18 @@ select its execution window:
 If `--rounds` is omitted, the window ends at `--total-rounds`. For example, a
 16-round computation is exactly the composition of `--offset 0 --rounds 7`
 and `--offset 8 --rounds 9`. Every requested round is a complete standard RC5
-round; there is no special final round.
+round. Passing `--final-half-round` additionally applies the first update of
+the next conventional round,
+
+```text
+A = ROTL16(A xor B, B) + S[2*i]
+```
+
+without updating `B`. Thus `--total-rounds 3 --offset 0 --rounds 2
+--final-half-round` selects $2.5$ rounds. A final half round is valid only
+when the expanded key schedule contains that next round. It is available to
+all RC5 linear, differential-linear, selector-sweep, and integral CLIs on CPU,
+OpenMP, and GPU backends.
 
 ## Analysis Domain
 
@@ -173,7 +184,7 @@ accumulators. `--chunk-size` controls how many selectors remain resident;
 ```sh
 ./build/rc532_integral \
   --key 00000000000000000000000000000000 \
-  --total-rounds 9 --offset 0 --rounds 9 \
+  --total-rounds 3 --offset 0 --rounds 2 --final-half-round \
   --cube-base 0 --cube-mask 0x0000ffff \
   --backend openmp
 ```

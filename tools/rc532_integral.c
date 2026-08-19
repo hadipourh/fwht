@@ -29,6 +29,7 @@ typedef struct {
     bool key_count_is_set;
     bool seed_is_set;
     bool rounds_is_set;
+    bool final_half_round;
     bool cube_mask_is_set;
     bool cube_mask_sweep;
     bool all_component_v2;
@@ -66,6 +67,7 @@ static void print_usage(const char* program) {
             "  --total-rounds <n>          Expanded RC5-16 round count (default: 12).\n"
             "  --offset <n>                First conventional round; zero includes initial whitening (default: 0).\n"
             "  --rounds <n>                Window length; default is through the final expanded round.\n"
+            "  --final-half-round           Apply the A update of the next conventional round.\n"
             "  --cube-mask <hex32>         Free coordinates in the 32-bit plaintext block.\n"
             "  --cube-mask-sweep           Evaluate 32 cubes with exactly one inactive input bit.\n"
             "  --cube-base <hex32>         Fixed plaintext-block coordinates (default: 0).\n"
@@ -291,6 +293,10 @@ static int parse_options(int argc, char** argv, rc532_integral_options_t* option
             options->rounds_is_set = true;
             continue;
         }
+        if (strcmp(argument, "--final-half-round") == 0) {
+            options->final_half_round = true;
+            continue;
+        }
         if (strcmp(argument, "--cube-mask") == 0) {
             if (++index >= argc || !parse_u32(argv[index], &options->cube_mask)) {
                 fputs("Error: --cube-mask expects a 32-bit hexadecimal value.\n", stderr);
@@ -389,7 +395,10 @@ static int parse_options(int argc, char** argv, rc532_integral_options_t* option
             ? options->total_rounds
             : options->total_rounds - options->offset + 1u;
     }
-    if (!rc532_exact_round_window_supported(options->total_rounds, options->offset, options->rounds)) {
+    if (!rc532_exact_round_window_half_supported(options->total_rounds,
+                                                  options->offset,
+                                                  options->rounds,
+                                                  options->final_half_round ? 1u : 0u)) {
         fputs("Error: invalid --offset/--rounds window for --total-rounds.\n", stderr);
         return -1;
     }
@@ -442,6 +451,7 @@ static void print_plan(const rc532_integral_options_t* options) {
     printf("RC5-16/r/16 exact 32-bit-block integral analysis\n");
     printf("  total rounds: %u\n", options->total_rounds);
     printf("  offset/window: %u/%u\n", options->offset, options->rounds);
+    if (options->final_half_round) puts("  final half round: enabled");
     printf("  cube base/mask: 0x%08" PRIx32 "/0x%08" PRIx32 "\n",
            options->cube_base,
            options->cube_mask);
@@ -607,6 +617,7 @@ static int write_report(const char* output_path,
     fputs("RC5-16/r/16 exact 32-bit-block integral results\n", output);
     fprintf(output, "total rounds: %u\n", options->total_rounds);
     fprintf(output, "offset/window: %u/%u\n", options->offset, options->rounds);
+    fprintf(output, "final half round: %s\n", options->final_half_round ? "enabled" : "disabled");
     fprintf(output, "cube base/mask: 0x%08" PRIx32 "/0x%08" PRIx32 "\n",
             options->cube_base,
             options->cube_mask);
@@ -948,7 +959,10 @@ int main(int argc, char** argv) {
             sample_key(&random_state, sampled_key);
         }
         if (!rc532_exact_init_key(&schedule, master_key, options.total_rounds) ||
-            !rc532_exact_set_round_window(&schedule, options.offset, options.rounds)) {
+            !rc532_exact_set_round_window_half(&schedule,
+                                                options.offset,
+                                                options.rounds,
+                                                options.final_half_round ? 1u : 0u)) {
             fputs("Error: unable to initialize the RC5-32 round window.\n", stderr);
             fwht_destroy_context(context);
             free(key_count_at_min_component_v2);

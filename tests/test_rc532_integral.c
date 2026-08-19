@@ -64,16 +64,20 @@ int main(void) {
         char* argv[] = {
             "rc532_integral", "--total-rounds", "12", "--offset", "4", "--rounds", "3",
             "--num-keys", "2", "--seed", "0x1234", "--cube-mask", "0xf",
-            "--backend", "cpu", "--report-output", "report.txt"
+            "--final-half-round", "--backend", "cpu", "--report-output", "report.txt"
         };
 
         if (parse_options((int)(sizeof(argv) / sizeof(argv[0])), argv, &options) != 0 ||
             options.total_rounds != 12u || options.offset != 4u || options.rounds != 3u ||
+            !options.final_half_round ||
             !options.key_count_is_set || options.key_count != 2u ||
             options.seed != UINT64_C(0x1234) || options.cube_mask != UINT32_C(0xf) ||
             options.backend != FWHT_BACKEND_CPU ||
             !rc532_exact_init_key(&schedule, options.key, options.total_rounds) ||
-            !rc532_exact_set_round_window(&schedule, options.offset, options.rounds)) {
+            !rc532_exact_set_round_window_half(&schedule,
+                                                options.offset,
+                                                options.rounds,
+                                                options.final_half_round ? 1u : 0u)) {
             fputs("RC5 integral option parsing mismatch\n", stderr);
             return 1;
         }

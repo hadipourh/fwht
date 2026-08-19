@@ -46,6 +46,7 @@ typedef struct {
     bool key_count_is_set;
     bool seed_is_set;
     bool rounds_is_set;
+    bool final_half_round;
     bool fixed_input_side;
     bool fixed_side_is_set;
     bool v2_top_is_set;
@@ -152,6 +153,10 @@ static int rc532_sweep_parse_options(int argc,
             options->dry_run = true;
             continue;
         }
+        if (strcmp(argument, "--final-half-round") == 0) {
+            options->final_half_round = true;
+            continue;
+        }
         if (++index >= argc) return -1;
         if (strcmp(argument, "--total-rounds") == 0) {
             if (!rc532_sweep_parse_rounds(argv[index], &options->total_rounds)) return -1;
@@ -233,9 +238,10 @@ static int rc532_sweep_parse_options(int argc,
             ? options->total_rounds
             : options->total_rounds - options->offset + 1u;
     }
-    if (!rc532_exact_round_window_supported(options->total_rounds,
-                                             options->offset,
-                                             options->rounds) ||
+    if (!rc532_exact_round_window_half_supported(options->total_rounds,
+                                                  options->offset,
+                                                  options->rounds,
+                                                  options->final_half_round ? 1u : 0u) ||
         (options->v2_top_is_set && options->v2_csv_output_path == NULL) ||
         (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE &&
          (options->csv_output_path == NULL || !options->key_count_is_set ||
@@ -272,7 +278,7 @@ static int rc532_sweep_parse_options(int argc,
 
 static void rc532_sweep_print_usage(const char* program, rc532_sweep_kind_t kind) {
     fprintf(stderr,
-            "Usage: %s [--total-rounds <n>] [--offset <n>] [--rounds <n>] \\\n"
+            "Usage: %s [--total-rounds <n>] [--offset <n>] [--rounds <n>] [--final-half-round] \\\n"
             "       (--key <hex128> | --num-keys <n> [--seed <u64>]) \\\n"
             "       [--csv-output <path> | --zc-csv-output <path> | --v2-csv-output <path>] [options]\n"
             "\n"
@@ -282,6 +288,7 @@ static void rc532_sweep_print_usage(const char* program, rc532_sweep_kind_t kind
             "  --total-rounds <n>     Expanded RC5 round count (default: 12).\n"
             "  --offset <n>           First conventional round; zero includes whitening.\n"
             "  --rounds <n>           RC5 round-window length (default: through the final round).\n"
+            "  --final-half-round     Apply the A update of the next conventional round.\n"
             "  --key <hex128>         One 128-bit RC5 key, in byte order as written.\n"
             "  --num-keys <n>         Deterministically sample n master keys.\n"
             "  --seed <u64>           Seed for sampled keys; random when omitted.\n"
@@ -799,6 +806,7 @@ static void rc532_sweep_print_plan(const rc532_sweep_options_t* options,
            kind == RC532_SWEEP_LINEAR ? "linear" : "differential-linear");
     printf("  total rounds: %u\n  offset/window: %u/%u\n",
            options->total_rounds, options->offset, options->rounds);
+    if (options->final_half_round) puts("  final half round: enabled");
     if (kind == RC532_SWEEP_LINEAR) {
         printf("  fixed side: %s\n", options->fixed_input_side ? "input" : "output");
     }
@@ -1161,7 +1169,10 @@ int main(int argc, char** argv) {
             if (options.key_is_set) memcpy(key, options.key, sizeof(key));
             else rc532_sweep_sample_key(&state, key);
             if (!rc532_exact_init_key(&schedule, key, options.total_rounds) ||
-                !rc532_exact_set_round_window(&schedule, options.offset, options.rounds)) {
+                !rc532_exact_set_round_window_half(&schedule,
+                                                    options.offset,
+                                                    options.rounds,
+                                                    options.final_half_round ? 1u : 0u)) {
                 fputs("Unable to initialize the RC5-32 round window.\n", stderr);
                 goto cleanup;
             }

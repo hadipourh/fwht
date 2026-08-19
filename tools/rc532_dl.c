@@ -32,6 +32,7 @@ typedef struct {
     bool key_count_is_set;
     bool seed_is_set;
     bool rounds_is_set;
+    bool final_half_round;
     bool input_difference_is_set;
     bool output_mask_is_set;
     bool use_codebook;
@@ -59,6 +60,7 @@ static void print_usage(const char* program) {
             "  --total-rounds <n>        Expanded RC5-16 round count (default: 12).\n"
             "  --offset <n>              First conventional round; zero includes whitening (default: 0).\n"
             "  --rounds <n>              Complete-round window length; default ends at total rounds.\n"
+            "  --final-half-round        Apply the A update of the next conventional round.\n"
             "  --input-difference <hex32> Difference across the entire 32-bit plaintext block.\n"
             "  --output-mask <hex32>     With --input-difference, evaluate only that pair directly.\n"
             "  --backend <name>          auto, cpu, openmp, or gpu (default: auto).\n"
@@ -213,6 +215,10 @@ static int parse_options(int argc, char** argv, rc532_dl_options_t* options) {
             options->verbose = true;
             continue;
         }
+        if (strcmp(argument, "--final-half-round") == 0) {
+            options->final_half_round = true;
+            continue;
+        }
         if (++index >= argc) return -1;
         if (strcmp(argument, "--key") == 0) {
             if (!parse_key(argv[index], options->key)) return -1;
@@ -265,7 +271,10 @@ static int parse_options(int argc, char** argv, rc532_dl_options_t* options) {
         options->rounds = options->offset == 0u ? options->total_rounds
                                                  : options->total_rounds - options->offset + 1u;
     }
-    if (!rc532_exact_round_window_supported(options->total_rounds, options->offset, options->rounds) ||
+    if (!rc532_exact_round_window_half_supported(options->total_rounds,
+                                                  options->offset,
+                                                  options->rounds,
+                                                  options->final_half_round ? 1u : 0u) ||
         (options->backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) ||
         (options->backend == FWHT_BACKEND_GPU && !fwht_has_gpu()) ||
         (options->backend == FWHT_BACKEND_GPU && options->use_codebook)) return -1;
@@ -276,6 +285,7 @@ static void print_pinned_plan(const rc532_dl_options_t* options) {
     printf("RC5-16/r/16 exact differential-linear analysis (pinned pair)\n");
     printf("  total rounds: %u\n  offset/window: %u/%u\n", options->total_rounds,
            options->offset, options->rounds);
+    if (options->final_half_round) puts("  final half round: enabled");
     printf("  input difference: 0x%08" PRIx32 "\n  output mask: 0x%08" PRIx32 "\n",
            options->input_difference, options->output_mask);
     printf("  backend: %s\n", fwht_backend_name(options->backend));
@@ -300,6 +310,7 @@ static void print_plan(const rc532_dl_options_t* options) {
     printf("RC5-16/r/16 exact 32-bit-block differential-linear analysis\n");
     printf("  total rounds: %u\n  offset/window: %u/%u\n", options->total_rounds,
            options->offset, options->rounds);
+    if (options->final_half_round) puts("  final half round: enabled");
     printf("  input difference: 0x%08" PRIx32 "\n  backend: %s\n",
            options->input_difference, fwht_backend_name(options->backend));
     printf("  spectrum memory: %.2f GiB\n  codebook memory: %.2f GiB\n",
@@ -460,7 +471,10 @@ static int run_pinned_pair(const rc532_dl_options_t* options) {
             sample_key(&random_state, key);
         }
         if (!rc532_exact_init_key(&schedule, key, options->total_rounds) ||
-            !rc532_exact_set_round_window(&schedule, options->offset, options->rounds)) {
+            !rc532_exact_set_round_window_half(&schedule,
+                                                options->offset,
+                                                options->rounds,
+                                                options->final_half_round ? 1u : 0u)) {
             fputs("Error: unable to initialize the RC5-16 key schedule.\n", stderr);
             free(values);
             free(keys);
@@ -564,7 +578,10 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
     if (!rc532_exact_init_key(&schedule, options.key, options.total_rounds) ||
-        !rc532_exact_set_round_window(&schedule, options.offset, options.rounds)) return EXIT_FAILURE;
+        !rc532_exact_set_round_window_half(&schedule,
+                                            options.offset,
+                                            options.rounds,
+                                            options.final_half_round ? 1u : 0u)) return EXIT_FAILURE;
     spectrum = malloc(rc532_exact_required_spectrum_bytes());
     if (spectrum == NULL) return EXIT_FAILURE;
     if (options.use_codebook) {

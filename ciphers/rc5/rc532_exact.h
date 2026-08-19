@@ -24,12 +24,17 @@ typedef struct {
     unsigned int total_rounds;
     unsigned int offset;
     unsigned int rounds;
+    unsigned int final_half_round;
 } rc532_exact_key_t;
 
 int rc532_exact_rounds_supported(unsigned int total_rounds);
 int rc532_exact_round_window_supported(unsigned int total_rounds,
                                        unsigned int offset,
                                        unsigned int rounds);
+int rc532_exact_round_window_half_supported(unsigned int total_rounds,
+                                            unsigned int offset,
+                                            unsigned int rounds,
+                                            unsigned int final_half_round);
 int rc532_exact_init_key_bytes(rc532_exact_key_t* schedule,
                                const uint8_t* master_key,
                                size_t master_key_length,
@@ -40,6 +45,10 @@ int rc532_exact_init_key(rc532_exact_key_t* schedule,
 int rc532_exact_set_round_window(rc532_exact_key_t* schedule,
                                   unsigned int offset,
                                   unsigned int rounds);
+int rc532_exact_set_round_window_half(rc532_exact_key_t* schedule,
+                                       unsigned int offset,
+                                       unsigned int rounds,
+                                       unsigned int final_half_round);
 
 uint32_t rc532_exact_encrypt_block(const rc532_exact_key_t* schedule,
                                    uint32_t plaintext);
