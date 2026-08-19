@@ -190,16 +190,18 @@ inactive input bit. It requires zero cube base and appends
 `.inactive-bit-00` through `.inactive-bit-31` to requested report paths.
 These large cubes require `--force`.
 
-For one explicit key, `--all-component-v2` builds the full output histogram,
+`--all-component-v2` builds the full output histogram for every tested key,
 applies an FWHT, and derives each component's one-count as
 
 $$
 N_a = \frac{|C| - W_a}{2}.
 $$
 
-It reports nonzero output masks with the largest $v_2(N_a)$ and can write them
-with `--v2-csv-output`. A zero one-count is `v2=infinity`. This option requires
-a 32 GiB FP64 buffer and `--force`; it intentionally rejects multi-key mode.
+For one key, it reports $v_2(N_a)$ directly. For sampled keys, it reports each
+nonzero output mask's minimum $v_2(N_a)$ and the number of tested keys strictly
+above that minimum. A zero one-count is `v2=infinity`. `--v2-csv-output` writes
+these results. This option requires a 32 GiB FP64 buffer and `--force`; sampled
+key mode additionally retains 8 GiB of byte-valued aggregation state.
 
 ## Backends
 

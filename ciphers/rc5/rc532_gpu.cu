@@ -122,6 +122,41 @@ __global__ void rc532_gpu_dl_histogram_kernel(const uint16_t* subkeys,
     }
 }
 
+__global__ void rc532_gpu_dl_pair_count_kernel(const uint16_t* subkeys,
+                                                unsigned int offset,
+                                                unsigned int rounds,
+                                                uint32_t input_difference,
+                                                unsigned int split_bit,
+                                                uint32_t* pair_counts) {
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const uint64_t lower_mask = split_bit == 0u ? 0u : (UINT64_C(1) << split_bit) - 1u;
+
+    while (pair_index < kRc532DomainSize / 2u) {
+        const uint64_t input = (pair_index & lower_mask) | ((pair_index & ~lower_mask) << 1u);
+        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+                                                       static_cast<uint32_t>(input));
+        const uint32_t right = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+                                                        static_cast<uint32_t>(input ^ input_difference));
+
+        atomicAdd(pair_counts + static_cast<size_t>(left ^ right), 1u);
+        pair_index += stride;
+    }
+}
+
+__global__ void rc532_gpu_expand_pair_counts_kernel(const uint32_t* pair_counts,
+                                                     double* histogram,
+                                                     uint64_t n) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < n) {
+        histogram[static_cast<size_t>(index)] =
+            2.0 * static_cast<double>(pair_counts[static_cast<size_t>(index)]);
+        index += stride;
+    }
+}
+
 __global__ void rc532_gpu_dl_pinned_kernel(const uint16_t* subkeys,
                                            unsigned int offset,
                                            unsigned int rounds,
@@ -451,13 +486,10 @@ cleanup:
 /* ============================================================================
  * DDT (pre-FWHT derivative histogram) device-resident discovery.
  *
- * rc532_gpu_dl_histogram_kernel already builds the *full* DDT count directly
- * (atomicAdd(..., 2.0) per pair -- see the CPU-side
- * rc532_exact_fill_dl_output_histogram, which does the same "+= 2.0"), unlike
- * Speck32/Simon32's GPU sweep, which stores each pair once (P = DDT/2) in a
- * uint32 buffer. So the valuation here uses __ffsll(count) - 1 directly, with
- * no halving correction -- ffs is 1-indexed, v2 is not, and this count is
- * already the real, unhalved DDT value.
+ * DDT discovery stores each unordered plaintext pair once as P = DDT/2 in a
+ * uint32_t buffer. For a nonzero input difference, DDT is always even, so
+ * v2(DDT) = v2(2P) = ffs(P). A separate FP64 histogram is allocated and
+ * populated from 2P only when the caller also requests a Walsh spectrum.
  *
  * Unlike Simon32/Speck32's batched multi-selector chunk architecture, RC5 has
  * no persistent GPU context: every existing GPU call here is a single-shot
@@ -495,22 +527,22 @@ __global__ void rc532_ddt_auxiliary_initialize_v2_kernel(uint8_t* min_v2,
 __global__ void rc532_ddt_auxiliary_update_kernel(uint64_t* zero_survivors,
                                                     uint8_t* min_v2,
                                                     uint8_t* key_count_at_min_v2,
-                                                    const double* histogram,
+                                                    const uint32_t* pair_counts,
                                                     uint64_t n) {
     uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
 
     while (index < n) {
         if (index != 0u) {
-            const long long count = static_cast<long long>(histogram[index]);
+            const uint32_t pair_count = pair_counts[index];
 
-            if (count != 0LL) {
+            if (pair_count != 0u) {
                 if (zero_survivors != NULL) {
                     atomicAnd(reinterpret_cast<unsigned long long*>(zero_survivors + index / 64u),
                               ~(UINT64_C(1) << (index & 63u)));
                 }
                 if (min_v2 != NULL) {
-                    const uint8_t floor = static_cast<uint8_t>(__ffsll(count) - 1);
+                    const uint8_t floor = static_cast<uint8_t>(__ffs(static_cast<int>(pair_count)));
                     const uint8_t previous_floor = min_v2[index];
 
                     if (floor < previous_floor) {
@@ -532,10 +564,14 @@ struct rc532_gpu_ddt_state {
     uint64_t* d_zero_survivors;
     uint8_t* d_min_v2;
     uint8_t* d_key_count_at_min_v2;
-    double* d_histogram;
+    uint16_t* d_subkeys;
+    uint32_t* d_pair_counts;
+    double* d_spectrum;
     size_t selector_count;
     size_t zero_word_count;
     size_t domain_size;
+    int gpu_device;
+    cudaDeviceProp properties;
     bool track_zero;
     bool track_v2;
 };
@@ -595,10 +631,19 @@ rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t selector_count,
     state->selector_count = selector_count;
     state->zero_word_count = zero_word_count;
     state->domain_size = domain_size;
+    state->gpu_device = gpu_device;
+    state->properties = properties;
     state->track_zero = track_zero != 0;
     state->track_v2 = track_v2 != 0;
 
-    error = cudaMalloc(reinterpret_cast<void**>(&state->d_histogram), domain_size * sizeof(double));
+    error = cudaMalloc(reinterpret_cast<void**>(&state->d_subkeys),
+                       RC532_EXACT_SUBKEY_COUNT * sizeof(*state->d_subkeys));
+    if (error != cudaSuccess) {
+        fwht_rc532_gpu_ddt_state_destroy(state);
+        return NULL;
+    }
+    error = cudaMalloc(reinterpret_cast<void**>(&state->d_pair_counts),
+                       domain_size * sizeof(*state->d_pair_counts));
     if (error != cudaSuccess) {
         fwht_rc532_gpu_ddt_state_destroy(state);
         return NULL;
@@ -655,7 +700,9 @@ void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
     if (state->d_zero_survivors != NULL) cudaFree(state->d_zero_survivors);
     if (state->d_min_v2 != NULL) cudaFree(state->d_min_v2);
     if (state->d_key_count_at_min_v2 != NULL) cudaFree(state->d_key_count_at_min_v2);
-    if (state->d_histogram != NULL) cudaFree(state->d_histogram);
+    if (state->d_subkeys != NULL) cudaFree(state->d_subkeys);
+    if (state->d_pair_counts != NULL) cudaFree(state->d_pair_counts);
+    if (state->d_spectrum != NULL) cudaFree(state->d_spectrum);
     free(state);
 }
 
@@ -668,62 +715,65 @@ fwht_status_t fwht_rc532_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,
                                               size_t spectrum_length,
                                               int gpu_device) {
     fwht_status_t status = FWHT_SUCCESS;
-    uint16_t* d_subkeys = NULL;
-    cudaDeviceProp properties;
+    size_t subkey_count;
     unsigned int grid_size;
     unsigned int reduce_blocks;
     const uint64_t n = static_cast<uint64_t>(state == NULL ? 0u : state->domain_size);
 
     if (state == NULL || local_index >= state->selector_count || !rc532_gpu_schedule_valid(schedule) ||
+        gpu_device != state->gpu_device ||
         (need_spectrum != 0 && (out_spectrum == NULL || spectrum_length != state->domain_size))) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    status = rc532_gpu_prepare(schedule, gpu_device, &d_subkeys, &properties);
-    if (status != FWHT_SUCCESS) {
-        return status;
-    }
+    subkey_count = 2u * ((size_t)schedule->total_rounds + 1u);
 
-    /* Builds the same raw pre-FWHT histogram rc532_gpu_spectrum(..., RC532_GPU_DL_OUTPUT)
-     * would, but keeps it device-resident afterward instead of transforming
-     * immediately, so the DDT accumulator kernel below can read the exact
-     * pre-FWHT counts. When need_spectrum is set (some other output --
-     * ranking/zc/v2/rms/stable/lower-tail -- also wants this key's
-     * spectrum), the histogram is transformed and copied back in place after
-     * the DDT update, avoiding a second, redundant encryption pass. */
-    grid_size = rc532_gpu_grid_size(kRc532DomainSize, properties, 65535u);
-    RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(state->d_histogram, 0, n * sizeof(double)), status);
+    /* The state owns the subkey allocation for the full chunk. Each update
+     * only uploads the current expanded schedule before rebuilding 2^31 pair counts. */
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(state->d_subkeys,
+                                         schedule->subkeys,
+                                         subkey_count * sizeof(*state->d_subkeys),
+                                         cudaMemcpyHostToDevice), status);
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize, state->properties, 65535u);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(state->d_pair_counts, 0,
+                                         n * sizeof(*state->d_pair_counts)), status);
     if (input_difference == 0u) {
-        const double domain_size_d = static_cast<double>(n);
-        RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(state->d_histogram, &domain_size_d, sizeof(domain_size_d),
+        const uint32_t pair_count = UINT32_C(1) << 31u;
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(state->d_pair_counts, &pair_count, sizeof(pair_count),
                                              cudaMemcpyHostToDevice), status);
     } else {
-        rc532_gpu_dl_histogram_kernel<<<grid_size, kRc532Threads>>>(
-            d_subkeys, schedule->offset, schedule->rounds, input_difference,
-            static_cast<unsigned int>(__builtin_ctz(input_difference)), state->d_histogram);
+        rc532_gpu_dl_pair_count_kernel<<<grid_size, kRc532Threads>>>(
+            state->d_subkeys, schedule->offset, schedule->rounds, input_difference,
+            static_cast<unsigned int>(__builtin_ctz(input_difference)), state->d_pair_counts);
     }
     RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
 
-    reduce_blocks = rc532_gpu_grid_size(n, properties, 65535u);
+    reduce_blocks = rc532_gpu_grid_size(n, state->properties, 65535u);
     rc532_ddt_auxiliary_update_kernel<<<reduce_blocks, kRc532Threads>>>(
         state->track_zero ? state->d_zero_survivors + local_index * state->zero_word_count : NULL,
         state->track_v2 ? state->d_min_v2 + local_index * state->domain_size : NULL,
         state->track_v2 ? state->d_key_count_at_min_v2 + local_index * state->domain_size : NULL,
-        state->d_histogram,
+        state->d_pair_counts,
         n);
     RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
 
     if (need_spectrum) {
-        status = fwht_batch_f64_cuda_device_async(state->d_histogram, spectrum_length, 1u, 0);
-        if (status != FWHT_SUCCESS) goto cleanup;
-        rc532_gpu_normalize_kernel<<<grid_size, kRc532Threads>>>(state->d_histogram);
+        if (state->d_spectrum == NULL) {
+            RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&state->d_spectrum),
+                                                  n * sizeof(*state->d_spectrum)), status);
+        }
+        rc532_gpu_expand_pair_counts_kernel<<<grid_size, kRc532Threads>>>(
+            state->d_pair_counts, state->d_spectrum, n);
         RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
-        RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(out_spectrum, state->d_histogram,
+        status = fwht_batch_f64_cuda_device_async(state->d_spectrum, spectrum_length, 1u, 0);
+        if (status != FWHT_SUCCESS) goto cleanup;
+        rc532_gpu_normalize_kernel<<<grid_size, kRc532Threads>>>(state->d_spectrum);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(out_spectrum, state->d_spectrum,
                                              spectrum_length * sizeof(*out_spectrum),
                                              cudaMemcpyDeviceToHost), status);
     }
 
 cleanup:
-    if (d_subkeys != NULL) cudaFree(d_subkeys);
     return status;
 }
 

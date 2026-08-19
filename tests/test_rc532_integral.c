@@ -85,6 +85,20 @@ int main(void) {
         return 1;
     }
     {
+        const double walsh_first[3] = {0.0, 4.0, 8.0};
+        const double walsh_second[3] = {0.0, 0.0, 4.0};
+        uint8_t min_v2[3] = {UINT8_MAX, UINT8_MAX, UINT8_MAX};
+        uint8_t key_count_at_min_v2[3] = {0u, 0u, 0u};
+
+        if (!update_component_v2(walsh_first, 3u, 8u, min_v2, key_count_at_min_v2) ||
+            !update_component_v2(walsh_second, 3u, 8u, min_v2, key_count_at_min_v2) ||
+            min_v2[1] != 1u || key_count_at_min_v2[1] != 1u ||
+            min_v2[2] != 1u || key_count_at_min_v2[2] != 1u) {
+            fputs("RC5 multi-key component-v2 aggregation mismatch\n", stderr);
+            return 1;
+        }
+    }
+    {
         char* argv[] = {
             "rc532_integral", "--key", "000102030405060708090a0b0c0d0e0f",
             "--num-keys", "2", "--seed", "0x1234", "--cube-mask", "0x1"

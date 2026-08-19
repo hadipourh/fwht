@@ -38,8 +38,8 @@ typedef struct {
 
 typedef struct {
     uint32_t output_mask;
-    uint64_t one_count;
-    unsigned int v2;
+    uint8_t min_v2;
+    uint8_t key_count_at_min_v2;
 } rc532_integral_v2_entry_t;
 
 typedef struct {
@@ -72,9 +72,9 @@ static void print_usage(const char* program) {
             "  --backend <name>            auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>               OpenMP thread count (default: 0 = runtime default).\n"
             "  --gpu-device <n>            CUDA device index (default: 0).\n"
-            "  --all-component-v2          Compute all component one-counts with histogram + FWHT.\n"
-            "  --v2-top <n>                Report this many highest-v2 components (default: 64).\n"
-            "  --v2-csv-output <path>      Write reported component one-counts and v2 values to CSV.\n"
+            "  --all-component-v2          Compute all component one-count v2 values with histogram + FWHT.\n"
+            "  --v2-top <n>                Report this many highest minimum-v2 components (default: 64).\n"
+            "  --v2-csv-output <path>      Write component minimum-v2 values across tested keys to CSV.\n"
             "  --report-output <path>      Write sampled-key XOR and constant-parity kernel results.\n"
             "  --dry-run                   Print the exact cube plan, then exit.\n"
             "  --force                     Required for cubes of dimension >= 27 and all-component v2.\n"
@@ -82,7 +82,8 @@ static void print_usage(const char* program) {
             "\n"
             "The basic result is XOR_{x in cube} E(x) over full 32-bit blocks. For --all-component-v2, W_a is the\n"
             "histogram Walsh coefficient and ones(a) = (|cube|-W_a)/2; zero one-counts are\n"
-            "shown as v2=infinity. Multi-key mode reports whether the output XOR is constant\n"
+            "shown as v2=infinity. With sampled keys, CSV rows report each component's minimum\n"
+            "v2 and how many keys lie strictly above that minimum. Multi-key mode also reports whether the output XOR is constant\n"
             "across the sampled keys. For offset > 0, the cube states enter immediately before\n"
             "conventional round offset and do not receive initial whitening. --cube-mask-sweep\n"
             "fixes cube_base to zero, clears each input bit in turn from UINT32_MAX, and adds\n"
@@ -417,8 +418,8 @@ static int parse_options(int argc, char** argv, rc532_integral_options_t* option
         fputs("Error: --report-output and --v2-csv-output must name distinct files.\n", stderr);
         return -1;
     }
-    if (options->all_component_v2 && options->key_count_is_set) {
-        fputs("Error: --all-component-v2 currently requires one explicit --key.\n", stderr);
+    if (options->all_component_v2 && options->key_count_is_set && options->key_count > UINT8_MAX) {
+        fputs("Error: --all-component-v2 supports at most 255 sampled keys.\n", stderr);
         return -1;
     }
     return 0;
@@ -455,6 +456,11 @@ static void print_plan(const rc532_integral_options_t* options) {
     if (options->all_component_v2) {
         printf("  all-component v2 spectrum memory: %.2f GiB\n",
                (double)rc532_exact_required_spectrum_bytes() / (1024.0 * 1024.0 * 1024.0));
+        if (!options->key_is_set) {
+            printf("  all-component v2 aggregation memory: %.2f GiB\n",
+                   2.0 * (double)rc532_exact_analysis_domain_size() /
+                   (1024.0 * 1024.0 * 1024.0));
+        }
     }
 }
 
@@ -623,8 +629,8 @@ static int write_report(const char* output_path,
 
 static int v2_entry_is_stronger(const rc532_integral_v2_entry_t* left,
                                 const rc532_integral_v2_entry_t* right) {
-    if (left->v2 != right->v2) {
-        return left->v2 > right->v2;
+    if (left->min_v2 != right->min_v2) {
+        return left->min_v2 > right->min_v2;
     }
     return left->output_mask < right->output_mask;
 }
@@ -645,9 +651,53 @@ static void insert_v2_entry(rc532_integral_v2_entry_t* entries,
     }
 }
 
-static int report_component_v2(const double* walsh,
+static int component_v2_from_walsh(double walsh,
+                                   uint64_t cube_size,
+                                   uint8_t* out_v2) {
+    const double rounded_walsh = nearbyint(walsh);
+    const int64_t walsh_integer = (int64_t)rounded_walsh;
+    const int64_t one_count_signed = ((int64_t)cube_size - walsh_integer) / 2;
+
+    if (out_v2 == NULL || fabs(walsh - rounded_walsh) > 0.25 || one_count_signed < 0 ||
+        (uint64_t)one_count_signed > cube_size ||
+        (((int64_t)cube_size - walsh_integer) & 1) != 0) {
+        return 0;
+    }
+    *out_v2 = one_count_signed == 0 ? UINT8_MAX : (uint8_t)v2_u64((uint64_t)one_count_signed);
+    return 1;
+}
+
+static int update_component_v2(const double* walsh,
                                size_t domain_size,
                                uint64_t cube_size,
+                               uint8_t* min_v2,
+                               uint8_t* key_count_at_min_v2) {
+    size_t index;
+
+    if (walsh == NULL || min_v2 == NULL || key_count_at_min_v2 == NULL) {
+        return 0;
+    }
+    for (index = 1u; index < domain_size; ++index) {
+        uint8_t value_v2;
+
+        if (!component_v2_from_walsh(walsh[index], cube_size, &value_v2)) {
+            fputs("Error: non-integral Walsh result while deriving component counts.\n", stderr);
+            return 0;
+        }
+        if (value_v2 < min_v2[index]) {
+            min_v2[index] = value_v2;
+            key_count_at_min_v2[index] = 1u;
+        } else if (value_v2 == min_v2[index]) {
+            ++key_count_at_min_v2[index];
+        }
+    }
+    return 1;
+}
+
+static int report_component_v2(const uint8_t* min_v2,
+                               const uint8_t* key_count_at_min_v2,
+                               size_t domain_size,
+                               size_t key_count,
                                size_t top_k,
                                const char* csv_path) {
     rc532_integral_v2_entry_t* entries;
@@ -660,39 +710,29 @@ static int report_component_v2(const double* walsh,
         return 0;
     }
     for (index = 0u; index < top_k; ++index) {
-        entries[index].v2 = 0u;
+        entries[index].min_v2 = 0u;
         entries[index].output_mask = UINT32_MAX;
-        entries[index].one_count = UINT64_MAX;
+        entries[index].key_count_at_min_v2 = 0u;
     }
     for (index = 1u; index < domain_size; ++index) {
-        const double rounded_walsh = nearbyint(walsh[index]);
-        const int64_t walsh_integer = (int64_t)rounded_walsh;
-        const int64_t one_count_signed = ((int64_t)cube_size - walsh_integer) / 2;
         rc532_integral_v2_entry_t entry;
 
-        if (fabs(walsh[index] - rounded_walsh) > 0.25 || one_count_signed < 0 ||
-            (uint64_t)one_count_signed > cube_size ||
-            (((int64_t)cube_size - walsh_integer) & 1) != 0) {
-            fputs("Error: non-integral Walsh result while deriving component counts.\n", stderr);
-            free(entries);
-            return 0;
-        }
         entry.output_mask = (uint32_t)index;
-        entry.one_count = (uint64_t)one_count_signed;
-        entry.v2 = entry.one_count == 0u ? UINT_MAX : v2_u64(entry.one_count);
+        entry.min_v2 = min_v2[index];
+        entry.key_count_at_min_v2 = key_count_at_min_v2[index];
         insert_v2_entry(entries, top_k, &entry);
     }
-    puts("Strongest nonzero output-mask component-count divisibility:");
+    puts("Strongest nonzero output-mask minimum component-count divisibility:");
     for (index = 0u; index < top_k && entries[index].output_mask != UINT32_MAX; ++index) {
-        if (entries[index].v2 == UINT_MAX) {
-            printf("  0x%08" PRIx32 "  ones=%" PRIu64 "  v2=infinity\n",
+        if (entries[index].min_v2 == UINT8_MAX) {
+            printf("  0x%08" PRIx32 "  min_v2=infinity  keys_above_min_v2=%zu\n",
                    entries[index].output_mask,
-                   entries[index].one_count);
+                   key_count - entries[index].key_count_at_min_v2);
         } else {
-            printf("  0x%08" PRIx32 "  ones=%" PRIu64 "  v2=%u\n",
+            printf("  0x%08" PRIx32 "  min_v2=%u  keys_above_min_v2=%zu\n",
                    entries[index].output_mask,
-                   entries[index].one_count,
-                   entries[index].v2);
+                   entries[index].min_v2,
+                   key_count - entries[index].key_count_at_min_v2);
         }
     }
     if (csv_path != NULL) {
@@ -702,17 +742,17 @@ static int report_component_v2(const double* walsh,
             free(entries);
             return 0;
         }
-        fputs("output_mask,ones,v2\n", csv);
+        fputs("output_mask,min_v2,keys_above_min_v2\n", csv);
         for (index = 0u; index < top_k && entries[index].output_mask != UINT32_MAX; ++index) {
-            if (entries[index].v2 == UINT_MAX) {
-                fprintf(csv, "0x%08" PRIx32 ",%" PRIu64 ",infinity\n",
+            if (entries[index].min_v2 == UINT8_MAX) {
+            fprintf(csv, "0x%08" PRIx32 ",infinity,%zu\n",
                         entries[index].output_mask,
-                        entries[index].one_count);
+                key_count - entries[index].key_count_at_min_v2);
             } else {
-                fprintf(csv, "0x%08" PRIx32 ",%" PRIu64 ",%u\n",
+            fprintf(csv, "0x%08" PRIx32 ",%u,%zu\n",
                         entries[index].output_mask,
-                        entries[index].one_count,
-                        entries[index].v2);
+                entries[index].min_v2,
+                key_count - entries[index].key_count_at_min_v2);
             }
         }
         fclose(csv);
@@ -827,6 +867,8 @@ int main(int argc, char** argv) {
     fwht_context_t* context = NULL;
     fwht_config_t config;
     double* walsh = NULL;
+    uint8_t* min_component_v2 = NULL;
+    uint8_t* key_count_at_min_component_v2 = NULL;
     const size_t domain_size = rc532_exact_analysis_domain_size();
     unsigned int cube_dimension;
     uint64_t cube_size;
@@ -867,6 +909,35 @@ int main(int argc, char** argv) {
         fputs("Error: unable to allocate output-XOR state.\n", stderr);
         return EXIT_FAILURE;
     }
+    if (options.all_component_v2) {
+        walsh = (double*)malloc(rc532_exact_required_spectrum_bytes());
+        min_component_v2 = (uint8_t*)malloc(domain_size * sizeof(*min_component_v2));
+        key_count_at_min_component_v2 = (uint8_t*)calloc(
+            domain_size, sizeof(*key_count_at_min_component_v2));
+        if (walsh == NULL || min_component_v2 == NULL || key_count_at_min_component_v2 == NULL) {
+            fputs("Error: unable to allocate all-component v2 state.\n", stderr);
+            free(key_count_at_min_component_v2);
+            free(min_component_v2);
+            free(walsh);
+            free(output_xors);
+            return EXIT_FAILURE;
+        }
+        memset(min_component_v2, UINT8_MAX, domain_size * sizeof(*min_component_v2));
+        if (options.backend != FWHT_BACKEND_GPU) {
+            config = fwht_default_config();
+            config.backend = options.backend;
+            config.num_threads = options.num_threads;
+            context = fwht_create_context(&config);
+            if (context == NULL) {
+                fputs("Error: unable to create the selected FWHT context.\n", stderr);
+                free(key_count_at_min_component_v2);
+                free(min_component_v2);
+                free(walsh);
+                free(output_xors);
+                return EXIT_FAILURE;
+            }
+        }
+    }
     initialize_constant_sum(&constant_sum);
     random_state = options.seed;
     for (key_index = 0u; key_index < key_count; ++key_index) {
@@ -879,8 +950,48 @@ int main(int argc, char** argv) {
         if (!rc532_exact_init_key(&schedule, master_key, options.total_rounds) ||
             !rc532_exact_set_round_window(&schedule, options.offset, options.rounds)) {
             fputs("Error: unable to initialize the RC5-32 round window.\n", stderr);
+            fwht_destroy_context(context);
+            free(key_count_at_min_component_v2);
+            free(min_component_v2);
+            free(walsh);
             free(output_xors);
             return EXIT_FAILURE;
+        }
+        if (options.all_component_v2) {
+            if (options.backend == FWHT_BACKEND_GPU) {
+                status = rc532_exact_gpu_cube_output_walsh(&schedule,
+                                                           options.cube_base,
+                                                           options.cube_mask,
+                                                           walsh,
+                                                           domain_size,
+                                                           options.gpu_device);
+            } else {
+                status = rc532_exact_cube_output_histogram(&schedule,
+                                                           options.cube_base,
+                                                           options.cube_mask,
+                                                           walsh,
+                                                           domain_size);
+                if (status == FWHT_SUCCESS) {
+                    status = fwht_transform_f64(context, walsh, domain_size);
+                }
+            }
+            if (status != FWHT_SUCCESS ||
+                !update_component_v2(walsh,
+                                     domain_size,
+                                     cube_size,
+                                     min_component_v2,
+                                     key_count_at_min_component_v2)) {
+                if (status != FWHT_SUCCESS) {
+                    fprintf(stderr, "Error: RC5-32 all-component integral analysis failed: %s.\n",
+                            fwht_error_string(status));
+                }
+                fwht_destroy_context(context);
+                free(key_count_at_min_component_v2);
+                free(min_component_v2);
+                free(walsh);
+                free(output_xors);
+                return EXIT_FAILURE;
+            }
         }
         status = options.backend == FWHT_BACKEND_GPU
             ? rc532_exact_gpu_cube_output_xor(&schedule,
@@ -894,6 +1005,10 @@ int main(int argc, char** argv) {
                                            &output_xor);
         if (status != FWHT_SUCCESS) {
             fprintf(stderr, "Error: RC5-32 cube output XOR failed: %s.\n", fwht_error_string(status));
+            fwht_destroy_context(context);
+            free(key_count_at_min_component_v2);
+            free(min_component_v2);
+            free(walsh);
             free(output_xors);
             return EXIT_FAILURE;
         }
@@ -919,6 +1034,10 @@ int main(int argc, char** argv) {
                       constant_parity_basis,
                       constant_parity_basis_count)) {
         fprintf(stderr, "Error: unable to write %s.\n", options.report_output_path);
+        fwht_destroy_context(context);
+        free(key_count_at_min_component_v2);
+        free(min_component_v2);
+        free(walsh);
         free(output_xors);
         return EXIT_FAILURE;
     }
@@ -926,53 +1045,22 @@ int main(int argc, char** argv) {
         free(output_xors);
         return EXIT_SUCCESS;
     }
-    walsh = (double*)malloc(rc532_exact_required_spectrum_bytes());
-    if (walsh == NULL) {
-        fputs("Error: unable to allocate the 2^32-entry Walsh spectrum.\n", stderr);
-        free(output_xors);
-        return EXIT_FAILURE;
-    }
-    if (options.backend == FWHT_BACKEND_GPU) {
-        status = rc532_exact_gpu_cube_output_walsh(&schedule,
-                                options.cube_base,
-                                options.cube_mask,
-                                walsh,
-                                domain_size,
-                                options.gpu_device);
-    } else {
-        config = fwht_default_config();
-        config.backend = options.backend;
-        config.num_threads = options.num_threads;
-        context = fwht_create_context(&config);
-        if (context == NULL) {
-            fputs("Error: unable to create the selected FWHT context.\n", stderr);
-            free(walsh);
-            free(output_xors);
-            return EXIT_FAILURE;
-        }
-        status = rc532_exact_cube_output_histogram(&schedule,
-                                options.cube_base,
-                                options.cube_mask,
-                                walsh,
-                                domain_size);
-        if (status == FWHT_SUCCESS) {
-            status = fwht_transform_f64(context, walsh, domain_size);
-        }
-    }
-    if (status != FWHT_SUCCESS) {
-        fprintf(stderr, "Error: RC5-32 all-component integral analysis failed: %s.\n", fwht_error_string(status));
+    if (!report_component_v2(min_component_v2,
+                             key_count_at_min_component_v2,
+                             domain_size,
+                             key_count,
+                             options.v2_top_k,
+                             options.v2_csv_output_path)) {
         fwht_destroy_context(context);
-        free(walsh);
-        free(output_xors);
-        return EXIT_FAILURE;
-    }
-    if (!report_component_v2(walsh, domain_size, cube_size, options.v2_top_k, options.v2_csv_output_path)) {
-        fwht_destroy_context(context);
+        free(key_count_at_min_component_v2);
+        free(min_component_v2);
         free(walsh);
         free(output_xors);
         return EXIT_FAILURE;
     }
     fwht_destroy_context(context);
+    free(key_count_at_min_component_v2);
+    free(min_component_v2);
     free(walsh);
     free(output_xors);
     return EXIT_SUCCESS;

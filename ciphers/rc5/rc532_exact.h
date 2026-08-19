@@ -135,8 +135,10 @@ fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(
  * the end of the chunk to copy the accumulated arrays into the caller's own
  * (host) buffers -- same layout the CPU path already fills, so the existing
  * host-side discovery_v2_insert_top/discovery_zero_collect_top reduction is
- * unchanged. track_zero/track_v2 are independently selectable; pass 0 for
- * either one not needed. */
+ * unchanged. The state retains device subkeys and a uint32_t unordered-pair
+ * histogram (DDT/2); an FP64 histogram is materialized only when a caller
+ * also requests a spectrum. track_zero/track_v2 are independently selectable;
+ * pass 0 for either one not needed. */
 typedef struct rc532_gpu_ddt_state rc532_gpu_ddt_state_t;
 
 rc532_gpu_ddt_state_t* rc532_exact_gpu_ddt_state_create(size_t selector_count,
