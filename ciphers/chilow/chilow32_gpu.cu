@@ -1734,6 +1734,23 @@ fwht_status_t chilow32_exact_gpu_linear_state_update(chilow32_gpu_linear_state_t
                                              schedule,
                                              state->fixed_input_side ? state->inverse_context : nullptr,
                                              gpu_device);
+    } else if (state->fixed_input_side) {
+        ChilowCudaParams host_params{};
+
+        chilow32_gpu_set_forward_params(&host_params, schedule);
+        memcpy(host_params.inverse_linear32,
+               state->inverse_context->inverse_linear_matrix,
+               sizeof(host_params.inverse_linear32));
+        host_params.inverse_tables.chi_inverse_15 = state->resources.inverse_15;
+        host_params.inverse_tables.chi_inverse_17 = state->resources.inverse_17;
+        const cudaError_t error = cudaMemcpyAsync(state->resources.params,
+                              &host_params,
+                              sizeof(host_params),
+                              cudaMemcpyHostToDevice,
+                              state->resources.stream);
+
+        status = error == cudaSuccess ? FWHT_SUCCESS
+                          : chilow32_gpu_error(error, __FILE__, __LINE__);
     } else {
         status = chilow32_gpu_upload_forward_params(&state->resources, schedule);
     }
