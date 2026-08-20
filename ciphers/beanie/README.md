@@ -197,6 +197,31 @@ device-side stable/ZC/v2 accumulation, unlike KATAN32's device-resident
 discovery pipeline. The default `rms` mode with no auxiliary CSVs still runs
 on the GPU exactly as before.
 
+Both sweep binaries also accept `--selectors-file PATH`, replacing the
+built-in Hamming-weight-1-or-2 enumeration with an explicit list read from a
+text file (one 0x-prefixed hex or decimal `uint32_t` value per line; blank
+lines and `#` comments are skipped). `--selector-limit` still truncates
+whichever source is active.
+
+`build/beanie_dl_sweep` additionally accepts `--ddt-v2-csv-output PATH` and
+`--ddt-zero-csv-output PATH`. These reuse the pre-FWHT derivative histogram
+`DDT_E(delta,gamma) = #{x : E(x) xor E(x xor delta) = gamma}` already held for
+each `(key, input difference)` pair right before it is transformed, rather
+than the post-FWHT coefficient spectrum: `--ddt-v2-csv-output` ranks the top
+`--ddt-top` nonzero histogram cells (default 256) by minimum 2-adic valuation
+across tested keys, and `--ddt-zero-csv-output` records up to `--ddt-top`
+cells that are exactly zero for every tested key, plus the true, uncapped
+total. Both exclude the structurally trivial output difference 0. Like
+`--discovery-mode stable` and the ZC/v2 CSVs, these DDT outputs run on
+`--backend cpu` or `--backend openmp` only, since the GPU sweep pipeline never
+retains the pre-FWHT histogram on host; `--ddt-v2-csv-output` shares the
+255-tested-key limit with `--v2-csv-output` for the same `uint8_t`
+counter-overflow reason. At least one of `--csv-output`, `--zc-csv-output`,
+`--v2-csv-output`, `--ddt-v2-csv-output`, or `--ddt-zero-csv-output` must be
+given; without `--csv-output`, the ZC/v2 pair requires both
+`--zc-csv-output` and `--v2-csv-output` explicitly (there is no primary CSV
+name to derive their defaults from).
+
 ## Note
 
 The full exact linear and DL runs use a `2^32` double buffer, about 32 GiB for

@@ -95,9 +95,11 @@ selector in a sweep.
 
 ## Discovery Modes And Auxiliary Outputs
 
-The C sweep backends accept `--discovery-mode rms|stable`. `rms` is the default.
+The C sweep backends accept `--discovery-mode rms|stable|lower-tail`. `rms` is the default.
 `stable` ranks mean absolute coefficient minus its sample standard deviation and
 requires at least two random keys.
+`lower-tail` ranks the mean absolute coefficient over the weakest `ceil(Q * num_keys)` samples and requires `--num-keys`.
+Its default `Q` is `0.20`; pass `--discovery-mode lower-tail --tail-fraction 0.25` for the literal lower quartile.
 
 Pass either `--zc-csv-output PATH` or `--v2-csv-output PATH` to enable exact
 auxiliary discovery. The missing path is derived from the primary CSV as

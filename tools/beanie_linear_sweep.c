@@ -21,6 +21,7 @@ typedef struct {
     size_t top_k;
     size_t v2_top_k;
     size_t key_count;
+    const char* selectors_file_path;
     size_t requested_chunk_size;
     size_t chunk_size;
     size_t selector_limit;
@@ -174,6 +175,9 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "  --v2-csv-output <path>  Write top 2-adic Walsh candidates to this CSV.\n"
             "  --top <n>              Top results to store per fixed mask (default: 5).\n"
             "  --chunk-size <n>       Fixed masks to keep in memory at once. Default: auto.\n"
+            "  --selectors-file <path> Explicit mask list (one hex/decimal uint32 per line,\n"
+            "                         '#' comments allowed); replaces the built-in Hamming-weight\n"
+            "                         1-2 enumeration. --selector-limit still applies on top of it.\n"
             "  --selector-limit <n>   Process only the first n masks (calibration/testing).\n"
             "  --backend <name>       WHT backend: auto, cpu, openmp, or gpu (default: auto).\n"
             "  --threads <n>          OpenMP thread count for CPU/OpenMP backends (default: 0 = auto).\n"
@@ -860,6 +864,14 @@ static int beanie_linear_sweep_parse_options(int argc,
             }
             continue;
         }
+        if (strcmp(arg, "--selectors-file") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --selectors-file expects a path.\n");
+                return -1;
+            }
+            options->selectors_file_path = argv[index];
+            continue;
+        }
         if (strcmp(arg, "--backend") == 0) {
             if (++index >= argc || !beanie_sweep_parse_backend(argv[index], &options->backend)) {
                 fprintf(stderr, "Error: --backend expects auto, cpu, openmp, or gpu.\n");
@@ -1069,7 +1081,18 @@ int main(int argc, char** argv) {
         }
     }
 
-    selector_count    = beanie_exact_hamming_weight_one_two_count();
+    if (options.selectors_file_path != NULL) {
+        fixed_masks = beanie_sweep_read_selectors_file(options.selectors_file_path, &selector_count);
+        if (fixed_masks == NULL) {
+            fprintf(stderr, "Error: unable to read a nonempty selector list from '%s'.\n",
+                    options.selectors_file_path);
+            free(default_v2_csv_output);
+            free(default_zc_csv_output);
+            return 1;
+        }
+    } else {
+        selector_count = beanie_exact_hamming_weight_one_two_count();
+    }
     if (options.selector_limit != 0u && options.selector_limit < selector_count) {
         selector_count = options.selector_limit;
     }
@@ -1088,6 +1111,7 @@ int main(int argc, char** argv) {
             fputs("Error: auxiliary discovery memory calculation overflowed.\n", stderr);
             free(default_v2_csv_output);
             free(default_zc_csv_output);
+            free(fixed_masks);
             return 1;
         }
         auxiliary_per_selector_bytes = zero_words_per_selector * sizeof(*zero_survivors) +
@@ -1125,6 +1149,7 @@ int main(int argc, char** argv) {
     if (options.dry_run) {
         free(default_v2_csv_output);
         free(default_zc_csv_output);
+        free(fixed_masks);
         return 0;
     }
     if (!options.force) {
@@ -1146,18 +1171,20 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    fixed_masks = (uint32_t*)malloc(beanie_exact_hamming_weight_one_two_count() *
-                                     sizeof(*fixed_masks));
-    if (fixed_masks == NULL) {
-        fprintf(stderr, "Error: unable to allocate the fixed-mask list (%s).\n", strerror(errno));
-        return 1;
-    }
-    if (beanie_exact_enumerate_hamming_weight_one_two(
-            fixed_masks, beanie_exact_hamming_weight_one_two_count())
-            != beanie_exact_hamming_weight_one_two_count()) {
-        fprintf(stderr, "Error: unable to enumerate the fixed masks.\n");
-        free(fixed_masks);
-        return 1;
+    if (options.selectors_file_path == NULL) {
+        fixed_masks = (uint32_t*)malloc(beanie_exact_hamming_weight_one_two_count() *
+                                         sizeof(*fixed_masks));
+        if (fixed_masks == NULL) {
+            fprintf(stderr, "Error: unable to allocate the fixed-mask list (%s).\n", strerror(errno));
+            return 1;
+        }
+        if (beanie_exact_enumerate_hamming_weight_one_two(
+                fixed_masks, beanie_exact_hamming_weight_one_two_count())
+                != beanie_exact_hamming_weight_one_two_count()) {
+            fprintf(stderr, "Error: unable to enumerate the fixed masks.\n");
+            free(fixed_masks);
+            return 1;
+        }
     }
 
     /* Always build master_keys buffer (stride BEANIE_EXACT_KEY_BYTES = 32) */

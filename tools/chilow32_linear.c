@@ -304,8 +304,10 @@ int main(int argc, char** argv) {
     double* sum_squared = NULL;
     uint32_t* codebook = NULL;
     fwht_context_t* context = NULL;
+    chilow32_gpu_linear_state_t* gpu_linear_state = NULL;
     chilow32_exact_context_t inverse_context;
     int inverse_context_ready = 0;
+    bool use_gpu_rms_accumulator;
 
     if (parse_result < 0) return 0;
     if (parse_result == 0 || !chilow32_linear_validate_options(&options)) {
@@ -324,7 +326,9 @@ int main(int argc, char** argv) {
     if (options.num_threads > 0) omp_set_num_threads(options.num_threads);
 #endif
     sample_count = single_triple ? 1u : options.key_count;
-    total_bytes = (uint64_t)spectrum_bytes * (sample_count > 1u ? 2u : 1u) +
+    use_gpu_rms_accumulator = options.backend == FWHT_BACKEND_GPU && sample_count > 1u;
+    total_bytes = (uint64_t)spectrum_bytes *
+        (sample_count > 1u && !use_gpu_rms_accumulator ? 2u : 1u) +
         (options.codebook ? (uint64_t)codebook_bytes : 0u);
     physical_memory_bytes = chilow32_linear_detect_physical_memory_bytes();
 
@@ -340,7 +344,11 @@ int main(int argc, char** argv) {
                options.input_mask_set ? "input" : "output",
                options.input_mask_set ? options.input_mask : options.output_mask);
         printf("  spectrum memory: %.2f GiB\n", (double)spectrum_bytes / (1024.0 * 1024.0 * 1024.0));
-        if (sample_count > 1u) printf("  RMS accumulator: %.2f GiB\n", (double)spectrum_bytes / (1024.0 * 1024.0 * 1024.0));
+        if (sample_count > 1u) {
+            printf("  RMS accumulator: %.2f GiB (%s)\n",
+                   (double)spectrum_bytes / (1024.0 * 1024.0 * 1024.0),
+                   use_gpu_rms_accumulator ? "GPU" : "host");
+        }
         if (options.codebook) printf("  codebook memory: %.2f GiB\n", (double)codebook_bytes / (1024.0 * 1024.0 * 1024.0));
     }
     if (single_triple) {
@@ -459,7 +467,7 @@ int main(int argc, char** argv) {
         fputs("Error: could not allocate the spectrum.\n", stderr);
         return 1;
     }
-    if (sample_count > 1u) {
+    if (sample_count > 1u && !use_gpu_rms_accumulator) {
         sum_squared = (double*)calloc(spectrum_length, sizeof(*sum_squared));
         if (sum_squared == NULL) {
             free(spectrum);
@@ -500,6 +508,24 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
+    if (use_gpu_rms_accumulator) {
+        gpu_linear_state = chilow32_exact_gpu_linear_state_create(
+            1u,
+            options.input_mask_set ? 1 : 0,
+            options.codebook ? 1 : 0,
+            1,
+            0,
+            0,
+            options.input_mask_set ? &inverse_context : NULL,
+            options.gpu_device);
+        if (gpu_linear_state == NULL) {
+            if (inverse_context_ready) chilow32_exact_context_release(&inverse_context);
+            free(codebook);
+            free(spectrum);
+            fputs("Error: could not create the GPU RMS accumulator.\n", stderr);
+            return 1;
+        }
+    }
 
     for (sample_index = 0u; sample_index < sample_count; ++sample_index) {
         chilow32_cli_parameters_t parameters;
@@ -513,6 +539,13 @@ int main(int argc, char** argv) {
         if (!chilow32_exact_init_key(&schedule, parameters.key_high, parameters.key_low,
                                      parameters.tweak, options.rounds)) {
             status = FWHT_ERROR_INVALID_ARGUMENT;
+        } else if (gpu_linear_state != NULL) {
+            status = chilow32_exact_gpu_linear_state_update(
+                gpu_linear_state,
+                &schedule,
+                options.input_mask_set ? options.input_mask : options.output_mask,
+                0u,
+                options.gpu_device);
         } else if (options.backend == FWHT_BACKEND_GPU) {
 #ifdef USE_CUDA
             status = options.input_mask_set
@@ -540,20 +573,40 @@ int main(int argc, char** argv) {
         if (status != FWHT_SUCCESS) {
             fprintf(stderr, "Error: %s\n", fwht_error_string(status));
             fwht_destroy_context(context);
+            chilow32_exact_gpu_linear_state_destroy(gpu_linear_state);
             if (inverse_context_ready) chilow32_exact_context_release(&inverse_context);
             free(codebook);
             free(sum_squared);
             free(spectrum);
             return 1;
         }
-        if (sum_squared != NULL) chilow32_exact_accumulate_squared_values(sum_squared, spectrum, spectrum_length);
+        if (sum_squared != NULL) {
+            chilow32_exact_accumulate_squared_values(sum_squared, spectrum, spectrum_length);
+        }
         if (options.verbose) {
             printf("  sample %zu: ", sample_index + 1u);
             chilow32_cli_print_parameters(&parameters);
             printf("\n");
         }
     }
-    if (sum_squared != NULL) chilow32_exact_finish_rms(spectrum, sum_squared, spectrum_length, sample_count);
+    if (gpu_linear_state != NULL) {
+        const fwht_status_t status = chilow32_exact_gpu_linear_state_finalize(
+            gpu_linear_state, sample_count, spectrum, NULL, NULL, NULL);
+
+        chilow32_exact_gpu_linear_state_destroy(gpu_linear_state);
+        gpu_linear_state = NULL;
+        if (status != FWHT_SUCCESS) {
+            fprintf(stderr, "Error: %s\n", fwht_error_string(status));
+            fwht_destroy_context(context);
+            if (inverse_context_ready) chilow32_exact_context_release(&inverse_context);
+            free(codebook);
+            free(sum_squared);
+            free(spectrum);
+            return 1;
+        }
+    } else if (sum_squared != NULL) {
+        chilow32_exact_finish_rms(spectrum, sum_squared, spectrum_length, sample_count);
+    }
     {
         chilow32_linear_entry_t* entries = (chilow32_linear_entry_t*)calloc(options.top_k, sizeof(*entries));
         size_t mask;
@@ -575,6 +628,7 @@ int main(int argc, char** argv) {
         free(entries);
     }
     fwht_destroy_context(context);
+    chilow32_exact_gpu_linear_state_destroy(gpu_linear_state);
     if (inverse_context_ready) chilow32_exact_context_release(&inverse_context);
     free(codebook);
     free(sum_squared);

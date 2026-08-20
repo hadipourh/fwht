@@ -31,6 +31,7 @@ typedef struct {
     size_t key_count;
     size_t top_k;
     size_t v2_top_k;
+    size_t ddt_top_k;
     size_t requested_chunk_size;
     size_t chunk_size;
     unsigned int selector_max_weight;
@@ -40,6 +41,9 @@ typedef struct {
     const char* csv_output_path;
     const char* zc_csv_output_path;
     const char* v2_csv_output_path;
+    const char* ddt_v2_csv_output_path;
+    const char* ddt_zero_csv_output_path;
+    const char* selectors_file_path;
     speck32_sweep_discovery_mode_t discovery_mode;
     bool key_is_set;
     bool key_count_is_set;
@@ -50,6 +54,8 @@ typedef struct {
     bool fixed_input_side;
     bool fixed_side_is_set;
     bool v2_top_is_set;
+    bool ddt_top_is_set;
+    bool selector_weight_is_set;
     bool use_codebook;
     bool force;
     bool unsafe_memory;
@@ -85,6 +91,10 @@ static int chilow32_sweep_parse_selector_weight(const char* text,
     return 0;
 }
 
+static int chilow32_sweep_paths_conflict(const char* left, const char* right) {
+    return left != NULL && right != NULL && strcmp(left, right) == 0;
+}
+
 static int chilow32_sweep_parse_options(int argc,
                                      char** argv,
                                      chilow32_sweep_kind_t kind,
@@ -94,6 +104,7 @@ static int chilow32_sweep_parse_options(int argc,
     memset(options, 0, sizeof(*options));
     options->top_k = 5u;
     options->v2_top_k = 256u;
+    options->ddt_top_k = 256u;
     options->selector_max_weight = 2u;
     options->fixed_input_side = true;
     options->backend = FWHT_BACKEND_AUTO;
@@ -145,6 +156,9 @@ static int chilow32_sweep_parse_options(int argc,
             options->fixed_side_is_set = true;
         } else if (strcmp(argument, "--selector-weight") == 0) {
             if (!chilow32_sweep_parse_selector_weight(argv[index], &options->selector_max_weight)) return -1;
+            options->selector_weight_is_set = true;
+        } else if (strcmp(argument, "--selectors-file") == 0) {
+            options->selectors_file_path = argv[index];
         } else if (strcmp(argument, "--csv-output") == 0) {
             options->csv_output_path = argv[index];
         } else if (strcmp(argument, "--zc-csv-output") == 0) {
@@ -155,6 +169,14 @@ static int chilow32_sweep_parse_options(int argc,
             if (!speck32_sweep_parse_unsigned_size(argv[index], &options->v2_top_k) ||
                 options->v2_top_k == 0u) return -1;
             options->v2_top_is_set = true;
+        } else if (strcmp(argument, "--ddt-v2-csv-output") == 0 && kind == CHILOW32_SWEEP_DL) {
+            options->ddt_v2_csv_output_path = argv[index];
+        } else if (strcmp(argument, "--ddt-zero-csv-output") == 0 && kind == CHILOW32_SWEEP_DL) {
+            options->ddt_zero_csv_output_path = argv[index];
+        } else if (strcmp(argument, "--ddt-top") == 0 && kind == CHILOW32_SWEEP_DL) {
+            if (!speck32_sweep_parse_unsigned_size(argv[index], &options->ddt_top_k) ||
+                options->ddt_top_k == 0u) return -1;
+            options->ddt_top_is_set = true;
         } else if (strcmp(argument, "--top") == 0) {
             if (!speck32_sweep_parse_unsigned_size(argv[index], &options->top_k) ||
                 options->top_k == 0u) return -1;
@@ -180,17 +202,35 @@ static int chilow32_sweep_parse_options(int argc,
          (!options->key_high_is_set || !options->key_low_is_set || !options->tweak_is_set)) ||
         (options->seed_is_set && !options->key_count_is_set) ||
         (options->csv_output_path == NULL && options->zc_csv_output_path == NULL &&
-         options->v2_csv_output_path == NULL) ||
+         options->v2_csv_output_path == NULL && options->ddt_v2_csv_output_path == NULL &&
+         options->ddt_zero_csv_output_path == NULL) ||
         (kind == CHILOW32_SWEEP_LINEAR && !options->fixed_side_is_set) ||
+        (kind == CHILOW32_SWEEP_LINEAR &&
+         (options->ddt_v2_csv_output_path != NULL || options->ddt_zero_csv_output_path != NULL)) ||
         !chilow32_exact_rounds_supported(options->rounds) ||
+        (options->selectors_file_path != NULL && options->selector_weight_is_set) ||
         (options->v2_top_is_set && options->v2_csv_output_path == NULL) ||
         (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE &&
          (options->csv_output_path == NULL || !options->key_count_is_set ||
           options->key_count < 2u)) ||
         (options->v2_csv_output_path != NULL && options->key_count_is_set &&
          options->key_count > UINT8_MAX) ||
+        (options->ddt_v2_csv_output_path != NULL && options->key_count_is_set &&
+         options->key_count > UINT8_MAX) ||
+        (options->ddt_top_is_set && options->ddt_v2_csv_output_path == NULL &&
+         options->ddt_zero_csv_output_path == NULL) ||
+        chilow32_sweep_paths_conflict(options->csv_output_path, options->ddt_v2_csv_output_path) ||
+        chilow32_sweep_paths_conflict(options->csv_output_path, options->ddt_zero_csv_output_path) ||
+        chilow32_sweep_paths_conflict(options->zc_csv_output_path, options->ddt_v2_csv_output_path) ||
+        chilow32_sweep_paths_conflict(options->zc_csv_output_path, options->ddt_zero_csv_output_path) ||
+        chilow32_sweep_paths_conflict(options->v2_csv_output_path, options->ddt_v2_csv_output_path) ||
+        chilow32_sweep_paths_conflict(options->v2_csv_output_path, options->ddt_zero_csv_output_path) ||
+        chilow32_sweep_paths_conflict(options->ddt_v2_csv_output_path, options->ddt_zero_csv_output_path) ||
         (options->backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) ||
-        (options->backend == FWHT_BACKEND_GPU && !fwht_has_gpu())) return -1;
+        (options->backend == FWHT_BACKEND_GPU && !fwht_has_gpu()) ||
+        (options->backend == FWHT_BACKEND_GPU && options->use_codebook &&
+         (options->ddt_v2_csv_output_path != NULL || options->ddt_zero_csv_output_path != NULL)))
+        return -1;
     return speck32_sweep_prepare_random_seed(options->key_count_is_set,
                                               options->seed_is_set,
                                               &options->seed)
@@ -215,10 +255,14 @@ static void chilow32_sweep_print_usage(const char* program, chilow32_sweep_kind_
             "  --seed <u64>           Seed for sampled configurations; random when omitted.\n"
             "  --fixed-side <side>    input or output (linear only).\n"
             "  --selector-weight <w>  1 or 1-2 (default: 1-2).\n"
+            "  --selectors-file <path> Explicit selector list (one hex/decimal uint32 per line,\n"
+            "                        '#' comments and blank lines skipped); mutually exclusive\n"
+            "                        with --selector-weight.\n"
             "  --csv-output <path>    Write ranking CSV.\n"
             "  --zc-csv-output <path> Write all-key exact-zero coefficients.\n"
             "  --v2-csv-output <path> Write top all-key Walsh v2 candidates.\n"
             "  --v2-top <n>           Number of v2 candidates (default: 256).\n"
+            "%s"
             "  --top <n>              Ranking rows per selector (default: 5).\n"
             "  --chunk-size <n>       Selectors retained at once (default: auto).\n"
             "  --backend <name>       auto, cpu, openmp, or gpu (default: auto).\n"
@@ -231,12 +275,27 @@ static void chilow32_sweep_print_usage(const char* program, chilow32_sweep_kind_
             "  --dry-run              Print the plan without allocating spectra.\n"
             "  --help                 Show this message.\n"
             "\n"
-            "The default sweep covers all 528 masks of Hamming weight 1 or 2. %s\n",
+            "The default sweep covers all 528 masks of Hamming weight 1 or 2. %s\n"
+            "%s",
             program,
             kind == CHILOW32_SWEEP_LINEAR ? "linear" : "differential-linear",
+            kind == CHILOW32_SWEEP_DL
+                ? "  --ddt-top <n>           Cap on retained pre-FWHT DDT candidates (default: 256).\n"
+                  "  --ddt-v2-csv-output <path>  Write top nonzero pre-FWHT DDT cells, ranked by\n"
+                  "                        minimum 2-adic valuation across tested keys.\n"
+                  "  --ddt-zero-csv-output <path>  Write up to --ddt-top pre-FWHT DDT cells that are\n"
+                  "                        exactly zero for every tested key, plus the true total count.\n"
+                : "",
             kind == CHILOW32_SWEEP_LINEAR
                 ? "A fixed input mask sweeps output masks; a fixed output mask sweeps input masks."
-                : "The zero output mask is excluded from ranking because its coefficient is always 1.");
+                : "The zero output mask is excluded from ranking because its coefficient is always 1.",
+            kind == CHILOW32_SWEEP_DL
+                ? "--ddt-v2-csv-output/--ddt-zero-csv-output reuse the pre-FWHT derivative histogram\n"
+                  "already held for each (key, input-difference) pair; supported on --backend cpu,\n"
+                  "openmp, and gpu (device-resident, but not combined with --codebook). The zero DDT\n"
+                  "cell at output difference 0 is always excluded: for a permutation it is\n"
+                  "identically zero for every nonzero input difference.\n"
+                : "");
 }
 
 
@@ -449,6 +508,74 @@ static void chilow32_sweep_write_v2_entry(FILE* output,
     }
 }
 
+static void chilow32_sweep_write_ddt_aux_header(FILE* output,
+                                             bool stable,
+                                             bool v2) {
+    fputs("rounds,key_mode,key_high_hex,key_low_hex,tweak_hex,num_keys,seed_hex,",
+          output);
+    if (stable) fputs("discovery_mode,discovery_key_count,", output);
+    fputs(v2
+              ? "fixed_input_difference_hex,fixed_input_difference_weight,rank,output_mask_hex,min_ddt_v2,keys_above_min_ddt_v2,property\n"
+              : "fixed_input_difference_hex,fixed_input_difference_weight,output_mask_hex,total_zero_ddt_cells,property\n",
+          output);
+}
+
+static void chilow32_sweep_write_ddt_v2_entry(FILE* output,
+                                            const chilow32_sweep_options_t* options,
+                                            const discovery_v2_entry_t* entry,
+                                            size_t rank) {
+    chilow32_sweep_write_metadata_prefix(output, options,
+                                      options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE);
+    fprintf(output,
+            "0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%u,%u,ddt_divisible_by_2_power_all_tested_keys\n",
+            entry->fixed_mask,
+            chilow32_exact_hamming_weight(entry->fixed_mask),
+            rank,
+            entry->free_mask,
+            entry->min_walsh_v2,
+            entry->keys_above_min_v2);
+}
+
+static void chilow32_sweep_write_ddt_zero_entry(FILE* output,
+                                             const chilow32_sweep_options_t* options,
+                                             const discovery_v2_entry_t* entry,
+                                             uint64_t total_zero_count) {
+    chilow32_sweep_write_metadata_prefix(output, options,
+                                      options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE);
+    fprintf(output,
+            "0x%08" PRIx32 ",%u,0x%08" PRIx32 ",%" PRIu64 ",DDT_all_tested_keys_exact_zero\n",
+            entry->fixed_mask,
+            chilow32_exact_hamming_weight(entry->fixed_mask),
+            entry->free_mask,
+            total_zero_count);
+}
+
+/* Mirrors chilow32_exact.c's private chilow32_exact_transform_and_normalize()
+ * exactly (same FWHT entry point, same 1/2^32 normalization constant) so that
+ * hooking the pre-FWHT DDT histogram in main() and then transforming it here
+ * produces a bit-identical spectrum to the all-in-one
+ * chilow32_exact_dl_output_spectrum_from_input_difference() used when DDT
+ * tracking is not requested. Only used by main()'s CPU/OpenMP DDT branch --
+ * the GPU DDT branch (chilow32_exact_gpu_ddt_state_update) transforms and
+ * normalizes on device instead. context is always non-NULL here because the
+ * CPU/OpenMP backends both create an fwht_context_t in main(). */
+static fwht_status_t chilow32_sweep_transform_normalize(fwht_context_t* context,
+                                                      double* spectrum,
+                                                      size_t spectrum_length) {
+    fwht_status_t status = context == NULL ? fwht_f64(spectrum, spectrum_length)
+                                           : fwht_transform_f64(context, spectrum, spectrum_length);
+    long long index;
+
+    if (status != FWHT_SUCCESS) return status;
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (spectrum_length >= (size_t)(1u << 20))
+#endif
+    for (index = 0; index < (long long)spectrum_length; ++index) {
+        spectrum[(size_t)index] *= (1.0 / 4294967296.0);
+    }
+    return FWHT_SUCCESS;
+}
+
 static void chilow32_sweep_update_auxiliary(uint64_t* zero_survivors,
                                           uint8_t* min_walsh_v2,
                                           uint8_t* key_count_at_min_v2,
@@ -624,6 +751,13 @@ static void chilow32_sweep_print_plan(const chilow32_sweep_options_t* options,
     if (options->v2_csv_output_path != NULL) printf("  2-adic CSV: %s (top %zu)\n",
                                                    options->v2_csv_output_path,
                                                    options->v2_top_k);
+    if (options->ddt_v2_csv_output_path != NULL) printf("  pre-FWHT DDT 2-adic CSV: %s (top %zu)\n",
+                                                        options->ddt_v2_csv_output_path,
+                                                        options->ddt_top_k);
+    if (options->ddt_zero_csv_output_path != NULL) printf(
+        "  pre-FWHT DDT zero-cell CSV: %s (up to %zu rows, plus true total count)\n",
+        options->ddt_zero_csv_output_path,
+        options->ddt_top_k);
 }
 
 #ifndef CHILOW32_SWEEP_NO_ENTRYPOINT
@@ -634,7 +768,9 @@ int main(int argc, char** argv) {
         ? CHILOW32_SWEEP_DL
         : CHILOW32_SWEEP_LINEAR;
     chilow32_sweep_options_t options;
-    uint32_t selectors[528];
+    uint32_t builtin_selectors[528];
+    uint32_t* selectors_file_values = NULL;
+    uint32_t* selectors = builtin_selectors;
     size_t selector_count;
     size_t spectrum_length;
     size_t spectrum_bytes;
@@ -646,6 +782,9 @@ int main(int argc, char** argv) {
     size_t spectrum_buffer_bytes;
     size_t zero_bytes = 0u;
     size_t v2_bytes = 0u;
+    size_t ddt_zero_bytes = 0u;
+    size_t ddt_v2_bytes = 0u;
+    size_t ddt_entries_bytes = 0u;
     size_t accumulator_bytes = 0u;
     size_t stable_bytes = 0u;
     bool rms;
@@ -653,6 +792,10 @@ int main(int argc, char** argv) {
     bool need_ranking;
     bool need_zc;
     bool need_v2;
+    bool need_ddt_v2;
+    bool need_ddt_zero;
+    bool need_ddt;
+    bool use_gpu_linear_accumulator;
     double* spectra = NULL;
     double* sum_squared = NULL;
     float* stable_mean_abs = NULL;
@@ -663,6 +806,16 @@ int main(int argc, char** argv) {
     uint8_t* key_count_at_min_v2 = NULL;
     discovery_v2_entry_t* v2_entries = NULL;
     size_t v2_entry_count = 0u;
+    uint64_t* ddt_zero_survivors = NULL;
+    uint8_t* ddt_min_v2 = NULL;
+    uint8_t* ddt_key_count_at_min_v2 = NULL;
+    discovery_v2_entry_t* ddt_v2_entries = NULL;
+    discovery_v2_entry_t* ddt_zero_entries = NULL;
+    size_t ddt_v2_entry_count = 0u;
+    size_t ddt_zero_entry_count = 0u;
+    uint64_t ddt_total_zero_count = 0u;
+    chilow32_gpu_ddt_state_t* gpu_ddt_state = NULL;
+    chilow32_gpu_linear_state_t* gpu_linear_state = NULL;
     fwht_context_t* context = NULL;
     chilow32_exact_context_t inverse_context;
     bool inverse_context_ready = false;
@@ -670,6 +823,8 @@ int main(int argc, char** argv) {
     FILE* output = NULL;
     FILE* zc_output = NULL;
     FILE* v2_output = NULL;
+    FILE* ddt_v2_output = NULL;
+    FILE* ddt_zero_output = NULL;
     int result = EXIT_FAILURE;
     int parse_result = chilow32_sweep_parse_options(argc, argv, kind, &options);
 
@@ -677,7 +832,17 @@ int main(int argc, char** argv) {
         chilow32_sweep_print_usage(argv[0], kind);
         return parse_result > 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
-    selector_count = chilow32_sweep_enumerate_selectors(options.selector_max_weight, selectors);
+    if (options.selectors_file_path != NULL) {
+        selectors_file_values = speck32_sweep_read_selectors_file(options.selectors_file_path,
+                                                                    &selector_count);
+        if (selectors_file_values == NULL) {
+            fputs("Unable to read ChiLow-32 selectors file.\n", stderr);
+            return EXIT_FAILURE;
+        }
+        selectors = selectors_file_values;
+    } else {
+        selector_count = chilow32_sweep_enumerate_selectors(options.selector_max_weight, builtin_selectors);
+    }
     spectrum_length = chilow32_exact_domain_size();
     spectrum_bytes = chilow32_exact_required_spectrum_bytes();
     key_count = options.key_count_is_set ? options.key_count : 1u;
@@ -687,21 +852,49 @@ int main(int argc, char** argv) {
     need_ranking = options.csv_output_path != NULL;
     need_zc = options.zc_csv_output_path != NULL;
     need_v2 = options.v2_csv_output_path != NULL;
+    need_ddt_v2 = options.ddt_v2_csv_output_path != NULL;
+    need_ddt_zero = options.ddt_zero_csv_output_path != NULL;
+    need_ddt = need_ddt_v2 || need_ddt_zero;
+    use_gpu_linear_accumulator = options.backend == FWHT_BACKEND_GPU &&
+        kind == CHILOW32_SWEEP_LINEAR && !stable && (!need_ranking || rms) &&
+        (rms || need_zc || need_v2);
     zero_word_count = (spectrum_length + 63u) / 64u;
     codebook_bytes = options.use_codebook ? chilow32_exact_required_codebook_bytes() : 0u;
     if (spectrum_length == 0u || spectrum_bytes == 0u ||
         !chilow32_sweep_size_multiply(spectrum_length, sizeof(uint64_t), &zero_bytes)) {
         fputs("ChiLow-32 sweep memory calculation overflowed.\n", stderr);
+        free(selectors_file_values);
         return EXIT_FAILURE;
     }
     zero_bytes = need_zc ? zero_word_count * sizeof(uint64_t) : 0u;
     if (need_v2 && !chilow32_sweep_size_multiply(spectrum_length, 2u, &v2_bytes)) {
         fputs("ChiLow-32 sweep auxiliary memory calculation overflowed.\n", stderr);
+        free(selectors_file_values);
         return EXIT_FAILURE;
     }
+    if (need_ddt_zero && !chilow32_sweep_size_multiply(spectrum_length, sizeof(uint64_t), &ddt_zero_bytes)) {
+        fputs("ChiLow-32 sweep memory calculation overflowed.\n", stderr);
+        free(selectors_file_values);
+        return EXIT_FAILURE;
+    }
+    ddt_zero_bytes = need_ddt_zero ? zero_word_count * sizeof(uint64_t) : 0u;
+    if (need_ddt_v2 && !chilow32_sweep_size_multiply(spectrum_length, 2u, &ddt_v2_bytes)) {
+        fputs("ChiLow-32 sweep auxiliary memory calculation overflowed.\n", stderr);
+        free(selectors_file_values);
+        return EXIT_FAILURE;
+    }
+    if ((need_ddt_v2 || need_ddt_zero) &&
+        options.ddt_top_k > SIZE_MAX / sizeof(discovery_v2_entry_t)) {
+        fputs("ChiLow-32 sweep auxiliary memory calculation overflowed.\n", stderr);
+        free(selectors_file_values);
+        return EXIT_FAILURE;
+    }
+    ddt_entries_bytes = (need_ddt_v2 ? options.ddt_top_k * sizeof(discovery_v2_entry_t) : 0u) +
+        (need_ddt_zero ? options.ddt_top_k * sizeof(discovery_v2_entry_t) : 0u);
     accumulator_bytes = rms ? spectrum_bytes : 0u;
     stable_bytes = stable ? 2u * spectrum_length * sizeof(float) : 0u;
-    selector_bytes = spectrum_bytes + accumulator_bytes + stable_bytes + zero_bytes + v2_bytes;
+    selector_bytes = spectrum_bytes + accumulator_bytes + stable_bytes + zero_bytes + v2_bytes +
+        ddt_zero_bytes + ddt_v2_bytes;
     options.chunk_size = options.requested_chunk_size == 0u
         ? speck32_sweep_choose_auto_chunk_size(selector_count,
                                                 selector_bytes,
@@ -711,38 +904,49 @@ int main(int argc, char** argv) {
     if (options.chunk_size == 0u || !chilow32_sweep_size_multiply(options.chunk_size,
                                                                 selector_bytes,
                                                                 &total_bytes) ||
-        total_bytes > SIZE_MAX - codebook_bytes ||
+        total_bytes > SIZE_MAX - codebook_bytes - ddt_entries_bytes ||
         !chilow32_sweep_size_multiply(options.chunk_size, spectrum_bytes,
                                    &spectrum_buffer_bytes)) {
         fputs("ChiLow-32 sweep batch size is invalid.\n", stderr);
+        free(selectors_file_values);
         return EXIT_FAILURE;
     }
-    total_bytes += codebook_bytes;
+    total_bytes += codebook_bytes + ddt_entries_bytes;
     chilow32_sweep_print_plan(&options,
                            kind,
                            selector_count,
                            total_bytes,
                            selector_bytes,
                            codebook_bytes);
-    if (options.dry_run) return EXIT_SUCCESS;
+    if (options.dry_run) {
+        free(selectors_file_values);
+        return EXIT_SUCCESS;
+    }
     if (!options.force) {
         fputs("Refusing ChiLow-32 selector sweep without --force.\n", stderr);
+        free(selectors_file_values);
         return EXIT_FAILURE;
     }
     if (!options.unsafe_memory && speck32_sweep_detect_physical_memory_bytes() != 0u &&
         total_bytes > speck32_sweep_detect_physical_memory_bytes()) {
         fputs("Refusing ChiLow-32 selector sweep above detected physical memory; use --unsafe-memory to override.\n",
               stderr);
+        free(selectors_file_values);
         return EXIT_FAILURE;
     }
     if (!chilow32_exact_context_init(&inverse_context)) {
         fputs("Unable to initialize the ChiLow-32 inverse context.\n", stderr);
+        free(selectors_file_values);
         return EXIT_FAILURE;
     }
     inverse_context_ready = true;
-    spectra = (double*)malloc(spectrum_buffer_bytes);
-    if (rms) sum_squared = (double*)calloc(options.chunk_size * spectrum_length,
-                                           sizeof(*sum_squared));
+    if (!use_gpu_linear_accumulator || rms) {
+        spectra = (double*)malloc(spectrum_buffer_bytes);
+    }
+    if (rms && !use_gpu_linear_accumulator) {
+        sum_squared = (double*)calloc(options.chunk_size * spectrum_length,
+                                      sizeof(*sum_squared));
+    }
     if (stable) {
         stable_mean_abs = (float*)calloc(options.chunk_size * spectrum_length,
                                          sizeof(*stable_mean_abs));
@@ -755,12 +959,25 @@ int main(int argc, char** argv) {
         key_count_at_min_v2 = (uint8_t*)malloc(options.chunk_size * spectrum_length);
         v2_entries = (discovery_v2_entry_t*)malloc(options.v2_top_k * sizeof(*v2_entries));
     }
+    if (need_ddt_zero) {
+        ddt_zero_survivors = (uint64_t*)malloc(options.chunk_size * ddt_zero_bytes);
+        ddt_zero_entries = (discovery_v2_entry_t*)malloc(options.ddt_top_k * sizeof(*ddt_zero_entries));
+    }
+    if (need_ddt_v2) {
+        ddt_min_v2 = (uint8_t*)malloc(options.chunk_size * spectrum_length);
+        ddt_key_count_at_min_v2 = (uint8_t*)malloc(options.chunk_size * spectrum_length);
+        ddt_v2_entries = (discovery_v2_entry_t*)malloc(options.ddt_top_k * sizeof(*ddt_v2_entries));
+    }
     if (options.use_codebook) codebook = (uint32_t*)malloc(codebook_bytes);
-    if (spectra == NULL || (rms && sum_squared == NULL) ||
+    if (((!use_gpu_linear_accumulator || rms) && spectra == NULL) ||
+        (rms && !use_gpu_linear_accumulator && sum_squared == NULL) ||
         (stable && (stable_mean_abs == NULL || stable_m2_abs == NULL)) ||
         (need_zc && zero_survivors == NULL) ||
         (need_v2 && (min_walsh_v2 == NULL || key_count_at_min_v2 == NULL ||
                      v2_entries == NULL)) ||
+        (need_ddt_zero && (ddt_zero_survivors == NULL || ddt_zero_entries == NULL)) ||
+        (need_ddt_v2 && (ddt_min_v2 == NULL || ddt_key_count_at_min_v2 == NULL ||
+                         ddt_v2_entries == NULL)) ||
         (options.use_codebook && codebook == NULL)) {
         fputs("Unable to allocate ChiLow-32 sweep working memory.\n", stderr);
         goto cleanup;
@@ -791,6 +1008,16 @@ int main(int argc, char** argv) {
         if (v2_output == NULL) goto cleanup;
         chilow32_sweep_write_aux_header(v2_output, kind, stable, true);
     }
+    if (need_ddt_v2) {
+        ddt_v2_output = fopen(options.ddt_v2_csv_output_path, "w");
+        if (ddt_v2_output == NULL) goto cleanup;
+        chilow32_sweep_write_ddt_aux_header(ddt_v2_output, stable, true);
+    }
+    if (need_ddt_zero) {
+        ddt_zero_output = fopen(options.ddt_zero_csv_output_path, "w");
+        if (ddt_zero_output == NULL) goto cleanup;
+        chilow32_sweep_write_ddt_aux_header(ddt_zero_output, stable, false);
+    }
 
     for (size_t selector_start = 0u; selector_start < selector_count;
          selector_start += options.chunk_size) {
@@ -804,14 +1031,56 @@ int main(int argc, char** argv) {
                 selector_start + 1u,
                 selector_start + active_selector_count,
                 selector_count);
-        if (need_zc) memset(zero_survivors, 0xff, active_selector_count * zero_bytes);
-        if (need_v2) {
+        if (need_zc && !use_gpu_linear_accumulator) {
+            memset(zero_survivors, 0xff, active_selector_count * zero_bytes);
+        }
+        if (need_v2 && !use_gpu_linear_accumulator) {
             memset(min_walsh_v2,
                    DISCOVERY_V2_UNSEEN,
                    active_selector_count * spectrum_length);
             memset(key_count_at_min_v2, 0, active_selector_count * spectrum_length);
         }
-        if (rms) memset(sum_squared, 0, active_selector_count * spectrum_bytes);
+        if (use_gpu_linear_accumulator) {
+            gpu_linear_state = chilow32_exact_gpu_linear_state_create(
+                active_selector_count,
+                options.fixed_input_side ? 1 : 0,
+                options.use_codebook ? 1 : 0,
+                rms ? 1 : 0,
+                need_zc ? 1 : 0,
+                need_v2 ? 1 : 0,
+                options.fixed_input_side ? &inverse_context : NULL,
+                options.gpu_device);
+            if (gpu_linear_state == NULL) {
+                fputs("Unable to create the ChiLow-32 GPU linear accumulator.\n", stderr);
+                goto cleanup;
+            }
+        }
+        if (need_ddt && options.backend == FWHT_BACKEND_GPU) {
+            /* Device-resident equivalent of the host memsets below: the
+             * accumulator arrays are initialized on device inside _create
+             * and stay there across the whole key loop for this chunk,
+             * copied into ddt_zero_survivors/ddt_min_v2/ddt_key_count_at_min_v2
+             * only once, by _finalize, after the key loop. */
+            gpu_ddt_state = chilow32_exact_gpu_ddt_state_create(active_selector_count,
+                                                                 need_ddt_zero ? 1 : 0,
+                                                                 need_ddt_v2 ? 1 : 0,
+                                                                 options.gpu_device);
+            if (gpu_ddt_state == NULL) {
+                fputs("Unable to create the ChiLow-32 GPU DDT accumulator.\n", stderr);
+                goto cleanup;
+            }
+        } else {
+            if (need_ddt_zero) memset(ddt_zero_survivors, 0xff, active_selector_count * ddt_zero_bytes);
+            if (need_ddt_v2) {
+                memset(ddt_min_v2,
+                       DISCOVERY_V2_UNSEEN,
+                       active_selector_count * spectrum_length);
+                memset(ddt_key_count_at_min_v2, 0, active_selector_count * spectrum_length);
+            }
+        }
+        if (rms && !use_gpu_linear_accumulator) {
+            memset(sum_squared, 0, active_selector_count * spectrum_bytes);
+        }
         if (stable) {
             memset(stable_mean_abs, 0, active_selector_count * spectrum_length * sizeof(*stable_mean_abs));
             memset(stable_m2_abs, 0, active_selector_count * spectrum_length * sizeof(*stable_m2_abs));
@@ -844,24 +1113,76 @@ int main(int argc, char** argv) {
                 goto cleanup;
             }
             for (size_t local_index = 0u; local_index < active_selector_count; ++local_index) {
-                double* spectrum = spectra + local_index * spectrum_length;
-                const fwht_status_t status = chilow32_sweep_fill_spectrum(
-                    &options,
-                    kind,
-                    &inverse_context,
-                    &schedule,
-                    selectors[selector_start + local_index],
-                    codebook,
-                    context,
-                    spectrum,
-                    spectrum_length);
+                double* spectrum = spectra == NULL ? NULL : spectra + local_index * spectrum_length;
+                fwht_status_t status;
+
+                if (use_gpu_linear_accumulator) {
+                    status = chilow32_exact_gpu_linear_state_update(
+                        gpu_linear_state,
+                        &schedule,
+                        selectors[selector_start + local_index],
+                        local_index,
+                        options.gpu_device);
+                } else if (need_ddt && options.backend == FWHT_BACKEND_GPU) {
+                    /* Device-resident equivalent of the CPU branch below: the
+                     * histogram is built and reduced into gpu_ddt_state's
+                     * persistent device accumulators without ever leaving the
+                     * GPU. need_spectrum requests the transformed, normalized
+                     * spectrum back too (reusing the same device histogram,
+                     * no second encryption pass) only when some other output
+                     * for this selector also needs it this key. */
+                    const bool need_spectrum = need_ranking || need_zc || need_v2 || rms || stable;
+
+                    status = chilow32_exact_gpu_ddt_state_update(
+                        gpu_ddt_state,
+                        &schedule,
+                        selectors[selector_start + local_index],
+                        local_index,
+                        need_spectrum ? 1 : 0,
+                        need_spectrum ? spectrum : NULL,
+                        need_spectrum ? spectrum_length : 0u,
+                        options.gpu_device);
+                } else if (need_ddt) {
+                    /* DDT tracking needs the raw pre-FWHT derivative histogram,
+                     * so split the usual all-in-one fill-and-transform call:
+                     * fill the histogram, hook the DDT accumulators on it in
+                     * place, then transform+normalize it ourselves. This
+                     * mirrors chilow32_exact_dl_output_spectrum_from_input_
+                     * difference's own fill+transform sequence bit-for-bit. */
+                    status = chilow32_exact_fill_dl_output_histogram_from_input_difference(
+                        &schedule,
+                        selectors[selector_start + local_index],
+                        codebook,
+                        spectrum,
+                        spectrum_length);
+                    if (status == FWHT_SUCCESS) {
+                        speck32_sweep_update_discovery(
+                            need_ddt_zero ? ddt_zero_survivors + local_index * zero_word_count : NULL,
+                            need_ddt_v2 ? ddt_min_v2 + local_index * spectrum_length : NULL,
+                            need_ddt_v2 ? ddt_key_count_at_min_v2 + local_index * spectrum_length : NULL,
+                            spectrum,
+                            spectrum_length);
+                        status = chilow32_sweep_transform_normalize(context, spectrum, spectrum_length);
+                    }
+                } else {
+                    status = chilow32_sweep_fill_spectrum(
+                        &options,
+                        kind,
+                        &inverse_context,
+                        &schedule,
+                        selectors[selector_start + local_index],
+                        codebook,
+                        context,
+                        spectrum,
+                        spectrum_length);
+                }
 
                 if (status != FWHT_SUCCESS) {
                     fprintf(stderr, "ChiLow-32 selector analysis failed: %s.\n",
                             fwht_error_string(status));
                     goto cleanup;
                 }
-                if (need_zc || need_v2) {
+                if (!use_gpu_linear_accumulator && (need_zc || need_v2)) {
                     chilow32_sweep_update_auxiliary(
                         need_zc ? zero_survivors + local_index * zero_word_count : NULL,
                         need_v2 ? min_walsh_v2 + local_index * spectrum_length : NULL,
@@ -869,7 +1190,7 @@ int main(int argc, char** argv) {
                         spectrum,
                         spectrum_length);
                 }
-                if (rms) {
+                if (rms && !use_gpu_linear_accumulator) {
                     chilow32_sweep_accumulate_squared(sum_squared + local_index * spectrum_length,
                                                     spectrum,
                                                     spectrum_length);
@@ -881,6 +1202,43 @@ int main(int argc, char** argv) {
                                                    spectrum_length,
                                                    key_index + 1u);
                 }
+            }
+        }
+        if (gpu_linear_state != NULL) {
+            const fwht_status_t linear_status = chilow32_exact_gpu_linear_state_finalize(
+                gpu_linear_state,
+                key_count,
+                rms ? spectra : NULL,
+                need_zc ? zero_survivors : NULL,
+                need_v2 ? min_walsh_v2 : NULL,
+                need_v2 ? key_count_at_min_v2 : NULL);
+
+            chilow32_exact_gpu_linear_state_destroy(gpu_linear_state);
+            gpu_linear_state = NULL;
+            if (linear_status != FWHT_SUCCESS) {
+                fprintf(stderr, "ChiLow-32 GPU linear finalize failed: %s.\n",
+                        fwht_error_string(linear_status));
+                goto cleanup;
+            }
+        }
+        if (gpu_ddt_state != NULL) {
+            /* Copies the device-resident accumulators (built across the whole
+             * key loop above) into the same host arrays the CPU path fills
+             * directly, so the per-selector collection loop right below --
+             * shared between both backends -- doesn't need to know which
+             * backend produced them. */
+            fwht_status_t ddt_status = chilow32_exact_gpu_ddt_state_finalize(
+                gpu_ddt_state,
+                need_ddt_zero ? ddt_zero_survivors : NULL,
+                need_ddt_v2 ? ddt_min_v2 : NULL,
+                need_ddt_v2 ? ddt_key_count_at_min_v2 : NULL);
+
+            chilow32_exact_gpu_ddt_state_destroy(gpu_ddt_state);
+            gpu_ddt_state = NULL;
+            if (ddt_status != FWHT_SUCCESS) {
+                fprintf(stderr, "ChiLow-32 GPU DDT finalize failed: %s.\n",
+                        fwht_error_string(ddt_status));
+                goto cleanup;
             }
         }
         for (size_t local_index = 0u; local_index < active_selector_count; ++local_index) {
@@ -902,7 +1260,7 @@ int main(int argc, char** argv) {
                 } else {
                     double* spectrum = spectra + local_index * spectrum_length;
 
-                    if (rms) {
+                    if (rms && !use_gpu_linear_accumulator) {
                         chilow32_sweep_finish_rms(spectrum,
                                                sum_squared + local_index * spectrum_length,
                                                spectrum_length,
@@ -952,6 +1310,34 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (need_ddt_v2) {
+                const uint8_t* minimum = ddt_min_v2 + local_index * spectrum_length;
+                const uint8_t* minimum_count = ddt_key_count_at_min_v2 + local_index * spectrum_length;
+
+                for (size_t mask = 1u; mask < spectrum_length; ++mask) {
+                    if (minimum[mask] != DISCOVERY_V2_UNSEEN) {
+                        const discovery_v2_entry_t entry = {
+                            selector,
+                            (uint32_t)mask,
+                            minimum[mask],
+                            (uint8_t)(key_count - minimum_count[mask])
+                        };
+                        discovery_v2_insert_top(ddt_v2_entries,
+                                                &ddt_v2_entry_count,
+                                                options.ddt_top_k,
+                                                entry);
+                    }
+                }
+            }
+            if (need_ddt_zero) {
+                discovery_zero_collect_top(ddt_zero_survivors + local_index * zero_word_count,
+                                           spectrum_length,
+                                           selector,
+                                           ddt_zero_entries,
+                                           &ddt_zero_entry_count,
+                                           options.ddt_top_k,
+                                           &ddt_total_zero_count);
+            }
         }
     }
     if (need_v2) {
@@ -963,23 +1349,49 @@ int main(int argc, char** argv) {
                                        index + 1u);
         }
     }
+    if (need_ddt_v2) {
+        for (size_t index = 0u; index < ddt_v2_entry_count; ++index) {
+            chilow32_sweep_write_ddt_v2_entry(ddt_v2_output,
+                                           &options,
+                                           ddt_v2_entries + index,
+                                           index + 1u);
+        }
+    }
+    if (need_ddt_zero) {
+        for (size_t index = 0u; index < ddt_zero_entry_count; ++index) {
+            chilow32_sweep_write_ddt_zero_entry(ddt_zero_output,
+                                             &options,
+                                             ddt_zero_entries + index,
+                                             ddt_total_zero_count);
+        }
+    }
     result = EXIT_SUCCESS;
 
 cleanup:
+    if (gpu_ddt_state != NULL) chilow32_exact_gpu_ddt_state_destroy(gpu_ddt_state);
+    if (gpu_linear_state != NULL) chilow32_exact_gpu_linear_state_destroy(gpu_linear_state);
     if (output != NULL) fclose(output);
     if (zc_output != NULL) fclose(zc_output);
     if (v2_output != NULL) fclose(v2_output);
+    if (ddt_v2_output != NULL) fclose(ddt_v2_output);
+    if (ddt_zero_output != NULL) fclose(ddt_zero_output);
     fwht_destroy_context(context);
     if (inverse_context_ready) chilow32_exact_context_release(&inverse_context);
     free(v2_entries);
+    free(ddt_v2_entries);
+    free(ddt_zero_entries);
     free(key_count_at_min_v2);
+    free(ddt_key_count_at_min_v2);
     free(min_walsh_v2);
+    free(ddt_min_v2);
     free(zero_survivors);
+    free(ddt_zero_survivors);
     free(codebook);
     free(stable_m2_abs);
     free(stable_mean_abs);
     free(sum_squared);
     free(spectra);
+    free(selectors_file_values);
     return result;
 }
 #endif

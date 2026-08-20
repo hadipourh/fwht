@@ -39,6 +39,7 @@ __device__ __forceinline__ uint16_t rc532_gpu_rotl16(uint16_t value, unsigned in
 __device__ __forceinline__ uint32_t rc532_gpu_encrypt_block(const uint16_t* subkeys,
                                                               unsigned int offset,
                                                               unsigned int rounds,
+                                                              unsigned int final_half_round,
                                                               uint32_t plaintext) {
     uint16_t a = static_cast<uint16_t>(plaintext);
     uint16_t b = static_cast<uint16_t>(plaintext >> RC532_EXACT_WORD_BITS);
@@ -55,6 +56,10 @@ __device__ __forceinline__ uint32_t rc532_gpu_encrypt_block(const uint16_t* subk
                                   subkeys[2u * round_index]);
         b = static_cast<uint16_t>(rc532_gpu_rotl16(static_cast<uint16_t>(b ^ a), a) +
                                   subkeys[2u * round_index + 1u]);
+    }
+    if (final_half_round != 0u) {
+        a = static_cast<uint16_t>(rc532_gpu_rotl16(static_cast<uint16_t>(a ^ b), b) +
+                                  subkeys[2u * round_index]);
     }
     return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << RC532_EXACT_WORD_BITS);
 }
@@ -75,12 +80,13 @@ __device__ __forceinline__ uint32_t rc532_gpu_cube_input(uint64_t cube_index,
 __global__ void rc532_gpu_linear_input_kernel(const uint16_t* subkeys,
                                                 unsigned int offset,
                                                 unsigned int rounds,
+                                                unsigned int final_half_round,
                                                 uint32_t output_mask,
                                                 double* spectrum) {
     uint64_t input = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     while (input < kRc532DomainSize) {
-        const uint32_t output = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+        const uint32_t output = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
                                                          static_cast<uint32_t>(input));
         spectrum[input] = __popc(output & output_mask) & 1u ? -1.0 : 1.0;
         input += stride;
@@ -90,13 +96,15 @@ __global__ void rc532_gpu_linear_input_kernel(const uint16_t* subkeys,
 __global__ void rc532_gpu_linear_output_histogram_kernel(const uint16_t* subkeys,
                                                            unsigned int offset,
                                                            unsigned int rounds,
+                                                           unsigned int final_half_round,
                                                            uint32_t input_mask,
                                                            double* histogram) {
     uint64_t input = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
     while (input < kRc532DomainSize) {
         const uint32_t input32 = static_cast<uint32_t>(input);
-        const uint32_t output = rc532_gpu_encrypt_block(subkeys, offset, rounds, input32);
+        const uint32_t output = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+                                 final_half_round, input32);
         atomicAdd(histogram + output, __popc(input32 & input_mask) & 1u ? -1.0 : 1.0);
         input += stride;
     }
@@ -105,6 +113,7 @@ __global__ void rc532_gpu_linear_output_histogram_kernel(const uint16_t* subkeys
 __global__ void rc532_gpu_dl_histogram_kernel(const uint16_t* subkeys,
                                                unsigned int offset,
                                                unsigned int rounds,
+                                               unsigned int final_half_round,
                                                uint32_t input_difference,
                                                unsigned int split_bit,
                                                double* histogram) {
@@ -113,18 +122,93 @@ __global__ void rc532_gpu_dl_histogram_kernel(const uint16_t* subkeys,
     const uint64_t lower_mask = split_bit == 0u ? 0u : (UINT64_C(1) << split_bit) - 1u;
     while (pair_index < kRc532DomainSize / 2u) {
         const uint64_t input = (pair_index & lower_mask) | ((pair_index & ~lower_mask) << 1u);
-        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
                                                        static_cast<uint32_t>(input));
-        const uint32_t right = rc532_gpu_encrypt_block(subkeys, offset, rounds,
+        const uint32_t right = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
                                                         static_cast<uint32_t>(input ^ input_difference));
         atomicAdd(histogram + (left ^ right), 2.0);
         pair_index += stride;
     }
 }
 
+__global__ void rc532_gpu_dl_pair_count_kernel(const uint16_t* subkeys,
+                                                unsigned int offset,
+                                                unsigned int rounds,
+                                                unsigned int final_half_round,
+                                                uint32_t input_difference,
+                                                unsigned int split_bit,
+                                                uint32_t* pair_counts) {
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const uint64_t lower_mask = split_bit == 0u ? 0u : (UINT64_C(1) << split_bit) - 1u;
+
+    while (pair_index < kRc532DomainSize / 2u) {
+        const uint64_t input = (pair_index & lower_mask) | ((pair_index & ~lower_mask) << 1u);
+        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
+                                                       static_cast<uint32_t>(input));
+        const uint32_t right = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
+                                                        static_cast<uint32_t>(input ^ input_difference));
+
+        atomicAdd(pair_counts + static_cast<size_t>(left ^ right), 1u);
+        pair_index += stride;
+    }
+}
+
+__global__ void rc532_gpu_expand_pair_counts_kernel(const uint32_t* pair_counts,
+                                                     double* histogram,
+                                                     uint64_t n) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < n) {
+        histogram[static_cast<size_t>(index)] =
+            2.0 * static_cast<double>(pair_counts[static_cast<size_t>(index)]);
+        index += stride;
+    }
+}
+
+__global__ void rc532_gpu_dl_pinned_kernel(const uint16_t* subkeys,
+                                           unsigned int offset,
+                                           unsigned int rounds,
+                                           unsigned int final_half_round,
+                                           uint32_t input_difference,
+                                           uint32_t output_mask,
+                                           unsigned int split_bit,
+                                           long long* block_sums) {
+    __shared__ long long partial_sums[kRc532Threads];
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const uint64_t lower_mask = split_bit == 0u ? 0u : (UINT64_C(1) << split_bit) - 1u;
+    long long sum = 0;
+
+    while (pair_index < kRc532DomainSize / 2u) {
+        const uint64_t input = (pair_index & lower_mask) | ((pair_index & ~lower_mask) << 1u);
+        const uint32_t left = rc532_gpu_encrypt_block(subkeys, offset, rounds, final_half_round,
+                                                       static_cast<uint32_t>(input));
+        const uint32_t right = rc532_gpu_encrypt_block(
+            subkeys, offset, rounds, final_half_round, static_cast<uint32_t>(input ^ input_difference));
+
+        sum += (__popc((left ^ right) & output_mask) & 1u) != 0u ? -1LL : 1LL;
+        pair_index += stride;
+    }
+
+    partial_sums[threadIdx.x] = sum;
+    __syncthreads();
+    for (unsigned int delta = blockDim.x / 2u; delta > 0u; delta >>= 1u) {
+        if (threadIdx.x < delta) {
+            partial_sums[threadIdx.x] += partial_sums[threadIdx.x + delta];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        block_sums[blockIdx.x] = partial_sums[0];
+    }
+}
+
 __global__ void rc532_gpu_cube_output_xor_kernel(const uint16_t* subkeys,
                                                    unsigned int offset,
                                                    unsigned int rounds,
+                                                   unsigned int final_half_round,
                                                    uint32_t cube_base,
                                                    uint32_t cube_mask,
                                                    uint64_t cube_size,
@@ -135,7 +219,8 @@ __global__ void rc532_gpu_cube_output_xor_kernel(const uint16_t* subkeys,
     uint32_t partial_output_xor = 0u;
     while (cube_index < cube_size) {
         partial_output_xor ^= rc532_gpu_encrypt_block(
-            subkeys, offset, rounds, rc532_gpu_cube_input(cube_index, cube_base, cube_mask));
+            subkeys, offset, rounds, final_half_round,
+            rc532_gpu_cube_input(cube_index, cube_base, cube_mask));
         cube_index += stride;
     }
     partial_xors[threadIdx.x] = partial_output_xor;
@@ -150,6 +235,7 @@ __global__ void rc532_gpu_cube_output_xor_kernel(const uint16_t* subkeys,
 __global__ void rc532_gpu_cube_histogram_kernel(const uint16_t* subkeys,
                                                   unsigned int offset,
                                                   unsigned int rounds,
+                                                  unsigned int final_half_round,
                                                   uint32_t cube_base,
                                                   uint32_t cube_mask,
                                                   uint64_t cube_size,
@@ -158,7 +244,8 @@ __global__ void rc532_gpu_cube_histogram_kernel(const uint16_t* subkeys,
     uint64_t cube_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     while (cube_index < cube_size) {
         const uint32_t output = rc532_gpu_encrypt_block(
-            subkeys, offset, rounds, rc532_gpu_cube_input(cube_index, cube_base, cube_mask));
+            subkeys, offset, rounds, final_half_round,
+            rc532_gpu_cube_input(cube_index, cube_base, cube_mask));
         atomicAdd(histogram + output, 1.0);
         cube_index += stride;
     }
@@ -173,10 +260,148 @@ __global__ void rc532_gpu_normalize_kernel(double* spectrum) {
     }
 }
 
+__global__ void rc532_gpu_integral_v2_initialize_kernel(uint8_t* min_v2,
+                                                         uint8_t* key_count_at_min_v2,
+                                                         uint64_t n) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < n) {
+        min_v2[index] = UINT8_MAX;
+        key_count_at_min_v2[index] = 0u;
+        index += stride;
+    }
+}
+
+__global__ void rc532_gpu_integral_v2_update_kernel(const double* walsh,
+                                                     uint64_t cube_size,
+                                                     uint8_t* min_v2,
+                                                     uint8_t* key_count_at_min_v2,
+                                                     uint64_t n) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < n) {
+        if (index != 0u) {
+            const long long walsh_integer = __double2ll_rn(walsh[index]);
+            const long long one_count =
+                (static_cast<long long>(cube_size) - walsh_integer) / 2LL;
+            const uint8_t value_v2 = one_count == 0LL
+                ? UINT8_MAX
+                : static_cast<uint8_t>(__ffsll(one_count) - 1);
+            const uint8_t previous_v2 = min_v2[index];
+
+            if (value_v2 < previous_v2) {
+                min_v2[index] = value_v2;
+                key_count_at_min_v2[index] = 1u;
+            } else if (value_v2 == previous_v2) {
+                key_count_at_min_v2[index] =
+                    static_cast<uint8_t>(key_count_at_min_v2[index] + 1u);
+            }
+        }
+        index += stride;
+    }
+}
+
+__global__ void rc532_gpu_linear_zero_initialize_kernel(uint64_t* zero_survivors,
+                                                         uint64_t total_words) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < total_words) {
+        zero_survivors[index] = UINT64_MAX;
+        index += stride;
+    }
+}
+
+__global__ void rc532_gpu_linear_v2_initialize_kernel(uint8_t* min_v2,
+                                                       uint8_t* key_count_at_min_v2,
+                                                       uint64_t total_elements) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < total_elements) {
+        min_v2[index] = UINT8_C(0xfe);
+        key_count_at_min_v2[index] = 0u;
+        index += stride;
+    }
+}
+
+__global__ void rc532_gpu_linear_accumulate_kernel(const double* spectrum,
+                                                    double* sum_squared,
+                                                    uint8_t* min_v2,
+                                                    uint8_t* key_count_at_min_v2,
+                                                    uint64_t local_offset,
+                                                    uint64_t n) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < n) {
+        const double value = spectrum[index];
+        const uint64_t accumulator_index = local_offset + index;
+
+        if (sum_squared != NULL) {
+            sum_squared[accumulator_index] += value * value;
+        }
+        if (min_v2 != NULL && index != 0u) {
+            const long long numerator = __double2ll_rn(value * 4294967296.0);
+
+            if (numerator != 0LL) {
+                const uint8_t valuation = static_cast<uint8_t>(__ffsll(numerator) - 1);
+                const uint8_t previous = min_v2[accumulator_index];
+
+                if (valuation < previous) {
+                    min_v2[accumulator_index] = valuation;
+                    key_count_at_min_v2[accumulator_index] = 1u;
+                } else if (valuation == previous) {
+                    key_count_at_min_v2[accumulator_index] =
+                        static_cast<uint8_t>(key_count_at_min_v2[accumulator_index] + 1u);
+                }
+            }
+        }
+        index += stride;
+    }
+}
+
+__global__ void rc532_gpu_linear_update_zero_kernel(const double* spectrum,
+                                                     uint64_t* zero_survivors,
+                                                     uint64_t local_word_offset,
+                                                     uint64_t word_count) {
+    uint64_t word_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (word_index < word_count) {
+        uint64_t survivors = UINT64_MAX;
+        const uint64_t first_index = word_index * 64u;
+
+        for (unsigned int bit = 0u; bit < 64u; ++bit) {
+            const long long numerator = __double2ll_rn(
+                spectrum[first_index + bit] * 4294967296.0);
+
+            if (numerator != 0LL) {
+                survivors &= ~(UINT64_C(1) << bit);
+            }
+        }
+        zero_survivors[local_word_offset + word_index] &= survivors;
+        word_index += stride;
+    }
+}
+
+__global__ void rc532_gpu_linear_finish_rms_kernel(double* sum_squared,
+                                                    uint64_t total_elements,
+                                                    size_t key_count) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < total_elements) {
+        sum_squared[index] = sqrt(sum_squared[index] / static_cast<double>(key_count));
+        index += stride;
+    }
+}
+
 static int rc532_gpu_schedule_valid(const rc532_exact_key_t* schedule) {
-    return schedule != NULL && rc532_exact_round_window_supported(schedule->total_rounds,
-                                                                    schedule->offset,
-                                                                    schedule->rounds);
+    return schedule != NULL && rc532_exact_round_window_half_supported(
+        schedule->total_rounds, schedule->offset, schedule->rounds, schedule->final_half_round);
 }
 
 static unsigned int rc532_gpu_grid_size(uint64_t work_items,
@@ -256,19 +481,21 @@ static fwht_status_t rc532_gpu_spectrum(const rc532_exact_key_t* schedule,
                                          spectrum_length * sizeof(*d_spectrum)), status);
     if (kind == RC532_GPU_LINEAR_INPUT) {
         rc532_gpu_linear_input_kernel<<<grid_size, kRc532Threads>>>(d_subkeys, schedule->offset,
-                                                                      schedule->rounds, selector, d_spectrum);
+                                                                      schedule->rounds, schedule->final_half_round,
+                                                                      selector, d_spectrum);
     } else {
         RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_spectrum, 0, spectrum_length * sizeof(*d_spectrum)), status);
         if (kind == RC532_GPU_LINEAR_OUTPUT) {
             rc532_gpu_linear_output_histogram_kernel<<<grid_size, kRc532Threads>>>(
-                d_subkeys, schedule->offset, schedule->rounds, selector, d_spectrum);
+                d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+                selector, d_spectrum);
         } else if (selector == 0u) {
             const double domain_size = static_cast<double>(kRc532DomainSize);
             RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(d_spectrum, &domain_size, sizeof(domain_size),
                                                   cudaMemcpyHostToDevice), status);
         } else {
             rc532_gpu_dl_histogram_kernel<<<grid_size, kRc532Threads>>>(
-                d_subkeys, schedule->offset, schedule->rounds, selector,
+                d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round, selector,
                 static_cast<unsigned int>(__builtin_ctz(selector)), d_spectrum);
         }
     }
@@ -281,6 +508,57 @@ static fwht_status_t rc532_gpu_spectrum(const rc532_exact_key_t* schedule,
                                          cudaMemcpyDeviceToHost), status);
 cleanup:
     if (d_spectrum != NULL) cudaFree(d_spectrum);
+    if (d_subkeys != NULL) cudaFree(d_subkeys);
+    return status;
+}
+
+static fwht_status_t rc532_gpu_dl_pinned_coefficient(const rc532_exact_key_t* schedule,
+                                                      uint32_t input_difference,
+                                                      uint32_t output_mask,
+                                                      double* out_coefficient,
+                                                      int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    uint16_t* d_subkeys = NULL;
+    long long* d_block_sums = NULL;
+    long long* block_sums = NULL;
+    cudaDeviceProp properties;
+    unsigned int grid_size;
+    long long accumulation = 0;
+
+    if (out_coefficient == NULL || !rc532_gpu_schedule_valid(schedule)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (input_difference == 0u) {
+        *out_coefficient = 1.0;
+        return FWHT_SUCCESS;
+    }
+
+    status = rc532_gpu_prepare(schedule, gpu_device, &d_subkeys, &properties);
+    if (status != FWHT_SUCCESS) return status;
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize / 2u, properties, 65535u);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_block_sums),
+                                         grid_size * sizeof(*d_block_sums)), status);
+    rc532_gpu_dl_pinned_kernel<<<grid_size, kRc532Threads>>>(
+        d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+        input_difference, output_mask,
+        static_cast<unsigned int>(__builtin_ctz(input_difference)), d_block_sums);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    block_sums = static_cast<long long*>(malloc(grid_size * sizeof(*block_sums)));
+    if (block_sums == NULL) {
+        status = FWHT_ERROR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(block_sums, d_block_sums,
+                                         grid_size * sizeof(*block_sums),
+                                         cudaMemcpyDeviceToHost), status);
+    for (unsigned int block_index = 0u; block_index < grid_size; ++block_index) {
+        accumulation += block_sums[block_index];
+    }
+    *out_coefficient = (double)accumulation / (double)(kRc532DomainSize / 2u);
+
+cleanup:
+    free(block_sums);
+    if (d_block_sums != NULL) cudaFree(d_block_sums);
     if (d_subkeys != NULL) cudaFree(d_subkeys);
     return status;
 }
@@ -306,7 +584,8 @@ static fwht_status_t rc532_gpu_cube_output_xor(const rc532_exact_key_t* schedule
     RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_block_output_xors),
                                          grid_size * sizeof(*d_block_output_xors)), status);
     rc532_gpu_cube_output_xor_kernel<<<grid_size, kRc532Threads>>>(
-        d_subkeys, schedule->offset, schedule->rounds, cube_base, cube_mask, cube_size, d_block_output_xors);
+        d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+        cube_base, cube_mask, cube_size, d_block_output_xors);
     RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
     block_output_xors = static_cast<uint32_t*>(malloc(grid_size * sizeof(*block_output_xors)));
     if (block_output_xors == NULL) {
@@ -349,7 +628,8 @@ static fwht_status_t rc532_gpu_cube_output_walsh(const rc532_exact_key_t* schedu
                                          walsh_length * sizeof(*d_walsh)), status);
     RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_walsh, 0, walsh_length * sizeof(*d_walsh)), status);
     rc532_gpu_cube_histogram_kernel<<<grid_size, kRc532Threads>>>(
-        d_subkeys, schedule->offset, schedule->rounds, cube_base, cube_mask, cube_size, d_walsh);
+        d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+        cube_base, cube_mask, cube_size, d_walsh);
     RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
     status = fwht_batch_f64_cuda_device_async(d_walsh, walsh_length, 1u, 0);
     if (status != FWHT_SUCCESS) goto cleanup;
@@ -361,9 +641,131 @@ cleanup:
     return status;
 }
 
+/* ============================================================================
+ * DDT (pre-FWHT derivative histogram) device-resident discovery.
+ *
+ * DDT discovery stores each unordered plaintext pair once as P = DDT/2 in a
+ * uint32_t buffer. For a nonzero input difference, DDT is always even, so
+ * v2(DDT) = v2(2P) = ffs(P). A separate FP64 histogram is allocated and
+ * populated from 2P only when the caller also requests a Walsh spectrum.
+ *
+ * Unlike Simon32/Speck32's batched multi-selector chunk architecture, RC5 has
+ * no persistent GPU context: every existing GPU call here is a single-shot
+ * (one key, one selector) round trip. The host loop in tools/rc532_sweep.c
+ * already expects the *full* per-domain zero_survivors/min_v2/key_count_at_min_v2
+ * arrays (its own reduction to top-k candidates runs on host, unlike
+ * Simon32/Speck32 which reduce on device) -- so there is no need for new
+ * device-side stage/merge top-k kernels here. The only thing worth keeping on
+ * device across the whole key loop is these three (large) accumulator arrays
+ * themselves, to avoid a host round trip on every one of --num-keys keys;
+ * one bulk copy-back at the end of the chunk is enough. ============================================================================ */
+
+__global__ void rc532_ddt_auxiliary_initialize_zero_kernel(uint64_t* zero_survivors,
+                                                            uint64_t total_words) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    while (index < total_words) {
+        zero_survivors[index] = UINT64_MAX;
+        index += stride;
+    }
+}
+
+__global__ void rc532_ddt_auxiliary_initialize_v2_kernel(uint8_t* min_v2,
+                                                          uint8_t* key_count_at_min_v2,
+                                                          uint64_t total_elements) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    while (index < total_elements) {
+        min_v2[index] = UINT8_C(0xfe); /* matches DISCOVERY_V2_UNSEEN in tools/discovery_zc_v2.h */
+        key_count_at_min_v2[index] = 0u;
+        index += stride;
+    }
+}
+
+__global__ void rc532_ddt_auxiliary_update_kernel(uint64_t* zero_survivors,
+                                                    uint8_t* min_v2,
+                                                    uint8_t* key_count_at_min_v2,
+                                                    const uint32_t* pair_counts,
+                                                    uint64_t n) {
+    uint64_t index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (index < n) {
+        if (index != 0u) {
+            const uint32_t pair_count = pair_counts[index];
+
+            if (pair_count != 0u) {
+                if (zero_survivors != NULL) {
+                    atomicAnd(reinterpret_cast<unsigned long long*>(zero_survivors + index / 64u),
+                              ~(UINT64_C(1) << (index & 63u)));
+                }
+                if (min_v2 != NULL) {
+                    const uint8_t floor = static_cast<uint8_t>(__ffs(static_cast<int>(pair_count)));
+                    const uint8_t previous_floor = min_v2[index];
+
+                    if (floor < previous_floor) {
+                        min_v2[index] = floor;
+                        key_count_at_min_v2[index] = 1u;
+                    } else if (floor == previous_floor) {
+                        key_count_at_min_v2[index] = static_cast<uint8_t>(key_count_at_min_v2[index] + 1u);
+                    }
+                }
+            }
+        }
+        index += stride;
+    }
+}
+
 }  // namespace
 
+struct rc532_gpu_ddt_state {
+    uint64_t* d_zero_survivors;
+    uint8_t* d_min_v2;
+    uint8_t* d_key_count_at_min_v2;
+    uint16_t* d_subkeys;
+    uint32_t* d_pair_counts;
+    double* d_spectrum;
+    size_t selector_count;
+    size_t zero_word_count;
+    size_t domain_size;
+    int gpu_device;
+    cudaDeviceProp properties;
+    bool track_zero;
+    bool track_v2;
+};
+
+struct rc532_gpu_integral_v2_state {
+    double* d_walsh;
+    uint8_t* d_min_v2;
+    uint8_t* d_key_count_at_min_v2;
+    uint16_t* d_subkeys;
+    size_t domain_size;
+    int gpu_device;
+    cudaDeviceProp properties;
+};
+
+struct rc532_gpu_linear_state {
+    double* d_spectrum;
+    double* d_sum_squared;
+    uint64_t* d_zero_survivors;
+    uint8_t* d_min_v2;
+    uint8_t* d_key_count_at_min_v2;
+    uint16_t* d_subkeys;
+    size_t selector_count;
+    size_t zero_word_count;
+    size_t domain_size;
+    int gpu_device;
+    cudaDeviceProp properties;
+    bool fixed_input_side;
+    bool track_rms;
+    bool track_zero;
+    bool track_v2;
+};
+
 extern "C" {
+
+void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state);
+void fwht_rc532_gpu_linear_state_destroy(rc532_gpu_linear_state_t* state);
 
 fwht_status_t fwht_rc532_gpu_linear_input_spectrum_from_output_mask(
     const rc532_exact_key_t* schedule, uint32_t output_mask, double* spectrum,
@@ -384,6 +786,540 @@ fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
     size_t spectrum_length, int gpu_device) {
     return rc532_gpu_spectrum(schedule, input_difference, spectrum, spectrum_length, gpu_device,
                               RC532_GPU_DL_OUTPUT);
+}
+
+rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t selector_count,
+                                                        int track_zero,
+                                                        int track_v2,
+                                                        int gpu_device) {
+    rc532_gpu_ddt_state_t* state;
+    fwht_status_t status;
+    cudaError_t error;
+    cudaDeviceProp properties;
+    const size_t domain_size = static_cast<size_t>(kRc532DomainSize);
+    const size_t zero_word_count = (domain_size + 63u) / 64u;
+    unsigned int init_blocks;
+
+    if (selector_count == 0u || (track_zero == 0 && track_v2 == 0)) {
+        return NULL;
+    }
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) {
+        return NULL;
+    }
+    if (cudaGetDeviceProperties(&properties, gpu_device) != cudaSuccess) {
+        return NULL;
+    }
+
+    state = static_cast<rc532_gpu_ddt_state_t*>(calloc(1u, sizeof(*state)));
+    if (state == NULL) {
+        return NULL;
+    }
+    state->selector_count = selector_count;
+    state->zero_word_count = zero_word_count;
+    state->domain_size = domain_size;
+    state->gpu_device = gpu_device;
+    state->properties = properties;
+    state->track_zero = track_zero != 0;
+    state->track_v2 = track_v2 != 0;
+
+    error = cudaMalloc(reinterpret_cast<void**>(&state->d_subkeys),
+                       RC532_EXACT_SUBKEY_COUNT * sizeof(*state->d_subkeys));
+    if (error != cudaSuccess) {
+        fwht_rc532_gpu_ddt_state_destroy(state);
+        return NULL;
+    }
+    error = cudaMalloc(reinterpret_cast<void**>(&state->d_pair_counts),
+                       domain_size * sizeof(*state->d_pair_counts));
+    if (error != cudaSuccess) {
+        fwht_rc532_gpu_ddt_state_destroy(state);
+        return NULL;
+    }
+
+    if (state->track_zero) {
+        const size_t total_words = selector_count * zero_word_count;
+
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_zero_survivors),
+                           total_words * sizeof(uint64_t));
+        if (error != cudaSuccess) {
+            fwht_rc532_gpu_ddt_state_destroy(state);
+            return NULL;
+        }
+        init_blocks = rc532_gpu_grid_size(static_cast<uint64_t>(total_words), properties, 65535u);
+        rc532_ddt_auxiliary_initialize_zero_kernel<<<init_blocks, kRc532Threads>>>(
+            state->d_zero_survivors, static_cast<uint64_t>(total_words));
+        if (cudaGetLastError() != cudaSuccess) {
+            fwht_rc532_gpu_ddt_state_destroy(state);
+            return NULL;
+        }
+    }
+    if (state->track_v2) {
+        const size_t total_elements = selector_count * domain_size;
+
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_min_v2), total_elements * sizeof(uint8_t));
+        if (error == cudaSuccess) {
+            error = cudaMalloc(reinterpret_cast<void**>(&state->d_key_count_at_min_v2),
+                               total_elements * sizeof(uint8_t));
+        }
+        if (error != cudaSuccess) {
+            fwht_rc532_gpu_ddt_state_destroy(state);
+            return NULL;
+        }
+        init_blocks = rc532_gpu_grid_size(static_cast<uint64_t>(total_elements), properties, 65535u);
+        rc532_ddt_auxiliary_initialize_v2_kernel<<<init_blocks, kRc532Threads>>>(
+            state->d_min_v2, state->d_key_count_at_min_v2, static_cast<uint64_t>(total_elements));
+        if (cudaGetLastError() != cudaSuccess) {
+            fwht_rc532_gpu_ddt_state_destroy(state);
+            return NULL;
+        }
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        fwht_rc532_gpu_ddt_state_destroy(state);
+        return NULL;
+    }
+    return state;
+}
+
+void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
+    if (state == NULL) {
+        return;
+    }
+    if (state->d_zero_survivors != NULL) cudaFree(state->d_zero_survivors);
+    if (state->d_min_v2 != NULL) cudaFree(state->d_min_v2);
+    if (state->d_key_count_at_min_v2 != NULL) cudaFree(state->d_key_count_at_min_v2);
+    if (state->d_subkeys != NULL) cudaFree(state->d_subkeys);
+    if (state->d_pair_counts != NULL) cudaFree(state->d_pair_counts);
+    if (state->d_spectrum != NULL) cudaFree(state->d_spectrum);
+    free(state);
+}
+
+void fwht_rc532_gpu_integral_v2_state_destroy(rc532_gpu_integral_v2_state_t* state) {
+    if (state == NULL) {
+        return;
+    }
+    if (state->d_walsh != NULL) cudaFree(state->d_walsh);
+    if (state->d_min_v2 != NULL) cudaFree(state->d_min_v2);
+    if (state->d_key_count_at_min_v2 != NULL) cudaFree(state->d_key_count_at_min_v2);
+    if (state->d_subkeys != NULL) cudaFree(state->d_subkeys);
+    free(state);
+}
+
+rc532_gpu_integral_v2_state_t* fwht_rc532_gpu_integral_v2_state_create(int gpu_device) {
+    rc532_gpu_integral_v2_state_t* state;
+    fwht_status_t status;
+    cudaDeviceProp properties;
+    cudaError_t error;
+    const size_t domain_size = static_cast<size_t>(kRc532DomainSize);
+    unsigned int grid_size;
+
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS || cudaGetDeviceProperties(&properties, gpu_device) != cudaSuccess) {
+        return NULL;
+    }
+    state = static_cast<rc532_gpu_integral_v2_state_t*>(calloc(1u, sizeof(*state)));
+    if (state == NULL) {
+        return NULL;
+    }
+    state->domain_size = domain_size;
+    state->gpu_device = gpu_device;
+    state->properties = properties;
+
+    error = cudaMalloc(reinterpret_cast<void**>(&state->d_subkeys),
+                       RC532_EXACT_SUBKEY_COUNT * sizeof(*state->d_subkeys));
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_walsh),
+                           domain_size * sizeof(*state->d_walsh));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_min_v2),
+                           domain_size * sizeof(*state->d_min_v2));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_key_count_at_min_v2),
+                           domain_size * sizeof(*state->d_key_count_at_min_v2));
+    }
+    if (error != cudaSuccess) {
+        fwht_rc532_gpu_integral_v2_state_destroy(state);
+        return NULL;
+    }
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize, properties, 65535u);
+    rc532_gpu_integral_v2_initialize_kernel<<<grid_size, kRc532Threads>>>(
+        state->d_min_v2, state->d_key_count_at_min_v2, kRc532DomainSize);
+    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        fwht_rc532_gpu_integral_v2_state_destroy(state);
+        return NULL;
+    }
+    return state;
+}
+
+fwht_status_t fwht_rc532_gpu_integral_v2_state_update(
+    rc532_gpu_integral_v2_state_t* state,
+    const rc532_exact_key_t* schedule,
+    uint32_t cube_base,
+    uint32_t cube_mask,
+    int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    const uint64_t cube_size = UINT64_C(1) << rc532_exact_hamming_weight(cube_mask);
+    size_t subkey_count;
+    unsigned int grid_size;
+
+    if (state == NULL || !rc532_gpu_schedule_valid(schedule) || gpu_device != state->gpu_device ||
+        (cube_base & cube_mask) != 0u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    subkey_count = 2u * ((size_t)schedule->total_rounds + 1u);
+    grid_size = rc532_gpu_grid_size(cube_size, state->properties, kRc532CubeMaxBlocks);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(state->d_subkeys, schedule->subkeys,
+                                         subkey_count * sizeof(*state->d_subkeys),
+                                         cudaMemcpyHostToDevice), status);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(state->d_walsh, 0,
+                                         state->domain_size * sizeof(*state->d_walsh)), status);
+    rc532_gpu_cube_histogram_kernel<<<grid_size, kRc532Threads>>>(
+        state->d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+        cube_base, cube_mask, cube_size, state->d_walsh);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    status = fwht_batch_f64_cuda_device_async(state->d_walsh, state->domain_size, 1u, 0);
+    if (status != FWHT_SUCCESS) goto cleanup;
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize, state->properties, 65535u);
+    rc532_gpu_integral_v2_update_kernel<<<grid_size, kRc532Threads>>>(
+        state->d_walsh, cube_size, state->d_min_v2, state->d_key_count_at_min_v2,
+        kRc532DomainSize);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+
+cleanup:
+    return status;
+}
+
+fwht_status_t fwht_rc532_gpu_integral_v2_state_finalize(
+    rc532_gpu_integral_v2_state_t* state,
+    uint8_t* out_min_v2,
+    uint8_t* out_key_count_at_min_v2) {
+    cudaError_t error;
+
+    if (state == NULL || out_min_v2 == NULL || out_key_count_at_min_v2 == NULL) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    error = cudaMemcpy(out_min_v2, state->d_min_v2,
+                       state->domain_size * sizeof(*out_min_v2), cudaMemcpyDeviceToHost);
+    if (error != cudaSuccess) {
+        return rc532_gpu_report(error, __FILE__, __LINE__);
+    }
+    error = cudaMemcpy(out_key_count_at_min_v2, state->d_key_count_at_min_v2,
+                       state->domain_size * sizeof(*out_key_count_at_min_v2),
+                       cudaMemcpyDeviceToHost);
+    return error == cudaSuccess ? FWHT_SUCCESS : rc532_gpu_report(error, __FILE__, __LINE__);
+}
+
+void fwht_rc532_gpu_linear_state_destroy(rc532_gpu_linear_state_t* state) {
+    if (state == NULL) {
+        return;
+    }
+    if (state->d_spectrum != NULL) cudaFree(state->d_spectrum);
+    if (state->d_sum_squared != NULL) cudaFree(state->d_sum_squared);
+    if (state->d_zero_survivors != NULL) cudaFree(state->d_zero_survivors);
+    if (state->d_min_v2 != NULL) cudaFree(state->d_min_v2);
+    if (state->d_key_count_at_min_v2 != NULL) cudaFree(state->d_key_count_at_min_v2);
+    if (state->d_subkeys != NULL) cudaFree(state->d_subkeys);
+    free(state);
+}
+
+rc532_gpu_linear_state_t* fwht_rc532_gpu_linear_state_create(size_t selector_count,
+                                                               int fixed_input_side,
+                                                               int track_rms,
+                                                               int track_zero,
+                                                               int track_v2,
+                                                               int gpu_device) {
+    rc532_gpu_linear_state_t* state;
+    fwht_status_t status;
+    cudaDeviceProp properties;
+    cudaError_t error;
+    const size_t domain_size = static_cast<size_t>(kRc532DomainSize);
+    const size_t zero_word_count = domain_size / 64u;
+    unsigned int grid_size;
+
+    if (selector_count == 0u || (track_rms == 0 && track_zero == 0 && track_v2 == 0)) {
+        return NULL;
+    }
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS || cudaGetDeviceProperties(&properties, gpu_device) != cudaSuccess) {
+        return NULL;
+    }
+    state = static_cast<rc532_gpu_linear_state_t*>(calloc(1u, sizeof(*state)));
+    if (state == NULL) {
+        return NULL;
+    }
+    state->selector_count = selector_count;
+    state->zero_word_count = zero_word_count;
+    state->domain_size = domain_size;
+    state->gpu_device = gpu_device;
+    state->properties = properties;
+    state->fixed_input_side = fixed_input_side != 0;
+    state->track_rms = track_rms != 0;
+    state->track_zero = track_zero != 0;
+    state->track_v2 = track_v2 != 0;
+
+    error = cudaMalloc(reinterpret_cast<void**>(&state->d_subkeys),
+                       RC532_EXACT_SUBKEY_COUNT * sizeof(*state->d_subkeys));
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_spectrum),
+                           domain_size * sizeof(*state->d_spectrum));
+    }
+    if (error == cudaSuccess && state->track_rms) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_sum_squared),
+                           selector_count * domain_size * sizeof(*state->d_sum_squared));
+        if (error == cudaSuccess) {
+            error = cudaMemset(state->d_sum_squared, 0,
+                               selector_count * domain_size * sizeof(*state->d_sum_squared));
+        }
+    }
+    if (error == cudaSuccess && state->track_zero) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_zero_survivors),
+                           selector_count * zero_word_count * sizeof(*state->d_zero_survivors));
+        if (error == cudaSuccess) {
+            grid_size = rc532_gpu_grid_size(selector_count * zero_word_count, properties, 65535u);
+            rc532_gpu_linear_zero_initialize_kernel<<<grid_size, kRc532Threads>>>(
+                state->d_zero_survivors, selector_count * zero_word_count);
+            error = cudaGetLastError();
+        }
+    }
+    if (error == cudaSuccess && state->track_v2) {
+        error = cudaMalloc(reinterpret_cast<void**>(&state->d_min_v2),
+                           selector_count * domain_size * sizeof(*state->d_min_v2));
+        if (error == cudaSuccess) {
+            error = cudaMalloc(reinterpret_cast<void**>(&state->d_key_count_at_min_v2),
+                               selector_count * domain_size *
+                                   sizeof(*state->d_key_count_at_min_v2));
+        }
+        if (error == cudaSuccess) {
+            grid_size = rc532_gpu_grid_size(selector_count * domain_size, properties, 65535u);
+            rc532_gpu_linear_v2_initialize_kernel<<<grid_size, kRc532Threads>>>(
+                state->d_min_v2, state->d_key_count_at_min_v2, selector_count * domain_size);
+            error = cudaGetLastError();
+        }
+    }
+    if (error != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+        fwht_rc532_gpu_linear_state_destroy(state);
+        return NULL;
+    }
+    return state;
+}
+
+fwht_status_t fwht_rc532_gpu_linear_state_update(rc532_gpu_linear_state_t* state,
+                                                  const rc532_exact_key_t* schedule,
+                                                  uint32_t selector,
+                                                  size_t local_index,
+                                                  int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    size_t subkey_count;
+    unsigned int grid_size;
+    const uint64_t local_offset = static_cast<uint64_t>(local_index) *
+        static_cast<uint64_t>(state == NULL ? 0u : state->domain_size);
+
+    if (state == NULL || local_index >= state->selector_count || !rc532_gpu_schedule_valid(schedule) ||
+        gpu_device != state->gpu_device) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    subkey_count = 2u * ((size_t)schedule->total_rounds + 1u);
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize, state->properties, 65535u);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(state->d_subkeys, schedule->subkeys,
+                                         subkey_count * sizeof(*state->d_subkeys),
+                                         cudaMemcpyHostToDevice), status);
+    if (state->fixed_input_side) {
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(state->d_spectrum, 0,
+                                             state->domain_size * sizeof(*state->d_spectrum)), status);
+        rc532_gpu_linear_output_histogram_kernel<<<grid_size, kRc532Threads>>>(
+            state->d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+            selector, state->d_spectrum);
+    } else {
+        rc532_gpu_linear_input_kernel<<<grid_size, kRc532Threads>>>(
+            state->d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+            selector, state->d_spectrum);
+    }
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    status = fwht_batch_f64_cuda_device_async(state->d_spectrum, state->domain_size, 1u, 0);
+    if (status != FWHT_SUCCESS) goto cleanup;
+    rc532_gpu_normalize_kernel<<<grid_size, kRc532Threads>>>(state->d_spectrum);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    rc532_gpu_linear_accumulate_kernel<<<grid_size, kRc532Threads>>>(
+        state->d_spectrum, state->d_sum_squared, state->d_min_v2,
+        state->d_key_count_at_min_v2, local_offset, kRc532DomainSize);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    if (state->track_zero) {
+        grid_size = rc532_gpu_grid_size(state->zero_word_count, state->properties, 65535u);
+        rc532_gpu_linear_update_zero_kernel<<<grid_size, kRc532Threads>>>(
+            state->d_spectrum, state->d_zero_survivors,
+            static_cast<uint64_t>(local_index) * state->zero_word_count, state->zero_word_count);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    }
+
+cleanup:
+    return status;
+}
+
+fwht_status_t fwht_rc532_gpu_linear_state_finalize(
+    rc532_gpu_linear_state_t* state,
+    size_t key_count,
+    double* out_rms_spectra,
+    uint64_t* out_zero_survivors,
+    uint8_t* out_min_v2,
+    uint8_t* out_key_count_at_min_v2) {
+    cudaError_t error;
+    unsigned int grid_size;
+
+    if (state == NULL || key_count == 0u ||
+        (state->track_rms && out_rms_spectra == NULL) ||
+        (state->track_zero && out_zero_survivors == NULL) ||
+        (state->track_v2 && (out_min_v2 == NULL || out_key_count_at_min_v2 == NULL))) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (state->track_rms) {
+        const uint64_t total_elements = static_cast<uint64_t>(state->selector_count) *
+            static_cast<uint64_t>(state->domain_size);
+
+        grid_size = rc532_gpu_grid_size(total_elements, state->properties, 65535u);
+        rc532_gpu_linear_finish_rms_kernel<<<grid_size, kRc532Threads>>>(
+            state->d_sum_squared, total_elements, key_count);
+        error = cudaGetLastError();
+        if (error != cudaSuccess) return rc532_gpu_report(error, __FILE__, __LINE__);
+        error = cudaMemcpy(out_rms_spectra, state->d_sum_squared,
+                           state->selector_count * state->domain_size * sizeof(*out_rms_spectra),
+                           cudaMemcpyDeviceToHost);
+        if (error != cudaSuccess) return rc532_gpu_report(error, __FILE__, __LINE__);
+    }
+    if (state->track_zero) {
+        error = cudaMemcpy(out_zero_survivors, state->d_zero_survivors,
+                           state->selector_count * state->zero_word_count *
+                               sizeof(*out_zero_survivors),
+                           cudaMemcpyDeviceToHost);
+        if (error != cudaSuccess) return rc532_gpu_report(error, __FILE__, __LINE__);
+    }
+    if (state->track_v2) {
+        error = cudaMemcpy(out_min_v2, state->d_min_v2,
+                           state->selector_count * state->domain_size * sizeof(*out_min_v2),
+                           cudaMemcpyDeviceToHost);
+        if (error != cudaSuccess) return rc532_gpu_report(error, __FILE__, __LINE__);
+        error = cudaMemcpy(out_key_count_at_min_v2, state->d_key_count_at_min_v2,
+                           state->selector_count * state->domain_size *
+                               sizeof(*out_key_count_at_min_v2), cudaMemcpyDeviceToHost);
+        if (error != cudaSuccess) return rc532_gpu_report(error, __FILE__, __LINE__);
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t fwht_rc532_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,
+                                              const rc532_exact_key_t* schedule,
+                                              uint32_t input_difference,
+                                              size_t local_index,
+                                              int need_spectrum,
+                                              double* out_spectrum,
+                                              size_t spectrum_length,
+                                              int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    size_t subkey_count;
+    unsigned int grid_size;
+    unsigned int reduce_blocks;
+    const uint64_t n = static_cast<uint64_t>(state == NULL ? 0u : state->domain_size);
+
+    if (state == NULL || local_index >= state->selector_count || !rc532_gpu_schedule_valid(schedule) ||
+        gpu_device != state->gpu_device ||
+        (need_spectrum != 0 && (out_spectrum == NULL || spectrum_length != state->domain_size))) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    subkey_count = 2u * ((size_t)schedule->total_rounds + 1u);
+
+    /* The state owns the subkey allocation for the full chunk. Each update
+     * only uploads the current expanded schedule before rebuilding 2^31 pair counts. */
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(state->d_subkeys,
+                                         schedule->subkeys,
+                                         subkey_count * sizeof(*state->d_subkeys),
+                                         cudaMemcpyHostToDevice), status);
+    grid_size = rc532_gpu_grid_size(kRc532DomainSize, state->properties, 65535u);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(state->d_pair_counts, 0,
+                                         n * sizeof(*state->d_pair_counts)), status);
+    if (input_difference == 0u) {
+        const uint32_t pair_count = UINT32_C(1) << 31u;
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(state->d_pair_counts, &pair_count, sizeof(pair_count),
+                                             cudaMemcpyHostToDevice), status);
+    } else {
+        rc532_gpu_dl_pair_count_kernel<<<grid_size, kRc532Threads>>>(
+            state->d_subkeys, schedule->offset, schedule->rounds, schedule->final_half_round,
+            input_difference,
+            static_cast<unsigned int>(__builtin_ctz(input_difference)), state->d_pair_counts);
+    }
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+
+    reduce_blocks = rc532_gpu_grid_size(n, state->properties, 65535u);
+    rc532_ddt_auxiliary_update_kernel<<<reduce_blocks, kRc532Threads>>>(
+        state->track_zero ? state->d_zero_survivors + local_index * state->zero_word_count : NULL,
+        state->track_v2 ? state->d_min_v2 + local_index * state->domain_size : NULL,
+        state->track_v2 ? state->d_key_count_at_min_v2 + local_index * state->domain_size : NULL,
+        state->d_pair_counts,
+        n);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+
+    if (need_spectrum) {
+        if (state->d_spectrum == NULL) {
+            RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&state->d_spectrum),
+                                                  n * sizeof(*state->d_spectrum)), status);
+        }
+        rc532_gpu_expand_pair_counts_kernel<<<grid_size, kRc532Threads>>>(
+            state->d_pair_counts, state->d_spectrum, n);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+        status = fwht_batch_f64_cuda_device_async(state->d_spectrum, spectrum_length, 1u, 0);
+        if (status != FWHT_SUCCESS) goto cleanup;
+        rc532_gpu_normalize_kernel<<<grid_size, kRc532Threads>>>(state->d_spectrum);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(out_spectrum, state->d_spectrum,
+                                             spectrum_length * sizeof(*out_spectrum),
+                                             cudaMemcpyDeviceToHost), status);
+    }
+
+cleanup:
+    return status;
+}
+
+fwht_status_t fwht_rc532_gpu_ddt_state_finalize(rc532_gpu_ddt_state_t* state,
+                                                uint64_t* out_zero_survivors,
+                                                uint8_t* out_min_v2,
+                                                uint8_t* out_key_count_at_min_v2) {
+    cudaError_t error;
+
+    if (state == NULL) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (state->track_zero && out_zero_survivors != NULL) {
+        error = cudaMemcpy(out_zero_survivors, state->d_zero_survivors,
+                           state->selector_count * state->zero_word_count * sizeof(uint64_t),
+                           cudaMemcpyDeviceToHost);
+        if (error != cudaSuccess) {
+            return rc532_gpu_report(error, __FILE__, __LINE__);
+        }
+    }
+    if (state->track_v2 && out_min_v2 != NULL && out_key_count_at_min_v2 != NULL) {
+        error = cudaMemcpy(out_min_v2, state->d_min_v2,
+                           state->selector_count * state->domain_size * sizeof(uint8_t),
+                           cudaMemcpyDeviceToHost);
+        if (error != cudaSuccess) {
+            return rc532_gpu_report(error, __FILE__, __LINE__);
+        }
+        error = cudaMemcpy(out_key_count_at_min_v2, state->d_key_count_at_min_v2,
+                           state->selector_count * state->domain_size * sizeof(uint8_t),
+                           cudaMemcpyDeviceToHost);
+        if (error != cudaSuccess) {
+            return rc532_gpu_report(error, __FILE__, __LINE__);
+        }
+    }
+    return FWHT_SUCCESS;
+}
+
+fwht_status_t fwht_rc532_gpu_dl_pinned_coefficient(
+    const rc532_exact_key_t* schedule,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    double* out_coefficient,
+    int gpu_device) {
+    return rc532_gpu_dl_pinned_coefficient(schedule, input_difference, output_mask,
+                                           out_coefficient, gpu_device);
 }
 
 fwht_status_t fwht_rc532_gpu_cube_output_xor(const rc532_exact_key_t* schedule,

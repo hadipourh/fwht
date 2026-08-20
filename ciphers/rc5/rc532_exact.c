@@ -25,9 +25,10 @@ static uint16_t rotr16(uint16_t value, unsigned int amount) {
 }
 
 static int schedule_valid(const rc532_exact_key_t* schedule) {
-    return schedule != NULL && rc532_exact_round_window_supported(schedule->total_rounds,
-                                                                    schedule->offset,
-                                                                    schedule->rounds);
+    return schedule != NULL && rc532_exact_round_window_half_supported(schedule->total_rounds,
+                                                                         schedule->offset,
+                                                                         schedule->rounds,
+                                                                         schedule->final_half_round);
 }
 
 static fwht_status_t validate_analysis(const rc532_exact_key_t* schedule, size_t length) {
@@ -85,9 +86,20 @@ int rc532_exact_rounds_supported(unsigned int total_rounds) {
 int rc532_exact_round_window_supported(unsigned int total_rounds,
                                        unsigned int offset,
                                        unsigned int rounds) {
+    return rc532_exact_round_window_half_supported(total_rounds, offset, rounds, 0u);
+}
+
+int rc532_exact_round_window_half_supported(unsigned int total_rounds,
+                                            unsigned int offset,
+                                            unsigned int rounds,
+                                            unsigned int final_half_round) {
     if (!rc532_exact_rounds_supported(total_rounds) || rounds == 0u) return 0;
-    if (offset == 0u) return rounds <= total_rounds;
-    return offset <= total_rounds && rounds <= total_rounds - offset + 1u;
+    if (final_half_round > 1u) return 0;
+    if (offset == 0u) {
+        return rounds <= total_rounds && (!final_half_round || rounds < total_rounds);
+    }
+    return offset <= total_rounds && rounds <= total_rounds - offset + 1u &&
+           (!final_half_round || rounds < total_rounds - offset + 1u);
 }
 
 int rc532_exact_init_key_bytes(rc532_exact_key_t* schedule,
@@ -138,11 +150,20 @@ int rc532_exact_init_key(rc532_exact_key_t* schedule,
 int rc532_exact_set_round_window(rc532_exact_key_t* schedule,
                                   unsigned int offset,
                                   unsigned int rounds) {
-    if (schedule == NULL || !rc532_exact_round_window_supported(schedule->total_rounds, offset, rounds)) {
+    return rc532_exact_set_round_window_half(schedule, offset, rounds, 0u);
+}
+
+int rc532_exact_set_round_window_half(rc532_exact_key_t* schedule,
+                                       unsigned int offset,
+                                       unsigned int rounds,
+                                       unsigned int final_half_round) {
+    if (schedule == NULL || !rc532_exact_round_window_half_supported(
+            schedule->total_rounds, offset, rounds, final_half_round)) {
         return 0;
     }
     schedule->offset = offset;
     schedule->rounds = rounds;
+    schedule->final_half_round = final_half_round;
     return 1;
 }
 
@@ -166,6 +187,9 @@ uint32_t rc532_exact_encrypt_block(const rc532_exact_key_t* schedule, uint32_t p
         a = (uint16_t)(rotl16((uint16_t)(a ^ b), b) + schedule->subkeys[2u * round_index]);
         b = (uint16_t)(rotl16((uint16_t)(b ^ a), a) + schedule->subkeys[2u * round_index + 1u]);
     }
+    if (schedule->final_half_round != 0u) {
+        a = (uint16_t)(rotl16((uint16_t)(a ^ b), b) + schedule->subkeys[2u * round_index]);
+    }
     return (uint32_t)a | ((uint32_t)b << RC532_EXACT_WORD_BITS);
 }
 
@@ -178,6 +202,9 @@ uint32_t rc532_exact_decrypt_block(const rc532_exact_key_t* schedule, uint32_t c
     b = (uint16_t)(ciphertext >> RC532_EXACT_WORD_BITS);
     round_index = schedule->offset == 0u ? schedule->rounds + 1u
                                          : schedule->offset + schedule->rounds;
+    if (schedule->final_half_round != 0u) {
+        a = (uint16_t)(rotr16((uint16_t)(a - schedule->subkeys[2u * round_index]), b) ^ b);
+    }
     while (round_index > (schedule->offset == 0u ? 1u : schedule->offset)) {
         --round_index;
         b = (uint16_t)(rotr16((uint16_t)(b - schedule->subkeys[2u * round_index + 1u]), a) ^ a);
@@ -355,6 +382,40 @@ fwht_status_t rc532_exact_dl_output_spectrum_from_input_difference(const rc532_e
     return status == FWHT_SUCCESS ? transform_normalize(ctx, spectrum, spectrum_length) : status;
 }
 
+fwht_status_t rc532_exact_dl_pinned_coefficient(const rc532_exact_key_t* schedule,
+                                                 uint32_t input_difference,
+                                                 uint32_t output_mask,
+                                                 double* out_coefficient) {
+    const long long pair_count = INT64_C(2147483648);
+    long long pair_index;
+    long long accumulation = 0;
+    unsigned int split_bit;
+
+    if (out_coefficient == NULL) return FWHT_ERROR_NULL_POINTER;
+    if (!schedule_valid(schedule)) return FWHT_ERROR_INVALID_ARGUMENT;
+    if (input_difference == 0u) {
+        *out_coefficient = 1.0;
+        return FWHT_SUCCESS;
+    }
+
+    split_bit = lowest_set_bit(input_difference);
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(+:accumulation) schedule(static)
+#endif
+    for (pair_index = 0; pair_index < pair_count; ++pair_index) {
+        const uint64_t input = expand_zero_bit((uint64_t)pair_index, split_bit);
+        const uint32_t left = rc532_exact_encrypt_block(schedule, (uint32_t)input);
+        const uint32_t right = rc532_exact_encrypt_block(
+            schedule, (uint32_t)(input ^ input_difference));
+        const uint32_t derivative = left ^ right;
+
+        accumulation += (rc532_exact_hamming_weight(derivative & output_mask) & 1u) != 0u
+            ? -1LL : 1LL;
+    }
+    *out_coefficient = (double)accumulation / (double)pair_count;
+    return FWHT_SUCCESS;
+}
+
 fwht_status_t rc532_exact_cube_output_xor(const rc532_exact_key_t* schedule,
                                            uint32_t cube_base,
                                            uint32_t cube_mask,
@@ -430,6 +491,48 @@ fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(const rc5
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 }
 
+rc532_gpu_ddt_state_t* rc532_exact_gpu_ddt_state_create(size_t selector_count,
+                                                         int track_zero,
+                                                         int track_v2,
+                                                         int gpu_device) {
+    (void)selector_count; (void)track_zero; (void)track_v2; (void)gpu_device;
+    return NULL;
+}
+
+void rc532_exact_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
+    (void)state;
+}
+
+fwht_status_t rc532_exact_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,
+                                               const rc532_exact_key_t* schedule,
+                                               uint32_t input_difference,
+                                               size_t local_index,
+                                               int need_spectrum,
+                                               double* out_spectrum,
+                                               size_t spectrum_length,
+                                               int gpu_device) {
+    (void)state; (void)schedule; (void)input_difference; (void)local_index;
+    (void)need_spectrum; (void)out_spectrum; (void)spectrum_length; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t rc532_exact_gpu_ddt_state_finalize(rc532_gpu_ddt_state_t* state,
+                                                 uint64_t* out_zero_survivors,
+                                                 uint8_t* out_min_v2,
+                                                 uint8_t* out_key_count_at_min_v2) {
+    (void)state; (void)out_zero_survivors; (void)out_min_v2; (void)out_key_count_at_min_v2;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t rc532_exact_gpu_dl_pinned_coefficient(const rc532_exact_key_t* schedule,
+                                                     uint32_t input_difference,
+                                                     uint32_t output_mask,
+                                                     double* out_coefficient,
+                                                     int gpu_device) {
+    (void)schedule; (void)input_difference; (void)output_mask; (void)out_coefficient; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
 fwht_status_t rc532_exact_gpu_cube_output_xor(const rc532_exact_key_t* schedule,
                                                uint32_t cube_base,
                                                uint32_t cube_mask,
@@ -448,6 +551,68 @@ fwht_status_t rc532_exact_gpu_cube_output_walsh(const rc532_exact_key_t* schedul
     (void)schedule; (void)cube_base; (void)cube_mask; (void)out_walsh; (void)walsh_length; (void)gpu_device;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 }
+
+rc532_gpu_integral_v2_state_t* rc532_exact_gpu_integral_v2_state_create(int gpu_device) {
+    (void)gpu_device;
+    return NULL;
+}
+
+void rc532_exact_gpu_integral_v2_state_destroy(rc532_gpu_integral_v2_state_t* state) {
+    (void)state;
+}
+
+fwht_status_t rc532_exact_gpu_integral_v2_state_update(rc532_gpu_integral_v2_state_t* state,
+                                                        const rc532_exact_key_t* schedule,
+                                                        uint32_t cube_base,
+                                                        uint32_t cube_mask,
+                                                        int gpu_device) {
+    (void)state; (void)schedule; (void)cube_base; (void)cube_mask; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t rc532_exact_gpu_integral_v2_state_finalize(
+    rc532_gpu_integral_v2_state_t* state,
+    uint8_t* out_min_v2,
+    uint8_t* out_key_count_at_min_v2) {
+    (void)state; (void)out_min_v2; (void)out_key_count_at_min_v2;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+rc532_gpu_linear_state_t* rc532_exact_gpu_linear_state_create(size_t selector_count,
+                                                               int fixed_input_side,
+                                                               int track_rms,
+                                                               int track_zero,
+                                                               int track_v2,
+                                                               int gpu_device) {
+    (void)selector_count; (void)fixed_input_side; (void)track_rms;
+    (void)track_zero; (void)track_v2; (void)gpu_device;
+    return NULL;
+}
+
+void rc532_exact_gpu_linear_state_destroy(rc532_gpu_linear_state_t* state) {
+    (void)state;
+}
+
+fwht_status_t rc532_exact_gpu_linear_state_update(rc532_gpu_linear_state_t* state,
+                                                   const rc532_exact_key_t* schedule,
+                                                   uint32_t selector,
+                                                   size_t local_index,
+                                                   int gpu_device) {
+    (void)state; (void)schedule; (void)selector; (void)local_index; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
+fwht_status_t rc532_exact_gpu_linear_state_finalize(
+    rc532_gpu_linear_state_t* state,
+    size_t key_count,
+    double* out_rms_spectra,
+    uint64_t* out_zero_survivors,
+    uint8_t* out_min_v2,
+    uint8_t* out_key_count_at_min_v2) {
+    (void)state; (void)key_count; (void)out_rms_spectra; (void)out_zero_survivors;
+    (void)out_min_v2; (void)out_key_count_at_min_v2;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
 #else
 extern fwht_status_t fwht_rc532_gpu_linear_input_spectrum_from_output_mask(
     const rc532_exact_key_t*, uint32_t, double*, size_t, int);
@@ -455,10 +620,30 @@ extern fwht_status_t fwht_rc532_gpu_linear_output_spectrum_from_input_mask(
     const rc532_exact_key_t*, uint32_t, double*, size_t, int);
 extern fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
     const rc532_exact_key_t*, uint32_t, double*, size_t, int);
+extern rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t, int, int, int);
+extern void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t*);
+extern fwht_status_t fwht_rc532_gpu_ddt_state_update(
+    rc532_gpu_ddt_state_t*, const rc532_exact_key_t*, uint32_t, size_t, int, double*, size_t, int);
+extern fwht_status_t fwht_rc532_gpu_ddt_state_finalize(
+    rc532_gpu_ddt_state_t*, uint64_t*, uint8_t*, uint8_t*);
+extern fwht_status_t fwht_rc532_gpu_dl_pinned_coefficient(
+    const rc532_exact_key_t*, uint32_t, uint32_t, double*, int);
 extern fwht_status_t fwht_rc532_gpu_cube_output_xor(
     const rc532_exact_key_t*, uint32_t, uint32_t, uint32_t*, int);
 extern fwht_status_t fwht_rc532_gpu_cube_output_walsh(
     const rc532_exact_key_t*, uint32_t, uint32_t, double*, size_t, int);
+extern rc532_gpu_integral_v2_state_t* fwht_rc532_gpu_integral_v2_state_create(int);
+extern void fwht_rc532_gpu_integral_v2_state_destroy(rc532_gpu_integral_v2_state_t*);
+extern fwht_status_t fwht_rc532_gpu_integral_v2_state_update(
+    rc532_gpu_integral_v2_state_t*, const rc532_exact_key_t*, uint32_t, uint32_t, int);
+extern fwht_status_t fwht_rc532_gpu_integral_v2_state_finalize(
+    rc532_gpu_integral_v2_state_t*, uint8_t*, uint8_t*);
+extern rc532_gpu_linear_state_t* fwht_rc532_gpu_linear_state_create(size_t, int, int, int, int, int);
+extern void fwht_rc532_gpu_linear_state_destroy(rc532_gpu_linear_state_t*);
+extern fwht_status_t fwht_rc532_gpu_linear_state_update(
+    rc532_gpu_linear_state_t*, const rc532_exact_key_t*, uint32_t, size_t, int);
+extern fwht_status_t fwht_rc532_gpu_linear_state_finalize(
+    rc532_gpu_linear_state_t*, size_t, double*, uint64_t*, uint8_t*, uint8_t*);
 
 fwht_status_t rc532_exact_gpu_linear_input_spectrum_from_output_mask(const rc532_exact_key_t* schedule,
                                                                       uint32_t output_mask,
@@ -487,6 +672,45 @@ fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(const rc5
                                                                     spectrum_length, gpu_device);
 }
 
+rc532_gpu_ddt_state_t* rc532_exact_gpu_ddt_state_create(size_t selector_count,
+                                                         int track_zero,
+                                                         int track_v2,
+                                                         int gpu_device) {
+    return fwht_rc532_gpu_ddt_state_create(selector_count, track_zero, track_v2, gpu_device);
+}
+
+void rc532_exact_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
+    fwht_rc532_gpu_ddt_state_destroy(state);
+}
+
+fwht_status_t rc532_exact_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,
+                                               const rc532_exact_key_t* schedule,
+                                               uint32_t input_difference,
+                                               size_t local_index,
+                                               int need_spectrum,
+                                               double* out_spectrum,
+                                               size_t spectrum_length,
+                                               int gpu_device) {
+    return fwht_rc532_gpu_ddt_state_update(state, schedule, input_difference, local_index,
+                                           need_spectrum, out_spectrum, spectrum_length, gpu_device);
+}
+
+fwht_status_t rc532_exact_gpu_ddt_state_finalize(rc532_gpu_ddt_state_t* state,
+                                                 uint64_t* out_zero_survivors,
+                                                 uint8_t* out_min_v2,
+                                                 uint8_t* out_key_count_at_min_v2) {
+    return fwht_rc532_gpu_ddt_state_finalize(state, out_zero_survivors, out_min_v2, out_key_count_at_min_v2);
+}
+
+fwht_status_t rc532_exact_gpu_dl_pinned_coefficient(const rc532_exact_key_t* schedule,
+                                                     uint32_t input_difference,
+                                                     uint32_t output_mask,
+                                                     double* out_coefficient,
+                                                     int gpu_device) {
+    return fwht_rc532_gpu_dl_pinned_coefficient(schedule, input_difference, output_mask,
+                                                 out_coefficient, gpu_device);
+}
+
 fwht_status_t rc532_exact_gpu_cube_output_xor(const rc532_exact_key_t* schedule,
                                                uint32_t cube_base,
                                                uint32_t cube_mask,
@@ -503,5 +727,64 @@ fwht_status_t rc532_exact_gpu_cube_output_walsh(const rc532_exact_key_t* schedul
                                                  int gpu_device) {
     return fwht_rc532_gpu_cube_output_walsh(schedule, cube_base, cube_mask, out_walsh,
                                              walsh_length, gpu_device);
+}
+
+rc532_gpu_integral_v2_state_t* rc532_exact_gpu_integral_v2_state_create(int gpu_device) {
+    return fwht_rc532_gpu_integral_v2_state_create(gpu_device);
+}
+
+void rc532_exact_gpu_integral_v2_state_destroy(rc532_gpu_integral_v2_state_t* state) {
+    fwht_rc532_gpu_integral_v2_state_destroy(state);
+}
+
+fwht_status_t rc532_exact_gpu_integral_v2_state_update(rc532_gpu_integral_v2_state_t* state,
+                                                        const rc532_exact_key_t* schedule,
+                                                        uint32_t cube_base,
+                                                        uint32_t cube_mask,
+                                                        int gpu_device) {
+    return fwht_rc532_gpu_integral_v2_state_update(state, schedule, cube_base, cube_mask,
+                                                    gpu_device);
+}
+
+fwht_status_t rc532_exact_gpu_integral_v2_state_finalize(
+    rc532_gpu_integral_v2_state_t* state,
+    uint8_t* out_min_v2,
+    uint8_t* out_key_count_at_min_v2) {
+    return fwht_rc532_gpu_integral_v2_state_finalize(state, out_min_v2,
+                                                      out_key_count_at_min_v2);
+}
+
+rc532_gpu_linear_state_t* rc532_exact_gpu_linear_state_create(size_t selector_count,
+                                                               int fixed_input_side,
+                                                               int track_rms,
+                                                               int track_zero,
+                                                               int track_v2,
+                                                               int gpu_device) {
+    return fwht_rc532_gpu_linear_state_create(selector_count, fixed_input_side, track_rms,
+                                               track_zero, track_v2, gpu_device);
+}
+
+void rc532_exact_gpu_linear_state_destroy(rc532_gpu_linear_state_t* state) {
+    fwht_rc532_gpu_linear_state_destroy(state);
+}
+
+fwht_status_t rc532_exact_gpu_linear_state_update(rc532_gpu_linear_state_t* state,
+                                                   const rc532_exact_key_t* schedule,
+                                                   uint32_t selector,
+                                                   size_t local_index,
+                                                   int gpu_device) {
+    return fwht_rc532_gpu_linear_state_update(state, schedule, selector, local_index, gpu_device);
+}
+
+fwht_status_t rc532_exact_gpu_linear_state_finalize(
+    rc532_gpu_linear_state_t* state,
+    size_t key_count,
+    double* out_rms_spectra,
+    uint64_t* out_zero_survivors,
+    uint8_t* out_min_v2,
+    uint8_t* out_key_count_at_min_v2) {
+    return fwht_rc532_gpu_linear_state_finalize(state, key_count, out_rms_spectra,
+                                                 out_zero_survivors, out_min_v2,
+                                                 out_key_count_at_min_v2);
 }
 #endif

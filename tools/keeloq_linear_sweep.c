@@ -20,6 +20,7 @@ typedef struct {
     size_t v2_top_k;
     size_t key_count;
     unsigned int selector_max_weight;
+    const char* selectors_file_path;
     size_t requested_chunk_size;
     size_t chunk_size;
     size_t selector_limit;
@@ -33,6 +34,7 @@ typedef struct {
     bool seed_is_set;
     bool mode_is_set;
     bool v2_top_is_set;
+    bool selector_weight_is_set;
     bool use_codebook;
     bool force;
     bool unsafe_memory;
@@ -65,6 +67,8 @@ static void keeloq_linear_sweep_print_usage(const char* program) {
             "  --seed <u64>          Seed for the random master-key generator in multi-key mode.\n"
             "  --fixed-side <side>   Sweep fixed masks on the input or output side.\n"
             "  --selector-weight <w> Sweep masks of weight 1 or 1-2 (default: 1-2).\n"
+            "  --selectors-file <path> Explicit mask list (one hex/decimal uint32 per line,\n"
+            "                        '#' comments allowed); replaces --selector-weight enumeration.\n"
             "  --csv-output <path>   Write RMS/stable ranking results to this CSV.\n"
             "  --zc-csv-output <path>  Write all-key exact-zero correlations to this CSV.\n"
             "  --v2-top <n>          Enable and retain the top 2-adic Walsh candidates (default: 256).\n"
@@ -492,6 +496,15 @@ static int keeloq_linear_sweep_parse_options(int argc,
                 fprintf(stderr, "Error: --selector-weight expects 1 or 1-2.\n");
                 return -1;
             }
+            options->selector_weight_is_set = true;
+            continue;
+        }
+        if (strcmp(arg, "--selectors-file") == 0) {
+            if (++index >= argc) {
+                fprintf(stderr, "Error: --selectors-file expects a path.\n");
+                return -1;
+            }
+            options->selectors_file_path = argv[index];
             continue;
         }
         if (strcmp(arg, "--csv-output") == 0) {
@@ -615,6 +628,10 @@ static int keeloq_linear_sweep_parse_options(int argc,
     }
     if (!options->mode_is_set) {
         fprintf(stderr, "Error: --fixed-side is required.\n");
+        return -1;
+    }
+    if (options->selectors_file_path != NULL && options->selector_weight_is_set) {
+        fprintf(stderr, "Error: choose exactly one of --selectors-file or --selector-weight.\n");
         return -1;
     }
     if (options->csv_output_path == NULL && options->v2_top_is_set &&
@@ -1050,9 +1067,19 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    selector_count = options.selector_max_weight == 1u
-        ? KEELOQ_EXACT_BLOCK_BITS
-        : keeloq_exact_hamming_weight_one_two_count();
+    if (options.selectors_file_path != NULL) {
+        fixed_masks = speck32_sweep_read_selectors_file(options.selectors_file_path, &selector_count);
+        if (fixed_masks == NULL) {
+            fprintf(stderr, "Error: unable to read a nonempty selector list from '%s'.\n",
+                    options.selectors_file_path);
+            free(default_v2_csv_output);
+            return 1;
+        }
+    } else {
+        selector_count = options.selector_max_weight == 1u
+            ? KEELOQ_EXACT_BLOCK_BITS
+            : keeloq_exact_hamming_weight_one_two_count();
+    }
     if (options.selector_limit != 0u && options.selector_limit < selector_count) {
         selector_count = options.selector_limit;
     }
@@ -1141,25 +1168,21 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    {
+    if (options.selectors_file_path == NULL) {
         const size_t enumeration_count = options.selector_max_weight == 1u
             ? KEELOQ_EXACT_BLOCK_BITS
             : keeloq_exact_hamming_weight_one_two_count();
         fixed_masks = (uint32_t*)malloc(enumeration_count * sizeof(*fixed_masks));
-    }
-    if (fixed_masks == NULL) {
-        fprintf(stderr, "Error: unable to allocate the fixed-mask list (%s).\n", strerror(errno));
-        return 1;
-    }
-    if (keeloq_linear_sweep_enumerate_selectors(
-            options.selector_max_weight, fixed_masks,
-            options.selector_max_weight == 1u ? KEELOQ_EXACT_BLOCK_BITS
-                                              : keeloq_exact_hamming_weight_one_two_count()) !=
-        (options.selector_max_weight == 1u ? KEELOQ_EXACT_BLOCK_BITS
-                                          : keeloq_exact_hamming_weight_one_two_count())) {
-        fprintf(stderr, "Error: unable to enumerate the fixed masks.\n");
-        free(fixed_masks);
-        return 1;
+        if (fixed_masks == NULL) {
+            fprintf(stderr, "Error: unable to allocate the fixed-mask list (%s).\n", strerror(errno));
+            return 1;
+        }
+        if (keeloq_linear_sweep_enumerate_selectors(options.selector_max_weight, fixed_masks,
+                                                     enumeration_count) != enumeration_count) {
+            fprintf(stderr, "Error: unable to enumerate the fixed masks.\n");
+            free(fixed_masks);
+            return 1;
+        }
     }
 
     if (use_gpu_pipeline) {

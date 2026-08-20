@@ -27,6 +27,7 @@ typedef struct {
     rc532_linear_mode_t mode;
     bool key_is_set;
     bool rounds_is_set;
+    bool final_half_round;
     bool mode_is_set;
     bool use_codebook;
     bool force;
@@ -50,6 +51,7 @@ static void print_usage(const char* program) {
             "  --total-rounds <n>    Expanded RC5-16 round count (default: 12).\n"
             "  --offset <n>          First conventional round; zero includes whitening (default: 0).\n"
             "  --rounds <n>          Complete-round window length; default ends at total rounds.\n"
+            "  --final-half-round    Apply the A update of the next conventional round.\n"
             "  --input-mask <hex32>  Fix an input mask and compute all output correlations.\n"
             "  --output-mask <hex32> Fix an output mask and compute all input correlations.\n"
             "  --backend <name>      auto, cpu, openmp, or gpu (default: auto).\n"
@@ -152,6 +154,10 @@ static int parse_options(int argc, char** argv, rc532_linear_options_t* options)
             options->dry_run = true;
             continue;
         }
+        if (strcmp(argument, "--final-half-round") == 0) {
+            options->final_half_round = true;
+            continue;
+        }
         if (++index >= argc) return -1;
         if (strcmp(argument, "--key") == 0) {
             if (!parse_key(argv[index], options->key)) return -1;
@@ -186,7 +192,10 @@ static int parse_options(int argc, char** argv, rc532_linear_options_t* options)
         options->rounds = options->offset == 0u ? options->total_rounds
                                                  : options->total_rounds - options->offset + 1u;
     }
-    if (!rc532_exact_round_window_supported(options->total_rounds, options->offset, options->rounds) ||
+    if (!rc532_exact_round_window_half_supported(options->total_rounds,
+                                                  options->offset,
+                                                  options->rounds,
+                                                  options->final_half_round ? 1u : 0u) ||
         (options->backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) ||
         (options->backend == FWHT_BACKEND_GPU && !fwht_has_gpu()) ||
         (options->backend == FWHT_BACKEND_GPU && options->use_codebook)) return -1;
@@ -199,6 +208,7 @@ static void print_plan(const rc532_linear_options_t* options) {
     printf("RC5-16/r/16 exact 32-bit-block linear analysis\n");
     printf("  total rounds: %u\n", options->total_rounds);
     printf("  offset/window: %u/%u\n", options->offset, options->rounds);
+    if (options->final_half_round) puts("  final half round: enabled");
     printf("  fixed %s mask: 0x%08" PRIx32 "\n",
            options->mode == RC532_LINEAR_FIXED_INPUT_MASK ? "input" : "output", options->mask);
     printf("  backend: %s\n", fwht_backend_name(options->backend));
@@ -253,7 +263,10 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
     if (!rc532_exact_init_key(&schedule, options.key, options.total_rounds) ||
-        !rc532_exact_set_round_window(&schedule, options.offset, options.rounds)) return EXIT_FAILURE;
+        !rc532_exact_set_round_window_half(&schedule,
+                                            options.offset,
+                                            options.rounds,
+                                            options.final_half_round ? 1u : 0u)) return EXIT_FAILURE;
     spectrum = malloc(rc532_exact_required_spectrum_bytes());
     if (spectrum == NULL) return EXIT_FAILURE;
     if (options.use_codebook) {

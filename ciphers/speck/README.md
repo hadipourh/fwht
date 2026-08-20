@@ -218,10 +218,12 @@ This uses the same random key sample for every fixed input difference in the swe
 
 ## Discovery Modes And Auxiliary Outputs
 
-The shared C sweep backends accept `--discovery-mode rms|stable`.
+The shared C sweep backends accept `--discovery-mode rms|stable|lower-tail`.
 `rms` is the default and ranks the root mean square over discovery keys.
 `stable` ranks mean absolute correlation minus its sample standard deviation.
 Stable mode requires at least two random keys.
+`lower-tail` ranks the mean absolute correlation over the weakest `ceil(Q * num_keys)` samples and requires `--num-keys`.
+Its default `Q` is `0.20`; pass `--discovery-mode lower-tail --tail-fraction 0.25` for the literal lower quartile.
 
 Pass either `--zc-csv-output PATH` or `--v2-csv-output PATH` to enable the
 auxiliary exact-discovery outputs. The omitted path is derived from the primary
@@ -243,6 +245,8 @@ one byte.
 - The `--gpu-device` option was removed from `build/speck32_dl`, `build/speck32_dl_sweep`, and `build/speck32_linear_sweep`.
 - If you need a different physical GPU, use process-level isolation such as `CUDA_VISIBLE_DEVICES`.
 - The exact DL GPU sweep path builds derivative histograms as pair counts in `uint32`, then expands to `double` before FWHT. This keeps the result exact while reducing histogram atomic bandwidth.
+- `--dl-histogram-mode auto` selects a direct `double` histogram when the pair-count buffer would not fit in available HBM. Use `pair` to force the bandwidth-optimized path or `direct` to force the memory-saving path. Direct mode does not currently support pre-FWHT DDT artifacts.
+- `--ddt-v2-csv-output` and `--ddt-zero-csv-output` are supported on the DL GPU sweep. The device updates DDT zero-survivor and `$v_2$` metadata from those pair counts before FWHT, reduces finalists on-device, and transfers only bounded candidates plus per-selector zero counts.
 - In many-key RMS mode, scaling is applied once in the final RMS kernel; this is algebraically equivalent to scaling each key before accumulation.
 
 Direct GPU sweep examples:

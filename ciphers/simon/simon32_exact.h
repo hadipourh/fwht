@@ -186,8 +186,15 @@ typedef struct {
 
 typedef enum {
     SIMON32_EXACT_DISCOVERY_RMS = 0,
-    SIMON32_EXACT_DISCOVERY_STABLE = 1
+    SIMON32_EXACT_DISCOVERY_STABLE = 1,
+    SIMON32_EXACT_DISCOVERY_LOWER_TAIL = 2
 } simon32_exact_discovery_mode_t;
+
+typedef enum {
+    SIMON32_EXACT_GPU_DL_HISTOGRAM_AUTO = 0,
+    SIMON32_EXACT_GPU_DL_HISTOGRAM_PAIR = 1,
+    SIMON32_EXACT_GPU_DL_HISTOGRAM_DIRECT = 2
+} simon32_exact_gpu_dl_histogram_mode_t;
 
 fwht_status_t simon32_exact_gpu_dl_window_topk(
     const simon32_exact_key_t* schedules,
@@ -274,6 +281,38 @@ fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux(
     size_t v2_top_k,
     simon32_exact_v2_entry_t* out_v2_entries);
 
+typedef struct {
+    uint32_t fixed_mask;
+    uint32_t free_mask;
+    uint32_t reserved;
+} simon32_exact_zero_entry_t;
+
+/* DDT metadata is reduced on the device; only bounded candidates and counts are copied back.
+ * For DDT-only calls, pass top_k == 0 and out_top_entries == NULL to skip spectrum expansion and FWHT. */
+fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux_ddt(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries,
+    int track_ddt_v2,
+    int track_ddt_zero,
+    size_t ddt_top_k,
+    simon32_exact_v2_entry_t* out_ddt_v2_entries,
+    simon32_exact_zero_entry_t* out_ddt_zero_entries,
+    uint64_t* out_ddt_zero_counts,
+    simon32_exact_gpu_dl_histogram_mode_t histogram_mode);
+
 size_t simon32_exact_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k);
 
 fwht_status_t simon32_exact_gpu_linear_discovery_chunk_stable(
@@ -298,6 +337,64 @@ fwht_status_t simon32_exact_gpu_dl_discovery_chunk_stable(
     int use_codebook,
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t simon32_exact_gpu_linear_discovery_chunk_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t simon32_exact_gpu_dl_discovery_chunk_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t simon32_exact_gpu_linear_sweep_chunk_aux_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries);
+
+fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries);
 
 fwht_status_t simon32_exact_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_t* ctx,
                                                         unsigned int rounds,

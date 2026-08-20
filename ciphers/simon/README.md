@@ -140,19 +140,64 @@ Combined stable differential-linear sweep for one-bit input differences:
   --force
 ```
 
+### Lower-Tail Discovery
+
+`--discovery-mode lower-tail` ranks a candidate by the mean absolute
+coefficient over its weakest sampled keys. For $n$ keys and
+`--tail-fraction q`, it retains $m=\lceil qn\rceil$ values per candidate and
+reports
+
+$$
+S_q = \frac{1}{m}\sum_{i=1}^{m}|c|_{(i)},
+$$
+
+where the values are ordered from smallest to largest. This rewards uniformly
+large correlations without penalizing unusually strong keys, while allowing a
+small weak-key population to reduce the score. The default is `q=0.20`; a
+20-key sweep therefore retains the weakest four keys.
+
+The implementation is exact, not a moment approximation. CPU/OpenMP and CUDA
+keep $m$ slot-major FP32 minima planes and update them once after each FWHT. The
+additional accumulator storage is $4m2^{32}$ bytes per selector: 64 GiB at
+`m=4`, in addition to the 32 GiB working spectrum. Use `--dry-run` to inspect
+the actual chunk requirement before running.
+
+For example, run a lower-tail GPU linear discovery sweep:
+
+```bash
+./build/simon32_linear_sweep \
+  --rounds 11 \
+  --num-keys 20 \
+  --seed 0x1234 \
+  --fixed-side input \
+  --selector-weight 1 \
+  --discovery-mode lower-tail \
+  --tail-fraction 0.20 \
+  --top 128 \
+  --chunk-size 1 \
+  --backend gpu \
+  --csv-output build/simon32_runs/linear_r11_lower_tail_k20_gpu.csv \
+  --force
+```
+
+The differential-linear sweep accepts the same `--discovery-mode lower-tail`
+and `--tail-fraction` options. Its device reducer continues to exclude the
+trivial zero output mask.
+
 For a single exact differential-linear selector, use
 `--input-difference <hex32>` instead of `--selector-weight`. The pinned selector
 uses the same CPU/OpenMP and device-resident GPU paths as the sweep. It cannot be
 combined with `--selector-weight`.
 
-## Stable-Selected Distribution Figures
+## Discovery-Selected Distribution Figures
 
 `simon32_pinned_distribution.py` selects the largest score from a SIMON32
-linear or differential-linear stable/RMS ranking CSV, samples that pinned pair
-over fresh GPU keys, then writes PDF and PNG distribution figures. The sampled
-CSV records the selection mode, metric, score, rank, and source sweep filename.
-The plotted key distribution is always the new sample; stable mode only chooses
-the pair through $\text{mean}(|c|)-\text{std}(|c|)$.
+linear or differential-linear stable/RMS/lower-tail ranking CSV, samples that
+pinned pair over fresh GPU keys, then writes PDF and PNG distribution figures.
+The sampled CSV records the selection mode, metric, score, rank, source sweep
+filename, and lower-tail $q/m$ provenance when applicable. The plotted key
+distribution is always the new sample; the discovery objective only chooses the
+pinned pair.
 
 For example, create a 10,000-key figure from the r12 stable linear sweep:
 
@@ -166,6 +211,9 @@ python3 ciphers/simon/simon32_pinned_distribution.py \
   --csv-out build/simon32_runs/linear_r12_stable_distribution_k10000.csv \
   --figure-out build/simon32_runs/linear_r12_stable_distribution_k10000
 ```
+
+For a lower-tail sweep CSV, pass `--selection-mode lower-tail`; the figure
+records and labels the retained fraction and number of weak-key samples.
 
 Use `--dry-run` to show the selected row and both commands without launching a
 full-domain experiment. `--no-plot` retains the sampled CSV without rendering.
@@ -453,3 +501,6 @@ The full $2^{32}$ spectrum is 32 GiB in FP64. A GPU DL sweep additionally
 uses a 16 GiB pair-count histogram while constructing each spectrum; ZC and
 Walsh-$v_2$ add their documented 0.5 GiB and 8 GiB auxiliary buffers. Inspect
 the plan and ensure the selected GPU has enough memory before execution.
+
+- `--dl-histogram-mode auto` selects a direct `double` histogram when the pair-count buffer would not fit in available HBM. Use `pair` to force the bandwidth-optimized path or `direct` to force the memory-saving path. Direct mode does not currently support pre-FWHT DDT artifacts.
+- `--ddt-v2-csv-output` and `--ddt-zero-csv-output` are supported on the DL GPU sweep. The device updates DDT zero-survivor and $v_2$ metadata from those pair counts before FWHT, reduces finalists on-device, and transfers only bounded candidates plus per-selector zero counts. When only DDT output is requested (no ranking, ZC, or Walsh-$v_2$), the sweep skips spectrum expansion and the FWHT entirely.

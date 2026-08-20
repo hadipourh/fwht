@@ -202,6 +202,27 @@ fwht_status_t katan32_exact_gpu_dl_discovery_chunk_stable(
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries);
 
+fwht_status_t katan32_exact_gpu_linear_discovery_chunk_lower_tail(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t tail_key_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries);
+
+fwht_status_t katan32_exact_gpu_dl_discovery_chunk_lower_tail(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t tail_key_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries);
+
 fwht_status_t katan32_exact_gpu_linear_sweep_chunk_topk_auxiliary(
     katan32_exact_gpu_context_t* ctx,
     const katan32_exact_key_t* schedules,
@@ -252,6 +273,37 @@ fwht_status_t katan32_exact_gpu_dl_discovery_chunk_stable_auxiliary(
     size_t key_count,
     const uint32_t* input_differences,
     size_t difference_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t katan32_exact_gpu_linear_discovery_chunk_lower_tail_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t tail_key_count,
+    size_t top_k,
+    katan32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    katan32_exact_aux_v2_entry_t* out_v2_entries,
+    size_t* out_v2_counts);
+
+fwht_status_t katan32_exact_gpu_dl_discovery_chunk_lower_tail_auxiliary(
+    katan32_exact_gpu_context_t* ctx,
+    const katan32_exact_key_t* schedules,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    size_t tail_key_count,
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries,
     uint64_t* out_zero_survivors,

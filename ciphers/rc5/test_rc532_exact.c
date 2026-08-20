@@ -17,6 +17,7 @@ int main(void) {
     rc532_exact_key_t schedule;
     uint32_t prefix;
     uint32_t rejoined;
+    uint32_t half_round_output;
     uint32_t unavailable_output_xor;
 
     if (!rc532_exact_init_key_bytes(&schedule, published_key, sizeof(published_key), 16u) ||
@@ -47,8 +48,20 @@ int main(void) {
     }
 
     if (rc532_exact_round_window_supported(16u, 0u, 17u) ||
-        rc532_exact_round_window_supported(16u, 17u, 1u)) {
+        rc532_exact_round_window_supported(16u, 17u, 1u) ||
+        rc532_exact_round_window_half_supported(16u, 0u, 16u, 1u)) {
         fputs("accepted an invalid RC5 round window\n", stderr);
+        return 1;
+    }
+
+    if (!rc532_exact_set_round_window_half(&schedule, 0u, 2u, 1u)) {
+        fputs("unable to select the RC5 half-round window\n", stderr);
+        return 1;
+    }
+    half_round_output = rc532_exact_encrypt_block(&schedule, published_plaintext);
+    if (!expect_equal_u32("half-round window inverse",
+                          rc532_exact_decrypt_block(&schedule, half_round_output),
+                          published_plaintext)) {
         return 1;
     }
 

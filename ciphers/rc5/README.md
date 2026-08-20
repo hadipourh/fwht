@@ -55,7 +55,18 @@ select its execution window:
 If `--rounds` is omitted, the window ends at `--total-rounds`. For example, a
 16-round computation is exactly the composition of `--offset 0 --rounds 7`
 and `--offset 8 --rounds 9`. Every requested round is a complete standard RC5
-round; there is no special final round.
+round. Passing `--final-half-round` additionally applies the first update of
+the next conventional round,
+
+```text
+A = ROTL16(A xor B, B) + S[2*i]
+```
+
+without updating `B`. Thus `--total-rounds 3 --offset 0 --rounds 2
+--final-half-round` selects $2.5$ rounds. A final half round is valid only
+when the expanded key schedule contains that next round. It is available to
+all RC5 linear, differential-linear, selector-sweep, and integral CLIs on CPU,
+OpenMP, and GPU backends.
 
 ## Analysis Domain
 
@@ -72,7 +83,7 @@ the selected round window and allocation plan without running it.
 ## Build And Test
 
 ```sh
-make test-rc532 test-rc532-sweep-csv test-rc532-integral NO_CUDA=1
+make test-rc532 test-rc532-sweep-csv test-rc532-dl-pinned test-rc532-integral NO_CUDA=1
 make rc532-linear rc532-dl rc532-integral NO_CUDA=1
 ```
 
@@ -100,6 +111,26 @@ fixed input mask computes all 32-bit output-mask correlations, while a fixed
 output mask computes all 32-bit input-mask correlations. `rc532_dl` computes
 all 32-bit output-mask coefficients for its whole-block input difference.
 
+For a known DL pair, combine `--input-difference` and `--output-mask`. This
+uses a direct derivative-pair reduction rather than an FWHT, so it does not
+allocate a 32 GiB spectrum and does not enumerate input differences. It accepts
+either one `--key` or deterministic `--num-keys`/`--seed` sampling, and
+`--csv-out` writes one coefficient per sampled key. `--v2-csv-output` writes
+the pair's minimum nonzero Walsh-numerator $v_2$ over all sampled keys and the
+exact number of keys above that minimum; unlike selector-sweep v2 storage, the
+pinned count is not limited to 255 keys.
+
+```sh
+./build/rc532_dl \
+  --total-rounds 12 --offset 0 --rounds 12 \
+  --num-keys 1000 --seed 0x20260729 \
+  --input-difference 0x00200040 \
+  --output-mask 0x1a61a4b9 \
+  --backend gpu --gpu-device 0 \
+  --csv-out build/rc5_dl_r12_00200040_1a61a4b9_k1000.csv \
+  --v2-csv-output build/rc5_dl_r12_00200040_1a61a4b9_k1000_v2.csv
+```
+
 ## Selector Sweeps
 
 `rc532_linear_sweep` and `rc532_dl_sweep` discover full-block selectors. They
@@ -122,9 +153,26 @@ Hamming weight one or two with `--selector-weight 1-2`.
 
 `--csv-output` ranks strongest components. For sampled keys, the default
 metric is RMS; `--discovery-mode stable` ranks mean absolute coefficient minus
-its sample standard deviation. `--zc-csv-output` records coefficients that are
+its sample standard deviation; `--discovery-mode lower-tail` ranks the mean absolute
+coefficient over the weakest `ceil(Q * num_keys)` samples. The lower-tail default is
+`Q = 0.20`; pass `--discovery-mode lower-tail --tail-fraction 0.25` for the literal
+lower quartile. `--zc-csv-output` records coefficients that are
 exactly zero for every sampled key, and `--v2-csv-output` records all-key
 minimum 2-adic Walsh-numerator candidates.
+
+`--selectors-file <path>` replaces `--selector-weight` enumeration with an
+explicit list of masks/input-differences (one hex or decimal `uint32` per
+line, `#` comments and blank lines skipped); the two flags are mutually
+exclusive.
+
+For `rc532_dl_sweep`, `--ddt-v2-csv-output`/`--ddt-zero-csv-output` reuse the
+pre-FWHT derivative histogram already built for each (key, input-difference)
+pair instead of the post-FWHT Walsh spectrum: they report the raw DDT cell's
+2-adic valuation or exact-zero status across sampled keys, capped at
+`--ddt-top` (default 256). These are DL-only (rejected on
+`rc532_linear_sweep`) and supported on every backend, including `--backend
+gpu`, which keeps the DDT accumulator arrays device-resident across the whole
+`--num-keys` loop for a selector chunk instead of building a spectrum per key.
 
 Each active selector retains a 32 GiB FP64 spectrum. RMS aggregation retains
 another such spectrum, while stable discovery retains two 16 GiB FP32
@@ -136,7 +184,7 @@ accumulators. `--chunk-size` controls how many selectors remain resident;
 ```sh
 ./build/rc532_integral \
   --key 00000000000000000000000000000000 \
-  --total-rounds 9 --offset 0 --rounds 9 \
+  --total-rounds 3 --offset 0 --rounds 2 --final-half-round \
   --cube-base 0 --cube-mask 0x0000ffff \
   --backend openmp
 ```
@@ -153,16 +201,18 @@ inactive input bit. It requires zero cube base and appends
 `.inactive-bit-00` through `.inactive-bit-31` to requested report paths.
 These large cubes require `--force`.
 
-For one explicit key, `--all-component-v2` builds the full output histogram,
+`--all-component-v2` builds the full output histogram for every tested key,
 applies an FWHT, and derives each component's one-count as
 
 $$
 N_a = \frac{|C| - W_a}{2}.
 $$
 
-It reports nonzero output masks with the largest $v_2(N_a)$ and can write them
-with `--v2-csv-output`. A zero one-count is `v2=infinity`. This option requires
-a 32 GiB FP64 buffer and `--force`; it intentionally rejects multi-key mode.
+For one key, it reports $v_2(N_a)$ directly. For sampled keys, it reports each
+nonzero output mask's minimum $v_2(N_a)$ and the number of tested keys strictly
+above that minimum. A zero one-count is `v2=infinity`. `--v2-csv-output` writes
+these results. This option requires a 32 GiB FP64 buffer and `--force`; sampled
+key mode additionally retains 8 GiB of byte-valued aggregation state.
 
 ## Backends
 
@@ -173,3 +223,8 @@ differential histograms, cube XOR reduction, and cube histograms. GPU
 linear/DL and all-component integral paths transform on device before copying
 results to the host. The selector sweeps use the same full-block GPU spectrum
 APIs, so their CSV and aggregation semantics match CPU/OpenMP execution.
+Pre-FWHT DDT discovery (`--ddt-v2-csv-output`/`--ddt-zero-csv-output`) has its
+own device-resident accumulator (`rc532_exact_gpu_ddt_state_*`): the raw
+derivative histogram, zero-survivor bitmap, and per-cell minimum-valuation
+arrays for a selector chunk all stay on device across the `--num-keys` loop,
+copied to the host only once per chunk; it does not support `--codebook`.

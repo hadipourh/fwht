@@ -30,13 +30,15 @@ def parse_metric(value: str) -> float:
 
 def infer_selection_mode(row: dict[str, str]) -> str:
     mode = row.get("discovery_mode", "")
-    if mode in ("rms", "stable"):
+    if mode in ("rms", "stable", "lower-tail"):
         return mode
     if row.get("metric_name") == "mean_abs_minus_stddev":
         return "stable"
     if row.get("metric_name") == "rms":
         return "rms"
-    raise ValueError("sweep CSV does not contain a stable or RMS ranking")
+    if row.get("metric_name") == "lower_tail_mean_abs":
+        return "lower-tail"
+    raise ValueError("sweep CSV does not contain a stable, RMS, or lower-tail ranking")
 
 
 def select_best_row(path: Path, requested_mode: str) -> dict[str, str]:
@@ -76,11 +78,13 @@ def select_best_row(path: Path, requested_mode: str) -> dict[str, str]:
             if selected_mode is None:
                 selected_mode = mode
             elif selected_mode != mode:
-                raise ValueError("sweep CSV mixes stable and RMS ranking rows")
+                raise ValueError("sweep CSV mixes discovery ranking modes")
             if mode == "stable" and row["metric_name"] != "mean_abs_minus_stddev":
                 raise ValueError("stable row does not use mean_abs_minus_stddev")
             if mode == "rms" and row["metric_name"] != "rms":
                 raise ValueError("RMS row does not use rms")
+            if mode == "lower-tail" and row["metric_name"] != "lower_tail_mean_abs":
+                raise ValueError("lower-tail row does not use lower_tail_mean_abs")
             if kind == "dl" and parse_int(row["output_mask_hex"]) == 0:
                 continue
             try:
@@ -90,7 +94,7 @@ def select_best_row(path: Path, requested_mode: str) -> dict[str, str]:
             candidates.append((score, line_number, row))
 
     if not candidates:
-        expected = requested_mode if requested_mode != "auto" else "stable or RMS"
+        expected = requested_mode if requested_mode != "auto" else "stable, RMS, or lower-tail"
         raise ValueError(f"sweep CSV has no usable {expected} result rows")
 
     _, _, selected = max(candidates, key=lambda item: (item[0], -item[1]))
@@ -147,12 +151,19 @@ def build_sample_command(root: Path,
 
 def add_selection_metadata(path: Path, selected: dict[str, str], sweep_csv: Path) -> None:
     existing = path.read_text(encoding="utf-8")
+    tail_metadata = ""
+
+    if selected["_selection_mode"] == "lower-tail":
+        tail_metadata = (
+            f" selection_tail_fraction={selected.get('tail_fraction', '?')}"
+            f" selection_tail_key_count={selected.get('tail_key_count', '?')}"
+        )
     metadata = (
         f"# selection_mode={selected['_selection_mode']} "
         f"selection_metric={selected['metric_name']} "
         f"selection_score={selected['metric_pow2']} "
         f"selection_rank={selected.get('rank', '?')} "
-        f"selection_sweep_csv={sweep_csv.name}\n"
+        f"selection_sweep_csv={sweep_csv.name}{tail_metadata}\n"
     )
     path.write_text(metadata + existing, encoding="utf-8")
 
@@ -160,12 +171,14 @@ def add_selection_metadata(path: Path, selected: dict[str, str], sweep_csv: Path
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Select the strongest stable or RMS SIMON32 sweep row, sample the pinned "
+            "Select the strongest stable, RMS, or lower-tail SIMON32 sweep row, sample the pinned "
             "pair over fresh GPU keys, and generate its distribution figure."
         )
     )
     parser.add_argument("--sweep-csv", required=True, type=Path)
-    parser.add_argument("--selection-mode", choices=("auto", "stable", "rms"), default="auto")
+    parser.add_argument("--selection-mode",
+                        choices=("auto", "stable", "rms", "lower-tail"),
+                        default="auto")
     parser.add_argument("--num-keys", type=int, default=10000)
     parser.add_argument("--seed", required=True, type=parse_int)
     parser.add_argument("--gpu-device", type=int, default=0)
@@ -220,6 +233,9 @@ def main() -> int:
     print(f"  input selector:   {input_value}")
     print(f"  output mask:      {output_mask}")
     print(f"  selection metric: {selected['metric_name']} = {selected['metric_pow2']}")
+    if selected["_selection_mode"] == "lower-tail":
+        print(f"  tail fraction:    {selected.get('tail_fraction', '?')}")
+        print(f"  retained keys:    {selected.get('tail_key_count', '?')}")
     print(f"  sample CSV:       {output_path}")
     if not args.no_plot:
         print(f"  figure base:      {figure_base}")

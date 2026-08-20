@@ -1115,6 +1115,29 @@ extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux(
     size_t zero_words_per_selector,
     size_t v2_top_k,
     simon32_exact_v2_entry_t* out_v2_entries);
+extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_ddt(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries,
+    int track_ddt_v2,
+    int track_ddt_zero,
+    size_t ddt_top_k,
+    simon32_exact_v2_entry_t* out_ddt_v2_entries,
+    simon32_exact_zero_entry_t* out_ddt_zero_entries,
+    uint64_t* out_ddt_zero_counts,
+    simon32_exact_gpu_dl_histogram_mode_t histogram_mode);
 extern size_t fwht_simon32_gpu_auxiliary_temporary_bytes(size_t selector_count,
                                                           size_t v2_top_k);
 extern fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_stable(
@@ -1138,6 +1161,60 @@ extern fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_stable(
     int use_codebook,
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries);
+extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries);
 extern fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_t* ctx,
                                                               unsigned int rounds,
                                                               const uint64_t* master_keys,
@@ -1346,6 +1423,48 @@ fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux(
 #endif
 }
 
+fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux_ddt(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    simon32_exact_discovery_mode_t discovery_mode,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries,
+    int track_ddt_v2,
+    int track_ddt_zero,
+    size_t ddt_top_k,
+    simon32_exact_v2_entry_t* out_ddt_v2_entries,
+    simon32_exact_zero_entry_t* out_ddt_zero_entries,
+    uint64_t* out_ddt_zero_counts,
+    simon32_exact_gpu_dl_histogram_mode_t histogram_mode) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_dl_sweep_chunk_aux_ddt(
+        ctx, rounds, master_keys, key_count, input_differences, difference_count,
+        use_codebook, discovery_mode, tail_key_count, top_k, out_top_entries,
+        out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries,
+        track_ddt_v2, track_ddt_zero, ddt_top_k, out_ddt_v2_entries,
+        out_ddt_zero_entries, out_ddt_zero_counts, histogram_mode);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count; (void)input_differences;
+    (void)difference_count; (void)use_codebook; (void)discovery_mode; (void)tail_key_count;
+    (void)top_k; (void)out_top_entries; (void)out_zero_survivors;
+    (void)zero_words_per_selector; (void)v2_top_k; (void)out_v2_entries;
+    (void)track_ddt_v2; (void)track_ddt_zero; (void)ddt_top_k;
+    (void)out_ddt_v2_entries; (void)out_ddt_zero_entries; (void)out_ddt_zero_counts;
+    (void)histogram_mode;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
 size_t simon32_exact_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
     return fwht_simon32_gpu_auxiliary_temporary_bytes(selector_count, v2_top_k);
@@ -1397,6 +1516,113 @@ fwht_status_t simon32_exact_gpu_dl_discovery_chunk_stable(
     (void)ctx; (void)rounds; (void)master_keys; (void)key_count;
     (void)input_differences; (void)difference_count; (void)use_codebook;
     (void)top_k; (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_linear_discovery_chunk_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_linear_discovery_chunk_lower_tail(
+        ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
+        use_codebook, tail_key_count, top_k, out_top_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count; (void)fixed_input_side;
+    (void)fixed_masks; (void)mask_count; (void)use_codebook; (void)tail_key_count;
+    (void)top_k; (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_dl_discovery_chunk_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_dl_discovery_chunk_lower_tail(
+        ctx, rounds, master_keys, key_count, input_differences, difference_count,
+        use_codebook, tail_key_count, top_k, out_top_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count;
+    (void)input_differences; (void)difference_count; (void)use_codebook;
+    (void)tail_key_count; (void)top_k; (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_linear_sweep_chunk_aux_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_linear_sweep_chunk_aux_lower_tail(
+        ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
+        use_codebook, tail_key_count, top_k, out_top_entries, out_zero_survivors,
+        zero_words_per_selector, v2_top_k, out_v2_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count; (void)fixed_input_side;
+    (void)fixed_masks; (void)mask_count; (void)use_codebook; (void)tail_key_count;
+    (void)top_k; (void)out_top_entries; (void)out_zero_survivors;
+    (void)zero_words_per_selector; (void)v2_top_k; (void)out_v2_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux_lower_tail(
+    simon32_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    const uint32_t* input_differences,
+    size_t difference_count,
+    int use_codebook,
+    size_t tail_key_count,
+    size_t top_k,
+    simon32_exact_top_entry_t* out_top_entries,
+    uint64_t* out_zero_survivors,
+    size_t zero_words_per_selector,
+    size_t v2_top_k,
+    simon32_exact_v2_entry_t* out_v2_entries) {
+#if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
+    return fwht_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
+        ctx, rounds, master_keys, key_count, input_differences, difference_count,
+        use_codebook, tail_key_count, top_k, out_top_entries, out_zero_survivors,
+        zero_words_per_selector, v2_top_k, out_v2_entries);
+#else
+    (void)ctx; (void)rounds; (void)master_keys; (void)key_count;
+    (void)input_differences; (void)difference_count; (void)use_codebook;
+    (void)tail_key_count; (void)top_k; (void)out_top_entries;
+    (void)out_zero_survivors; (void)zero_words_per_selector; (void)v2_top_k;
+    (void)out_v2_entries;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif
 }

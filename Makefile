@@ -189,6 +189,7 @@ RC532_DL_SWEEP_BIN = $(BUILD_DIR)/rc532_dl_sweep
 RC532_INTEGRAL_BIN = $(BUILD_DIR)/rc532_integral
 RC532_INTEGRAL_TEST_BIN = $(BUILD_DIR)/test_rc532_integral
 RC532_SWEEP_CSV_TEST_BIN = $(BUILD_DIR)/test_rc532_sweep_csv
+RC532_PINNED_DL_TEST_BIN = $(BUILD_DIR)/test_rc532_dl_pinned
 RC532_MODULE_SRC = $(RC532_CIPHER_DIR)/rc532_exact.c
 RC532_TEST_SRC = $(RC532_CIPHER_DIR)/test_rc532_exact.c
 RC532_LINEAR_SRC = $(TOOLS_DIR)/rc532_linear.c
@@ -197,6 +198,7 @@ RC532_DL_SRC = $(TOOLS_DIR)/rc532_dl.c
 RC532_INTEGRAL_SRC = $(TOOLS_DIR)/rc532_integral.c
 RC532_INTEGRAL_TEST_SRC = $(TEST_DIR)/test_rc532_integral.c
 RC532_SWEEP_CSV_TEST_SRC = $(TEST_DIR)/test_rc532_sweep_csv.c
+RC532_PINNED_DL_TEST_SRC = $(TEST_DIR)/test_rc532_dl_pinned.c
 SMALLPRESENT_CIPHER_DIR = ciphers/smallpresent
 SMALLPRESENT_TEST_BIN = $(BUILD_DIR)/test_smallpresent
 SMALLPRESENT_LINEAR_BIN = $(BUILD_DIR)/smallpresent_linear
@@ -521,7 +523,7 @@ $(KATAN32_ANALYSIS_OBJ): $(KATAN32_ANALYSIS_SRC) $(BUILD_PLATFORM_STAMP)
 
 $(KATAN32_SWEEP_OBJ): $(KATAN32_SWEEP_SRC) $(BUILD_PLATFORM_STAMP)
 	@echo "Compiling: $<"
-	$(CC) $(CFLAGS) -c $< -o $@
+	$(CC) $(CFLAGS) -Wno-unused-function -c $< -o $@
 
 # Compile test files
 $(BUILD_DIR)/%.o: $(TEST_DIR)/%.c $(BUILD_PLATFORM_STAMP)
@@ -686,7 +688,7 @@ test-katan32: directories lib
 
 test-katan32-sweep-csv: directories lib
 	@echo "Building KATAN32 sweep CSV self-test..."
-	$(CC) $(CFLAGS) $(KATAN32_SWEEP_CSV_TEST_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	$(CC) $(CFLAGS) -Wno-unused-function $(KATAN32_SWEEP_CSV_TEST_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Running KATAN32 sweep CSV self-test..."
 	@$(KATAN32_SWEEP_CSV_TEST_BIN)
 
@@ -707,6 +709,13 @@ test-rc532-sweep-csv: directories lib
 	$(CC) $(CFLAGS) -Wno-unused-function $(RC532_SWEEP_CSV_TEST_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_SWEEP_CSV_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Running RC5-16 (32-bit block) sweep CSV self-test..."
 	@$(RC532_SWEEP_CSV_TEST_BIN)
+
+.PHONY: test-rc532-dl-pinned
+test-rc532-dl-pinned: directories lib
+	@echo "Building RC5-16 pinned differential-linear self-test..."
+	$(CC) $(CFLAGS) -Wno-unused-function $(RC532_PINNED_DL_TEST_SRC) $(RC532_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(RC532_PINNED_DL_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@echo "Running RC5-16 pinned differential-linear self-test..."
+	@$(RC532_PINNED_DL_TEST_BIN)
 
 test-rc532-integral: directories lib
 	@echo "Building RC5-16 (32-bit block) integral adapter self-test..."
@@ -794,7 +803,7 @@ katan32-linear-sweep: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_SWEEP_OBJ)
 ifeq ($(USE_CUDA),1)
 	$(CXX) $(KATAN32_SWEEP_OBJ) $(KATAN32_MODULE_OBJ) $(STATIC_LIB) $(CUDA_LDFLAGS) $(LDFLAGS) -Wl,-rpath,$(CUDA_PATH)/lib64 -lm -o $(KATAN32_LINEAR_SWEEP_BIN)
 else
-	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	$(CC) $(CFLAGS) -Wno-unused-function $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_LINEAR_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 endif
 	@echo "Run with: $(KATAN32_LINEAR_SWEEP_BIN) --help"
 
@@ -814,7 +823,7 @@ katan32-dl-sweep: directories lib $(KATAN32_MODULE_OBJ) $(KATAN32_SWEEP_OBJ)
 ifeq ($(USE_CUDA),1)
 	$(CXX) $(KATAN32_SWEEP_OBJ) $(KATAN32_MODULE_OBJ) $(STATIC_LIB) $(CUDA_LDFLAGS) $(LDFLAGS) -Wl,-rpath,$(CUDA_PATH)/lib64 -lm -o $(KATAN32_DL_SWEEP_BIN)
 else
-	$(CC) $(CFLAGS) $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	$(CC) $(CFLAGS) -Wno-unused-function $(KATAN32_SWEEP_SRC) $(KATAN32_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(KATAN32_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 endif
 	@echo "Run with: $(KATAN32_DL_SWEEP_BIN) --help"
 
@@ -1224,6 +1233,7 @@ help:
 	@echo "  katan32-integral - Build the KATAN32 exact cube/integral tool"
 	@echo "  test-rc532 - Build and run the RC5-16 (32-bit block) exact self-test"
 	@echo "  test-rc532-sweep-csv - Build and run the RC5-16 (32-bit block) sweep CSV self-test"
+	@echo "  test-rc532-dl-pinned - Build and run the RC5-16 pinned differential-linear self-test"
 	@echo "  test-rc532-integral - Build and run the RC5-16 (32-bit block) integral adapter self-test"
 	@echo "  rc532-linear - Build the RC5-16 (32-bit block) exact linear-analysis tool"
 	@echo "  rc532-linear-sweep - Build the RC5-16 (32-bit block) linear selector sweep"

@@ -2,6 +2,7 @@
 #define LIBFWHT_TOOLS_SPECK32_SWEEP_COMMON_H
 
 #include <errno.h>
+#include <float.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <math.h>
@@ -41,7 +42,8 @@ typedef struct {
 
 typedef enum {
     SPECK32_SWEEP_DISCOVERY_RMS = 0,
-    SPECK32_SWEEP_DISCOVERY_STABLE = 1
+    SPECK32_SWEEP_DISCOVERY_STABLE = 1,
+    SPECK32_SWEEP_DISCOVERY_LOWER_TAIL = 2
 } speck32_sweep_discovery_mode_t;
 
 #define SPECK32_SWEEP_STABLE_SCALE 65536.0
@@ -59,11 +61,17 @@ static int speck32_sweep_parse_discovery_mode(const char* text,
         *out_mode = SPECK32_SWEEP_DISCOVERY_STABLE;
         return 1;
     }
+    if (strcmp(text, "lower-tail") == 0) {
+        *out_mode = SPECK32_SWEEP_DISCOVERY_LOWER_TAIL;
+        return 1;
+    }
     return 0;
 }
 
 static const char* speck32_sweep_discovery_mode_name(speck32_sweep_discovery_mode_t mode) {
     switch (mode) {
+        case SPECK32_SWEEP_DISCOVERY_LOWER_TAIL:
+            return "lower-tail";
         case SPECK32_SWEEP_DISCOVERY_STABLE:
             return "stable";
         case SPECK32_SWEEP_DISCOVERY_RMS:
@@ -128,6 +136,27 @@ static int speck32_sweep_parse_unsigned_size(const char* text, size_t* out_value
     }
 
     *out_value = (size_t)parsed;
+    return 1;
+}
+
+static int SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_parse_unit_fraction(
+    const char* text,
+    double* out_value) {
+    char* end = NULL;
+    double parsed;
+
+    if (text == NULL || out_value == NULL) {
+        return 0;
+    }
+
+    errno = 0;
+    parsed = strtod(text, &end);
+    if (errno != 0 || end == text || *end != '\0' || !isfinite(parsed) ||
+        parsed <= 0.0 || parsed > 1.0) {
+        return 0;
+    }
+
+    *out_value = parsed;
     return 1;
 }
 
@@ -340,7 +369,75 @@ static void SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_update_auxiliary(
                                    spectrum_length);
 }
 
-#undef SPECK32_SWEEP_MAYBE_UNUSED
+/* Reads an explicit selector list (masks for linear sweeps, input
+ * differences for DL sweeps) from a text file: one 0x-prefixed hex or
+ * decimal uint32_t value per line, blank lines and '#' comment lines
+ * ignored. Returns a malloc'd array (caller frees) and *out_count, or NULL
+ * on any I/O error, malformed line, or an empty result. */
+static uint32_t* SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_read_selectors_file(const char* path, size_t* out_count) {
+    FILE* handle;
+    uint32_t* values = NULL;
+    size_t count = 0u;
+    size_t capacity = 0u;
+    char line[256];
+
+    if (path == NULL || out_count == NULL) {
+        return NULL;
+    }
+    handle = fopen(path, "r");
+    if (handle == NULL) {
+        return NULL;
+    }
+
+    while (fgets(line, sizeof(line), handle) != NULL) {
+        char* cursor = line;
+        char* end = NULL;
+        unsigned long long parsed;
+
+        while (*cursor == ' ' || *cursor == '\t') {
+            ++cursor;
+        }
+        if (*cursor == '\0' || *cursor == '\n' || *cursor == '\r' || *cursor == '#') {
+            continue;
+        }
+
+        errno = 0;
+        parsed = strtoull(cursor, &end, 0);
+        while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') {
+            ++end;
+        }
+        if (errno != 0 || end == cursor || *end != '\0' || parsed > UINT32_MAX) {
+            fclose(handle);
+            free(values);
+            *out_count = 0u;
+            return NULL;
+        }
+
+        if (count == capacity) {
+            const size_t next_capacity = (capacity == 0u) ? 64u : capacity * 2u;
+            uint32_t* next_values = (uint32_t*)realloc(values, next_capacity * sizeof(*values));
+
+            if (next_values == NULL) {
+                fclose(handle);
+                free(values);
+                *out_count = 0u;
+                return NULL;
+            }
+            values = next_values;
+            capacity = next_capacity;
+        }
+        values[count++] = (uint32_t)parsed;
+    }
+    fclose(handle);
+
+    if (count == 0u) {
+        free(values);
+        *out_count = 0u;
+        return NULL;
+    }
+    *out_count = count;
+    return values;
+}
 
 static double speck32_sweep_bytes_to_gib(uint64_t bytes) {
     return (double)bytes / (1024.0 * 1024.0 * 1024.0);
@@ -545,6 +642,142 @@ static void speck32_sweep_accumulate_stable_abs(float* mean_abs,
 
         mean_abs[value_index] = next_mean;
         m2_abs[value_index] += delta * (scaled_abs - next_mean);
+    }
+}
+
+static void SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_initialize_lower_tail(
+    float* lower_tail,
+    size_t tail_key_count,
+    size_t length) {
+    size_t tail_index;
+
+    if (lower_tail == NULL || tail_key_count == 0u || length == 0u) {
+        return;
+    }
+
+    for (tail_index = 0u; tail_index < tail_key_count; ++tail_index) {
+        float* slot = lower_tail + tail_index * length;
+        long long value_index;
+
+#ifdef _OPENMP
+        #pragma omp parallel for schedule(static) if (length >= (size_t)(1u << 20))
+#endif
+        for (value_index = 0; value_index < (long long)length; ++value_index) {
+            slot[(size_t)value_index] = FLT_MAX;
+        }
+    }
+}
+
+static void SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_accumulate_lower_tail(
+    float* lower_tail,
+    size_t tail_key_count,
+    const double* raw_values,
+    size_t length) {
+    const double normalization = 1.0 / 4294967296.0;
+    long long index;
+
+    if (lower_tail == NULL || tail_key_count == 0u || raw_values == NULL) {
+        return;
+    }
+
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) if (length >= (size_t)(1u << 20))
+#endif
+    for (index = 0; index < (long long)length; ++index) {
+        const size_t value_index = (size_t)index;
+        float displaced = (float)(fabs(raw_values[value_index]) * normalization *
+                                  SPECK32_SWEEP_STABLE_SCALE);
+        size_t tail_index;
+
+        for (tail_index = 0u; tail_index < tail_key_count; ++tail_index) {
+            float* slot = lower_tail + tail_index * length + value_index;
+            const float retained = *slot;
+
+            if (displaced < retained) {
+                *slot = displaced;
+                displaced = retained;
+            }
+        }
+    }
+}
+
+static double SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_lower_tail_score(
+    const float* lower_tail,
+    size_t tail_key_count,
+    size_t length,
+    size_t value_index) {
+    double sum = 0.0;
+    size_t tail_index;
+
+    if (lower_tail == NULL || tail_key_count == 0u || value_index >= length) {
+        return -INFINITY;
+    }
+
+    for (tail_index = 0u; tail_index < tail_key_count; ++tail_index) {
+        const float retained = lower_tail[tail_index * length + value_index];
+
+        if (retained == FLT_MAX) {
+            return -INFINITY;
+        }
+        sum += retained;
+    }
+
+    return sum / (double)tail_key_count / SPECK32_SWEEP_STABLE_SCALE;
+}
+
+static void SPECK32_SWEEP_MAYBE_UNUSED speck32_sweep_collect_lower_tail_top_entries(
+    const float* lower_tail,
+    size_t tail_key_count,
+    size_t value_count,
+    size_t first_index,
+    size_t top_k,
+    speck32_sweep_top_entry_t* entries) {
+    size_t value_index;
+    size_t entry_index;
+
+    for (entry_index = 0u; entry_index < top_k; ++entry_index) {
+
+#undef SPECK32_SWEEP_MAYBE_UNUSED
+        entries[entry_index].mask = 0u;
+        entries[entry_index].value = 0.0;
+        entries[entry_index].score = -INFINITY;
+        entries[entry_index].mean_abs = 0.0;
+        entries[entry_index].stddev_abs = 0.0;
+    }
+    if (lower_tail == NULL || tail_key_count == 0u) {
+        return;
+    }
+
+    for (value_index = first_index; value_index < value_count; ++value_index) {
+        speck32_sweep_top_entry_t candidate;
+        size_t insertion_index;
+
+        candidate.mask = (uint32_t)value_index;
+        candidate.score = speck32_sweep_lower_tail_score(lower_tail,
+                                                          tail_key_count,
+                                                          value_count,
+                                                          value_index);
+        candidate.value = candidate.score;
+        candidate.mean_abs = 0.0;
+        candidate.stddev_abs = 0.0;
+        if (candidate.score < entries[top_k - 1u].score ||
+            (candidate.score == entries[top_k - 1u].score &&
+             candidate.mask > entries[top_k - 1u].mask)) {
+            continue;
+        }
+
+        entries[top_k - 1u] = candidate;
+        insertion_index = top_k - 1u;
+        while (insertion_index > 0u &&
+               (entries[insertion_index].score > entries[insertion_index - 1u].score ||
+                (entries[insertion_index].score == entries[insertion_index - 1u].score &&
+                 entries[insertion_index].mask < entries[insertion_index - 1u].mask))) {
+            const speck32_sweep_top_entry_t temporary = entries[insertion_index - 1u];
+
+            entries[insertion_index - 1u] = entries[insertion_index];
+            entries[insertion_index] = temporary;
+            --insertion_index;
+        }
     }
 }
 
