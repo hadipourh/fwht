@@ -12,9 +12,11 @@ Each target README remains the authority for its block layout, key encoding, rou
 - [SIMON-32](simon/README.md): linear, differential-linear, boomerang-linear, and integral tools.
 - [SPECK-32](speck/README.md): linear, differential-linear, boomerang-linear, and integral tools.
 - [KATAN32](katan/README.md): linear, differential-linear, pinned-pair, and integral tools.
+- [ChiLow-32](chilow/README.md): linear, differential-linear, and integral tools for the tweakable construction.
 - [KeeLoq](keeloq/README.md): linear, differential-linear, and integral tools.
 - [BEANIE](beanie/README.md): linear, differential-linear, and integral tools.
 - [RC5-16](rc5/README.md): exact full-block analysis of RC5 with 16-bit words and 32-bit blocks.
+- [SmallPresent](smallpresent/README.md): a small-domain comparison target for linear and differential-linear workflows.
 
 The legacy `rc532_*` command names implement RC5-16/r/16: both 16-bit words are packed into a complete 32-bit block, so its linear, differential-linear, and integral results cover the full block-codebook domain.
 
@@ -106,6 +108,11 @@ For \(n=32\), this gives \(q=528\) fixed selectors and \(q(2^{32}-1)\) nontrivia
 Use the one-bit selector mode when an experiment specifically requires 32 selectors.
 Do not enumerate all \(2^n\) fixed selectors by default.
 
+Where a sweep provides `--selectors-file`, it replaces selector-weight
+enumeration with an explicit list of hexadecimal or decimal `uint32` selectors.
+It is mutually exclusive with `--selector-weight`; see the target README and
+`--help` for the selector orientation and parser details.
+
 Sweep outputs must record sufficient provenance to reproduce each row, including the cipher, round window, selector orientation, selector value, key mode, sampled-key count, random seed, ranking mode, and output rank.
 Use separate output paths for distinct sweeps and derived auxiliary results.
 
@@ -156,10 +163,17 @@ The sweep backends can retain auxiliary properties in addition to a ranked CSV.
 
 - Zero-correlation output records pairs that are exactly zero for every tested key.
 - Walsh \(v_2\) output ranks nonzero raw Walsh numerators by their minimum two-adic valuation across tested keys, then by the number of keys attaining that floor.
+- Differential-linear sweeps may also provide pre-WHT DDT output. `--ddt-v2-csv-output`
+  ranks nonzero derivative-histogram cells by their minimum two-adic valuation;
+  `--ddt-zero-csv-output` records cells that are exactly zero for every tested
+  key. These describe raw output-difference counts, not Walsh coefficients.
 
 An all-key zero candidate belongs only in the zero-correlation output.
+For a nonzero input difference of a permutation, exclude the trivial DDT cell
+at output difference zero from DDT discovery output.
 Auxiliary state is opt-in because it requires substantial memory at a full 32-bit domain.
-The target README and command `--help` define the exact output options, limits, and defaults.
+Pre-WHT DDT output and its backend coverage are target-specific. The target
+README and command `--help` define the available outputs, limits, and defaults.
 
 ## Integral Cube Analysis
 
@@ -174,8 +188,9 @@ Integral frontends evaluate the XOR of selected output words over this cube and 
 Such a kernel is exact for the tested keys only.
 Adding independent keys can only shrink it.
 
-All current 32-bit integral frontends support `--cube-mask-sweep`.
-This mode fixes `cube_base` to zero and evaluates the 32 cubes
+Cube-sweep support is target-specific. BEANIE, KATAN32, RC5-16, SIMON32, and
+ChiLow-32 expose `--cube-mask-sweep`. This mode fixes `cube_base` to zero and
+evaluates the 32 cubes
 
 $$
 \mathtt{0xffffffff} \mathbin{\mathtt{xor}} (1 \ll b),
@@ -184,6 +199,10 @@ $$
 
 so each cube has exactly one inactive input bit.
 Per-cube output files receive an `inactive-bit-XX` suffix to preserve provenance.
+ChiLow-32 additionally offers `--cube-mask-sweep-active <k>` to evaluate all
+\(\binom{32}{k}\) cubes with exactly \(k\) active input bits; its base is a
+template for the inactive coordinates. Consult a target's `--help` before
+assuming either sweep form is available.
 
 Some integral commands also provide all-component zero-count and \(v_2\) analysis through a full output histogram and WHT.
 These modes require the same full-domain memory planning as linear and differential-linear spectra.
