@@ -97,6 +97,7 @@ typedef struct {
     bool dry_run;
     bool allow_any_mask;
     bool verbose;
+    bool allow_equal_tweaks;
     bool key_T2_is_set;
     bool rounds_r1_is_set;
     bool rounds_r2_is_set;
@@ -128,7 +129,7 @@ static void print_usage(const char* program) {
             "  --rounds <n>           Number of BEANIE rounds (2-9). Default R1/R2 in U-shape mode.\n"
             "  --key-K <hex128>       128-bit cipher key K in hexadecimal (32 hex chars).\n"
             "  --key-T <hex128>       128-bit tweak T1 in hexadecimal (32 hex chars).\n"
-            "  --key-T2 <hex128>      U-shape mode: second tweak T2 (defaults to --key-T).\n"
+            "  --key-T2 <hex128>      U-shape mode: second tweak T2 (must differ from --key-T).\n"
             "                         Only valid together with --key-K/--key-T.\n"
             "  --rounds-r1 <n>        U-shape mode: forward round count R1 (defaults to --rounds).\n"
             "  --rounds-r2 <n>        U-shape mode: backward round count R2 (defaults to --rounds).\n"
@@ -142,6 +143,7 @@ static void print_usage(const char* program) {
             "  --top <n>              Print the strongest n masks by absolute correlation (default: 16).\n"
             "  --codebook             Precompute the needed codebook instead of streaming.\n"
             "  --allow-any-mask       Bypass the Hamming-weight 1 or 2 guideline check.\n"
+            "  --allow-equal-tweaks  Permit T2 = T1 in U-shape mode (diagnostic only).\n"
             "  --verbose              In pinned-pair RMS mode, also print each per-key correlation.\n"
             "  --csv-out <path>       Save per-key values to a CSV file for plotting.\n"
             "  --dry-run              Print the planned analysis and memory estimate, then exit.\n"
@@ -308,8 +310,8 @@ static void generate_random_tweak(uint64_t* state, uint8_t out_tweak[BEANIE_EXAC
     }
 }
 
-/* Resolves T2 for one key sample: fixed-key mode uses --key-T2 (or T1 if not
-   given), random mode draws an independent tweak from the RNG stream. */
+/* Resolves T2 for one key sample. Random U-shape samples reject the degenerate
+    T2 = T1 case required to be absent in the attacker model. */
 static void resolve_tweak_T2(const beanie_linear_options_t* options,
                              const uint8_t master_key[BEANIE_EXACT_KEY_BYTES],
                              uint64_t* random_state,
@@ -319,8 +321,11 @@ static void resolve_tweak_T2(const beanie_linear_options_t* options,
                options->key_T2_is_set ? options->key_T2 : options->key_T,
                BEANIE_EXACT_TWEAKEY_HALF_BYTES);
     } else {
-        (void)master_key;
-        generate_random_tweak(random_state, out_tweak_T2);
+        do {
+            generate_random_tweak(random_state, out_tweak_T2);
+        } while (memcmp(out_tweak_T2,
+                        master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                        BEANIE_EXACT_TWEAKEY_HALF_BYTES) == 0);
     }
 }
 
@@ -792,6 +797,10 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
         if (strcmp(arg, "--unsafe-memory") == 0) { options->unsafe_memory = true; continue; }
         if (strcmp(arg, "--dry-run") == 0) { options->dry_run = true; continue; }
         if (strcmp(arg, "--allow-any-mask") == 0) { options->allow_any_mask = true; continue; }
+        if (strcmp(arg, "--allow-equal-tweaks") == 0) {
+            options->allow_equal_tweaks = true;
+            continue;
+        }
         if (strcmp(arg, "--verbose") == 0) { options->verbose = true; continue; }
         if (strcmp(arg, "--csv-out") == 0) {
             if (++index >= argc) {
@@ -851,6 +860,15 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
         }
         options->rounds_r1 = options->rounds;
         options->rounds_r2 = options->rounds;
+    }
+    if (options->ushape_mode && options->key_is_set &&
+        (!options->key_T2_is_set ||
+         memcmp(options->key_T, options->key_T2, BEANIE_EXACT_TWEAKEY_HALF_BYTES) == 0) &&
+        !options->allow_equal_tweaks) {
+        fprintf(stderr,
+                "Error: U-shape analysis requires --key-T2 different from --key-T; "
+                "use --allow-equal-tweaks only for an identity diagnostic.\n");
+        return -1;
     }
 
     if (!options->allow_any_mask && !beanie_exact_has_hamming_weight_one_or_two(options->mask)) {

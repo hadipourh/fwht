@@ -45,6 +45,7 @@ typedef struct {
     bool force;
     bool unsafe_memory;
     bool dry_run;
+    bool allow_equal_tweaks;
     bool key_T2_is_set;
     bool rounds_r1_is_set;
     bool rounds_r2_is_set;
@@ -160,7 +161,7 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "  --rounds <n>           Number of BEANIE rounds (2-9). Default R1/R2 in U-shape mode.\n"
             "  --key-K <hex128>       128-bit cipher key K in hexadecimal (32 hex chars).\n"
             "  --key-T <hex128>       128-bit tweak T1 in hexadecimal (32 hex chars).\n"
-            "  --key-T2 <hex128>      U-shape mode: second tweak T2 (defaults to --key-T).\n"
+            "  --key-T2 <hex128>      U-shape mode: second tweak T2 (must differ from --key-T).\n"
             "                         Only valid together with --key-K/--key-T.\n"
             "  --rounds-r1 <n>        U-shape mode: forward round count R1 (defaults to --rounds).\n"
             "  --rounds-r2 <n>        U-shape mode: backward round count R2 (defaults to --rounds).\n"
@@ -184,6 +185,7 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "  --gpu-device <n>       CUDA device index for --backend gpu (default: 0).\n"
             "  --discovery-mode <m>   Key aggregation: rms or stable (default: rms).\n"
             "  --codebook             Precompute one codebook per key and reuse it across the chunk.\n"
+            "  --allow-equal-tweaks  Permit T2 = T1 in U-shape mode (diagnostic only).\n"
             "  --dry-run              Print the planned analysis and memory estimate, then exit.\n"
             "  --force                Execute after the memory warning.\n"
             "  --unsafe-memory        Allow execution even when requested memory exceeds detected RAM.\n"
@@ -941,6 +943,10 @@ static int beanie_linear_sweep_parse_options(int argc,
             continue;
         }
         if (strcmp(arg, "--codebook") == 0)     { options->use_codebook = true; continue; }
+        if (strcmp(arg, "--allow-equal-tweaks") == 0) {
+            options->allow_equal_tweaks = true;
+            continue;
+        }
         if (strcmp(arg, "--zc-count-only") == 0) { options->zc_count_only = true; continue; }
         if (strcmp(arg, "--force") == 0)         { options->force = true; continue; }
         if (strcmp(arg, "--unsafe-memory") == 0) { options->unsafe_memory = true; continue; }
@@ -997,6 +1003,15 @@ static int beanie_linear_sweep_parse_options(int argc,
         }
         options->rounds_r1 = options->rounds;
         options->rounds_r2 = options->rounds;
+    }
+    if (options->ushape_mode && options->key_is_set &&
+        (!options->key_T2_is_set ||
+         memcmp(options->key_T, options->key_T2, BEANIE_EXACT_TWEAKEY_HALF_BYTES) == 0) &&
+        !options->allow_equal_tweaks) {
+        fprintf(stderr,
+                "Error: U-shape analysis requires --key-T2 different from --key-T; "
+                "use --allow-equal-tweaks only for an identity diagnostic.\n");
+        return -1;
     }
 
     if (options->backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) {
@@ -1244,10 +1259,14 @@ int main(int argc, char** argv) {
         size_t key_index;
         uint64_t random_state = options.seed;
         for (key_index = 0u; key_index < effective_key_count; ++key_index) {
-            beanie_sweep_generate_random_key(&random_state,
-                                             master_keys + key_index * BEANIE_EXACT_KEY_BYTES);
-            beanie_linear_sweep_resolve_tweak_T2(&options, &random_state,
-                                                 tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+            uint8_t* master_key = master_keys + key_index * BEANIE_EXACT_KEY_BYTES;
+            uint8_t* tweak_T2 = tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES;
+
+            beanie_sweep_generate_random_key(&random_state, master_key);
+            do {
+                beanie_linear_sweep_resolve_tweak_T2(&options, &random_state, tweak_T2);
+            } while (memcmp(tweak_T2, master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                            BEANIE_EXACT_TWEAKEY_HALF_BYTES) == 0);
         }
     } else {
         memcpy(master_keys,      options.key_K, 16u);
