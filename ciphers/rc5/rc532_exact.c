@@ -333,6 +333,31 @@ fwht_status_t rc532_exact_linear_output_spectrum_from_input_mask(const rc532_exa
     return status == FWHT_SUCCESS ? transform_normalize(ctx, spectrum, spectrum_length) : status;
 }
 
+fwht_status_t rc532_exact_linear_pinned_correlation(const rc532_exact_key_t* schedule,
+                                                     uint32_t input_mask,
+                                                     uint32_t output_mask,
+                                                     double* out_correlation) {
+    const long long domain_size = INT64_C(4294967296);
+    long long input;
+    long long accumulation = 0;
+
+    if (out_correlation == NULL) return FWHT_ERROR_NULL_POINTER;
+    if (!schedule_valid(schedule)) return FWHT_ERROR_INVALID_ARGUMENT;
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(+:accumulation) schedule(static)
+#endif
+    for (input = 0; input < domain_size; ++input) {
+        const uint32_t input32 = (uint32_t)(uint64_t)input;
+        const uint32_t output = rc532_exact_encrypt_block(schedule, input32);
+        const uint32_t parity = rc532_exact_hamming_weight(input32 & input_mask) ^
+            rc532_exact_hamming_weight(output & output_mask);
+
+        accumulation += (parity & 1u) != 0u ? -1LL : 1LL;
+    }
+    *out_correlation = (double)accumulation / (double)domain_size;
+    return FWHT_SUCCESS;
+}
+
 fwht_status_t rc532_exact_fill_dl_output_histogram(const rc532_exact_key_t* schedule,
                                                     uint32_t input_difference,
                                                     const uint32_t* codebook,
@@ -482,6 +507,15 @@ fwht_status_t rc532_exact_gpu_linear_output_spectrum_from_input_mask(const rc532
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 }
 
+fwht_status_t rc532_exact_gpu_linear_pinned_correlation(const rc532_exact_key_t* schedule,
+                                                         uint32_t input_mask,
+                                                         uint32_t output_mask,
+                                                         double* out_correlation,
+                                                         int gpu_device) {
+    (void)schedule; (void)input_mask; (void)output_mask; (void)out_correlation; (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+}
+
 fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(const rc532_exact_key_t* schedule,
                                                                         uint32_t input_difference,
                                                                         double* spectrum,
@@ -618,6 +652,8 @@ extern fwht_status_t fwht_rc532_gpu_linear_input_spectrum_from_output_mask(
     const rc532_exact_key_t*, uint32_t, double*, size_t, int);
 extern fwht_status_t fwht_rc532_gpu_linear_output_spectrum_from_input_mask(
     const rc532_exact_key_t*, uint32_t, double*, size_t, int);
+extern fwht_status_t fwht_rc532_gpu_linear_pinned_correlation(
+    const rc532_exact_key_t*, uint32_t, uint32_t, double*, int);
 extern fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
     const rc532_exact_key_t*, uint32_t, double*, size_t, int);
 extern rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t, int, int, int);
@@ -661,6 +697,15 @@ fwht_status_t rc532_exact_gpu_linear_output_spectrum_from_input_mask(const rc532
                                                                       int gpu_device) {
     return fwht_rc532_gpu_linear_output_spectrum_from_input_mask(schedule, input_mask, spectrum,
                                                                   spectrum_length, gpu_device);
+}
+
+fwht_status_t rc532_exact_gpu_linear_pinned_correlation(const rc532_exact_key_t* schedule,
+                                                         uint32_t input_mask,
+                                                         uint32_t output_mask,
+                                                         double* out_correlation,
+                                                         int gpu_device) {
+    return fwht_rc532_gpu_linear_pinned_correlation(schedule, input_mask, output_mask,
+                                                     out_correlation, gpu_device);
 }
 
 fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(const rc532_exact_key_t* schedule,

@@ -89,6 +89,11 @@ fwht_status_t rc532_exact_linear_output_spectrum_from_input_mask(
     fwht_context_t* ctx,
     double* spectrum,
     size_t spectrum_length);
+fwht_status_t rc532_exact_linear_pinned_correlation(
+    const rc532_exact_key_t* schedule,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_correlation);
 fwht_status_t rc532_exact_fill_dl_output_histogram(
     const rc532_exact_key_t* schedule,
     uint32_t input_difference,
@@ -129,6 +134,12 @@ fwht_status_t rc532_exact_gpu_linear_output_spectrum_from_input_mask(
     uint32_t input_mask,
     double* spectrum,
     size_t spectrum_length,
+    int gpu_device);
+fwht_status_t rc532_exact_gpu_linear_pinned_correlation(
+    const rc532_exact_key_t* schedule,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_correlation,
     int gpu_device);
 fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(
     const rc532_exact_key_t* schedule,
