@@ -1314,6 +1314,17 @@ extern fwht_status_t fwht_beanie_gpu_dl_pinned_coefficients(beanie_exact_gpu_con
                                                              double* out_values,
                                                              double* out_rms,
                                                              int gpu_device);
+extern fwht_status_t fwht_beanie_gpu_ushape_linear_pinned_correlations(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* key_tweak_samples,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device);
 extern fwht_status_t fwht_beanie_gpu_ushape_dl_pinned_coefficients(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds_r1,
@@ -1982,6 +1993,36 @@ fwht_status_t beanie_exact_gpu_dl_pinned_coefficients(beanie_exact_gpu_context_t
     (void)master_keys;
     (void)key_count;
     (void)input_difference;
+    (void)output_mask;
+    (void)out_values;
+    (void)out_rms;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t beanie_exact_gpu_ushape_linear_pinned_correlations(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* key_tweak_samples,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_beanie_gpu_ushape_linear_pinned_correlations(
+        ctx, rounds_r1, rounds_r2, key_tweak_samples, key_count, input_mask,
+        output_mask, out_values, out_rms, gpu_device);
+#else
+    (void)ctx;
+    (void)rounds_r1;
+    (void)rounds_r2;
+    (void)key_tweak_samples;
+    (void)key_count;
+    (void)input_mask;
     (void)output_mask;
     (void)out_values;
     (void)out_rms;

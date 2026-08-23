@@ -65,6 +65,18 @@ int main(void) {
         double coefficients[2];
         double rms;
 
+        if (beanie_exact_gpu_ushape_linear_pinned_correlations(
+                NULL, 3u, 3u, pinned_samples, 2u, fixed_mask, fixed_mask,
+                coefficients, &rms, 0) != FWHT_SUCCESS ||
+            fabs(coefficients[0] - 1.0) > 1e-12 ||
+            fabs(coefficients[1] - 1.0) > 1e-12 ||
+            fabs(rms - 1.0) > 1e-12) {
+            fprintf(stderr,
+                    "U-shape pinned linear identity mismatch: c0=%.17g c1=%.17g rms=%.17g\n",
+                    coefficients[0], coefficients[1], rms);
+            beanie_exact_gpu_context_destroy(ctx);
+            return 1;
+        }
         if (beanie_exact_gpu_ushape_dl_pinned_coefficients(
                 NULL, 3u, 3u, pinned_samples, 2u, fixed_mask, fixed_mask,
                 coefficients, &rms, 0) != FWHT_SUCCESS ||

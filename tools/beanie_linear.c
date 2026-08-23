@@ -9,6 +9,7 @@
 
 #include <errno.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -85,6 +86,8 @@ typedef struct {
        this tool behaves exactly as before (plain single-schedule analysis). */
     unsigned int rounds_r1;
     unsigned int rounds_r2;
+    fwht_backend_t backend;
+    int gpu_device;
     beanie_linear_mode_t mode;
     bool key_is_set;
     bool key_count_is_set;
@@ -141,6 +144,8 @@ static void print_usage(const char* program) {
             "                         When combined with --input-mask, evaluate only that single\n"
             "                         (input, output) pair directly without the FWHT.\n"
             "  --top <n>              Print the strongest n masks by absolute correlation (default: 16).\n"
+            "  --backend <name>       Pinned backend: auto, cpu, or gpu (default: auto).\n"
+            "  --gpu-device <n>       CUDA device index for --backend gpu (default: 0).\n"
             "  --codebook             Precompute the needed codebook instead of streaming.\n"
             "  --allow-any-mask       Bypass the Hamming-weight 1 or 2 guideline check.\n"
             "  --allow-equal-tweaks  Permit T2 = T1 in U-shape mode (diagnostic only).\n"
@@ -245,6 +250,16 @@ static int parse_unsigned_size(const char* text, size_t* out_value) {
         return 0;
     }
     *out_value = (size_t)parsed;
+    return 1;
+}
+
+static int parse_nonnegative_int(const char* text, int* out_value) {
+    size_t parsed;
+
+    if (!parse_unsigned_size(text, &parsed) || parsed > (size_t)INT_MAX) {
+        return 0;
+    }
+    *out_value = (int)parsed;
     return 1;
 }
 
@@ -689,6 +704,7 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
 
     memset(options, 0, sizeof(*options));
     options->top_k = 16u;
+    options->backend = FWHT_BACKEND_AUTO;
 
     for (index = 1; index < argc; ++index) {
         const char* arg = argv[index];
@@ -792,6 +808,25 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
             }
             continue;
         }
+        if (strcmp(arg, "--backend") == 0) {
+            if (++index >= argc ||
+                (strcmp(argv[index], "auto") != 0 && strcmp(argv[index], "cpu") != 0 &&
+                 strcmp(argv[index], "gpu") != 0)) {
+                fprintf(stderr, "Error: --backend expects auto, cpu, or gpu.\n");
+                return -1;
+            }
+            options->backend = strcmp(argv[index], "gpu") == 0 ? FWHT_BACKEND_GPU
+                             : strcmp(argv[index], "cpu") == 0 ? FWHT_BACKEND_CPU
+                                                                   : FWHT_BACKEND_AUTO;
+            continue;
+        }
+        if (strcmp(arg, "--gpu-device") == 0) {
+            if (++index >= argc || !parse_nonnegative_int(argv[index], &options->gpu_device)) {
+                fprintf(stderr, "Error: --gpu-device expects a non-negative integer.\n");
+                return -1;
+            }
+            continue;
+        }
         if (strcmp(arg, "--codebook") == 0) { options->use_codebook = true; continue; }
         if (strcmp(arg, "--force") == 0) { options->force = true; continue; }
         if (strcmp(arg, "--unsafe-memory") == 0) { options->unsafe_memory = true; continue; }
@@ -868,6 +903,14 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
         fprintf(stderr,
                 "Error: U-shape analysis requires --key-T2 different from --key-T; "
                 "use --allow-equal-tweaks only for an identity diagnostic.\n");
+        return -1;
+    }
+    if (options->backend == FWHT_BACKEND_GPU && !fwht_has_gpu()) {
+        fprintf(stderr, "Error: --backend gpu requested but the GPU backend is unavailable.\n");
+        return -1;
+    }
+    if (options->backend == FWHT_BACKEND_GPU && !options->ushape_mode) {
+        fprintf(stderr, "Error: GPU pinned linear analysis currently requires U-shape mode.\n");
         return -1;
     }
 
@@ -1003,6 +1046,9 @@ static int run_pinned_linear(const beanie_linear_options_t* options) {
     const size_t effective_key_count = options->key_count_is_set ? options->key_count : 1u;
     const bool use_rms = options->key_count_is_set && options->key_count > 1u;
     const bool save_csv = options->csv_out_is_set && use_rms;
+    const bool use_gpu = options->ushape_mode &&
+        (options->backend == FWHT_BACKEND_GPU ||
+         (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()));
     uint64_t random_state = 0u;
     double sum_sq = 0.0;
     double* values = NULL;
@@ -1016,14 +1062,14 @@ static int run_pinned_linear(const beanie_linear_options_t* options) {
     print_plan_pinned(options);
     if (options->dry_run) return 0;
 
-    if (use_rms) {
+    if (use_rms || use_gpu) {
         values = (double*)malloc(effective_key_count * sizeof(*values));
         if (values == NULL) {
             fprintf(stderr, "Error: unable to allocate per-key values buffer.\n");
             return 1;
         }
     }
-    if (save_csv) {
+    if (save_csv || use_gpu) {
         keys_buf = (uint8_t*)malloc(effective_key_count * PINNED_LINEAR_KEY_STRIDE);
         if (keys_buf == NULL) {
             fprintf(stderr, "Error: unable to allocate per-key keys buffer.\n");
@@ -1033,6 +1079,42 @@ static int run_pinned_linear(const beanie_linear_options_t* options) {
     }
 
     if (options->key_count_is_set) random_state = options->seed;
+    if (use_gpu) {
+        for (key_index = 0u; key_index < effective_key_count; ++key_index) {
+            uint8_t* sample = keys_buf + key_index * PINNED_LINEAR_KEY_STRIDE;
+
+            if (options->key_is_set) {
+                memcpy(sample, options->key_K, 16u);
+                memcpy(sample + 16u, options->key_T, 16u);
+            } else {
+                generate_random_key(&random_state, sample);
+            }
+            if (options->ushape_mode) {
+                resolve_tweak_T2(options, sample, &random_state,
+                                 sample + BEANIE_EXACT_KEY_BYTES);
+            }
+        }
+        if (!options->ushape_mode ||
+            beanie_exact_gpu_ushape_linear_pinned_correlations(
+                NULL, options->rounds_r1, options->rounds_r2, keys_buf,
+                effective_key_count, options->mask, options->pinned_mask, values,
+                NULL, options->gpu_device) != FWHT_SUCCESS) {
+            fprintf(stderr, "Error: GPU U-shape pinned linear computation failed.\n");
+            free(keys_buf);
+            free(values);
+            return 1;
+        }
+        for (key_index = 0u; key_index < effective_key_count; ++key_index) {
+            sum_sq += values[key_index] * values[key_index];
+            if (use_rms && options->verbose) {
+                format_signed_power_of_two(values[key_index], signed_buf, sizeof(signed_buf));
+                format_abs_power_of_two(values[key_index], abs_buf, sizeof(abs_buf));
+                printf("  key[%zu]  correlation=%s  abs=%s\n", key_index, signed_buf, abs_buf);
+            }
+        }
+        goto report_results;
+    }
+
     t_start = time(NULL);
 
     for (key_index = 0u; key_index < effective_key_count; ++key_index) {
@@ -1097,6 +1179,7 @@ static int run_pinned_linear(const beanie_linear_options_t* options) {
                 difftime(t_now, t_start));
     }
 
+report_results:
     if (use_rms) {
         const double rms = sqrt(sum_sq / (double)effective_key_count);
         format_abs_power_of_two(rms, abs_buf, sizeof(abs_buf));
