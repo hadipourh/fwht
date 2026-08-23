@@ -470,14 +470,18 @@ static void beanie_dl_sweep_write_rows_from_top(FILE* output,
                                                  const uint32_t* input_differences,
                                                  const beanie_exact_top_entry_t* top_entries,
                                                  size_t chunk_size) {
-    const bool use_rms = options->key_count_is_set && options->key_count > 1u;
-    const char* metric_name = use_rms ? "rms" : "coefficient";
+    const bool use_stable = options->discovery_mode == BEANIE_SWEEP_DISCOVERY_STABLE;
+    const bool use_rms = !use_stable && options->key_count_is_set && options->key_count > 1u;
+    const char* metric_name = use_stable ? "mean_abs_minus_stddev" :
+        use_rms ? "rms" : "coefficient";
     char key_K_hex_buffer[36];
     char key_T_hex_buffer[36];
+    char key_T2_hex_buffer[36];
     char num_keys_buffer[32];
     char seed_hex_buffer[32];
     const char* key_K_hex = "";
     const char* key_T_hex = "";
+    const char* key_T2_hex = "";
     const char* num_keys_text = "";
     const char* seed_hex = "";
     size_t chunk_index;
@@ -488,6 +492,7 @@ static void beanie_dl_sweep_write_rows_from_top(FILE* output,
         key_K_hex = key_K_hex_buffer;
         key_T_hex = key_T_hex_buffer;
     }
+    beanie_dl_sweep_key_T2_hex(options, key_T2_hex_buffer, sizeof(key_T2_hex_buffer), &key_T2_hex);
     if (options->key_count_is_set) {
         snprintf(num_keys_buffer, sizeof(num_keys_buffer), "%zu", options->key_count);
         snprintf(seed_hex_buffer, sizeof(seed_hex_buffer), "0x%016" PRIx64, options->seed);
@@ -503,6 +508,8 @@ static void beanie_dl_sweep_write_rows_from_top(FILE* output,
         for (rank = 0u; rank < options->top_k; ++rank) {
             char metric_buffer[64];
             char abs_buffer[64];
+            char mean_abs_buffer[64] = "";
+            char stddev_abs_buffer[64] = "";
 
             if (entries[rank].score < 0.0) break;
 
@@ -514,27 +521,56 @@ static void beanie_dl_sweep_write_rows_from_top(FILE* output,
                 beanie_sweep_format_signed_power_of_two(entries[rank].value,
                                                          metric_buffer, sizeof(metric_buffer));
             }
+            if (use_stable) {
+                beanie_sweep_format_abs_power_of_two(entries[rank].mean_abs,
+                                                     mean_abs_buffer, sizeof(mean_abs_buffer));
+                beanie_sweep_format_abs_power_of_two(entries[rank].stddev_abs,
+                                                     stddev_abs_buffer, sizeof(stddev_abs_buffer));
+            }
 
-            fprintf(output,
-                    "%u,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%u,%u,%s\n",
-                    options->rounds,
-                    beanie_dl_sweep_key_mode_name(options),
-                    key_K_hex,
-                    key_T_hex,
-                    num_keys_text,
-                    seed_hex,
-                    input_difference,
-                    beanie_exact_hamming_weight(input_difference),
-                    rank + 1u,
-                    entries[rank].mask,
-                    metric_name,
-                    metric_buffer,
-                    abs_buffer,
-                    /* GPU path is never reached in U-shape mode (validated at
-                       parse time), so rounds_r1/r2 always equal rounds here. */
-                    options->rounds,
-                    options->rounds,
-                    "");
+            if (use_stable) {
+                fprintf(output,
+                        "%u,%s,%s,%s,%s,%s,%s,%zu,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%s,%s,%u,%u,%s\n",
+                        options->rounds,
+                        beanie_dl_sweep_key_mode_name(options),
+                        key_K_hex,
+                        key_T_hex,
+                        num_keys_text,
+                        seed_hex,
+                        beanie_sweep_discovery_mode_name(options->discovery_mode),
+                        options->key_count,
+                        input_difference,
+                        beanie_exact_hamming_weight(input_difference),
+                        rank + 1u,
+                        entries[rank].mask,
+                        metric_name,
+                        metric_buffer,
+                        abs_buffer,
+                        mean_abs_buffer,
+                        stddev_abs_buffer,
+                        options->rounds_r1,
+                        options->rounds_r2,
+                        key_T2_hex);
+            } else {
+                fprintf(output,
+                        "%u,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%u,%u,%s\n",
+                        options->rounds,
+                        beanie_dl_sweep_key_mode_name(options),
+                        key_K_hex,
+                        key_T_hex,
+                        num_keys_text,
+                        seed_hex,
+                        input_difference,
+                        beanie_exact_hamming_weight(input_difference),
+                        rank + 1u,
+                        entries[rank].mask,
+                        metric_name,
+                        metric_buffer,
+                        abs_buffer,
+                        options->rounds_r1,
+                        options->rounds_r2,
+                        key_T2_hex);
+            }
         }
     }
 }
