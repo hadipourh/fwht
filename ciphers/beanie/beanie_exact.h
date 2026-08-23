@@ -470,6 +470,17 @@ fwht_status_t beanie_exact_gpu_dl_pinned_coefficients(beanie_exact_gpu_context_t
                                                        double* out_values,
                                                        double* out_rms,
                                                        int gpu_device);
+fwht_status_t beanie_exact_gpu_ushape_dl_pinned_coefficients(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* key_tweak_samples,
+    size_t key_count,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device);
 
 #ifdef __cplusplus
 }

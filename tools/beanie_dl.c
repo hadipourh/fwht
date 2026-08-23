@@ -164,7 +164,6 @@ static void print_usage(const char* program) {
             "  Pinned-pair mode (--input-difference + --output-mask) skips the spectrum but iterates 2^32 values.\n"
             "  U-shape mode (beanie_cipher.pdf): giving --key-T2 and/or --rounds-r1/--rounds-r2 analyzes\n"
             "  U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)) instead of a plain R-round encryption/decryption.\n"
-            "  U-shape pinned-pair mode (--input-difference + --output-mask) does not support --backend gpu.\n"
             "\n"
             "Examples:\n"
             "  %s --rounds 5 --key-K 0x0000...0000 --key-T 0x0000...0000 --input-difference 0x00000001 --dry-run\n"
@@ -921,17 +920,6 @@ static int parse_options(int argc, char** argv, beanie_dl_options_t* options) {
         fprintf(stderr, "Error: --backend gpu requested but the GPU backend is unavailable.\n");
         return -1;
     }
-    if (options->ushape_mode && options->output_mask_is_set &&
-        (options->backend == FWHT_BACKEND_GPU ||
-         (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
-        /* Only the pinned-pair path dispatches to the beanie-specific GPU
-           kernel (single-schedule only); the main spectrum path only uses
-           the backend for the generic WHT transform, which is ushape-agnostic. */
-        fprintf(stderr,
-                "Error: U-shape pinned-pair mode does not support the GPU backend; "
-                "pass --backend cpu or --backend openmp.\n");
-        return -1;
-    }
     if (!options->allow_any_difference &&
         !beanie_exact_has_hamming_weight_one_or_two(options->difference)) {
         fprintf(stderr,
@@ -1029,8 +1017,7 @@ static void write_pinned_dl_csv(const char* path,
             options->difference, options->output_mask, options->seed, count);
     fprintf(f, "key_index,key_K_hex,key_T_hex,value,key_T2_hex\n");
     for (i = 0u; i < count; ++i) {
-        /* GPU path stores plain BEANIE_EXACT_KEY_BYTES-stride keys (ushape mode never
-           reaches the GPU path); the CPU path uses PINNED_DL_KEY_STRIDE. */
+          /* U-shape samples append independently sampled T2 after K || T1. */
         const size_t stride = options->ushape_mode ? PINNED_DL_KEY_STRIDE : BEANIE_EXACT_KEY_BYTES;
         const uint8_t* k = keys ? (keys + i * stride) : NULL;
         if (k) {
@@ -1093,7 +1080,9 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
         double* value_output = (values != NULL) ? values : &gpu_single_value;
         double* rms_output   = use_rms ? &gpu_rms : NULL;
 
-        master_keys_buf = (uint8_t*)malloc(effective_key_count * BEANIE_EXACT_KEY_BYTES);
+        const size_t key_stride = options->ushape_mode ? PINNED_DL_KEY_STRIDE : BEANIE_EXACT_KEY_BYTES;
+
+        master_keys_buf = (uint8_t*)malloc(effective_key_count * key_stride);
         if (master_keys_buf == NULL) {
             fprintf(stderr, "Error: unable to allocate master-key workspace for GPU mode.\n");
             free(values);
@@ -1101,12 +1090,17 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
         }
 
         for (key_index = 0u; key_index < effective_key_count; ++key_index) {
+            uint8_t* key_tweak_sample = master_keys_buf + key_index * key_stride;
+
             if (options->key_is_set) {
-                memcpy(master_keys_buf + key_index * BEANIE_EXACT_KEY_BYTES,      options->key_K, 16u);
-                memcpy(master_keys_buf + key_index * BEANIE_EXACT_KEY_BYTES + 16, options->key_T, 16u);
+                memcpy(key_tweak_sample,      options->key_K, 16u);
+                memcpy(key_tweak_sample + 16, options->key_T, 16u);
             } else {
-                generate_random_key(&random_state,
-                                    master_keys_buf + key_index * BEANIE_EXACT_KEY_BYTES);
+                generate_random_key(&random_state, key_tweak_sample);
+            }
+            if (options->ushape_mode) {
+                resolve_tweak_T2(options, key_tweak_sample, &random_state,
+                                 key_tweak_sample + BEANIE_EXACT_KEY_BYTES);
             }
         }
 
@@ -1114,15 +1108,15 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
                 "  [gpu] launching fixed-pair differential-linear kernel over %zu key(s)\n",
                 effective_key_count);
 
-        if (beanie_exact_gpu_dl_pinned_coefficients(NULL,
-                                                     options->rounds,
-                                                     master_keys_buf,
-                                                     effective_key_count,
-                                                     options->difference,
-                                                     options->output_mask,
-                                                     value_output,
-                                                     rms_output,
-                                                     options->gpu_device) != FWHT_SUCCESS) {
+          if ((options->ushape_mode
+                 ? beanie_exact_gpu_ushape_dl_pinned_coefficients(
+                     NULL, options->rounds_r1, options->rounds_r2, master_keys_buf,
+                     effective_key_count, options->difference, options->output_mask,
+                     value_output, rms_output, options->gpu_device)
+                 : beanie_exact_gpu_dl_pinned_coefficients(
+                     NULL, options->rounds, master_keys_buf, effective_key_count,
+                     options->difference, options->output_mask, value_output, rms_output,
+                     options->gpu_device)) != FWHT_SUCCESS) {
             fprintf(stderr, "Error: GPU pinned differential-linear computation failed.\n");
             free(master_keys_buf);
             free(values);
@@ -1132,9 +1126,11 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
         if (use_rms) {
             if (options->verbose && values != NULL) {
                 for (key_index = 0u; key_index < effective_key_count; ++key_index) {
-                    format_u128_hex(master_keys_buf + key_index * BEANIE_EXACT_KEY_BYTES,
+                    const uint8_t* key_tweak_sample = master_keys_buf + key_index * key_stride;
+
+                    format_u128_hex(key_tweak_sample,
                                     k_buf, sizeof(k_buf));
-                    format_u128_hex(master_keys_buf + key_index * BEANIE_EXACT_KEY_BYTES + 16,
+                    format_u128_hex(key_tweak_sample + 16,
                                     t_buf, sizeof(t_buf));
                     format_signed_power_of_two(values[key_index], signed_buf, sizeof(signed_buf));
                     format_abs_power_of_two(values[key_index], abs_buf, sizeof(abs_buf));
