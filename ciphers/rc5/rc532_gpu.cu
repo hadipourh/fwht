@@ -7,6 +7,7 @@
 
 #include <cuda_runtime.h>
 
+#include <float.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,14 @@ namespace {
 constexpr unsigned int kRc532Threads = 256u;
 constexpr unsigned int kRc532CubeMaxBlocks = 4096u;
 constexpr uint64_t kRc532DomainSize = UINT64_C(1) << RC532_EXACT_BLOCK_BITS;
+constexpr unsigned int kRc532TopKMax = 64u;
+constexpr double kRc532StableScale = 65536.0;
+
+struct Rc532GpuCandidate {
+    uint32_t mask;
+    double value;
+    double score;
+};
 
 static fwht_status_t rc532_gpu_report(cudaError_t error, const char* file, int line) {
     fprintf(stderr, "RC5-16 GPU error at %s:%d: %s\n", file, line, cudaGetErrorString(error));
@@ -796,6 +805,411 @@ __global__ void rc532_ddt_auxiliary_update_kernel(uint64_t* zero_survivors,
     }
 }
 
+/* --- DL window-topk: device-resident multi-key RMS/STABLE aggregation and ---
+ * --- top-k selection, avoiding any host transfer of a full 2^32 spectrum. --- */
+
+__global__ void rc532_accumulate_squared_kernel(double* accum,
+                                                 const double* spectrum,
+                                                 uint64_t n) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (idx < n) {
+        const double value = spectrum[idx];
+        accum[idx] += value * value;
+        idx += stride;
+    }
+}
+
+__global__ void rc532_finalize_rms_kernel(double* out_scores,
+                                          const double* accum,
+                                          uint64_t n,
+                                          double inv_key_count,
+                                          double output_scale) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (idx < n) {
+        out_scores[idx] = sqrt(accum[idx] * inv_key_count) * output_scale;
+        idx += stride;
+    }
+}
+
+__global__ void rc532_accumulate_stable_kernel(float* mean_abs,
+                                               float* m2_abs,
+                                               const double* spectrum,
+                                               uint64_t n,
+                                               size_t sample_count) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (idx < n) {
+        const size_t value_index = static_cast<size_t>(idx);
+        const float value = static_cast<float>(fabs(spectrum[value_index]) *
+                                                (1.0 / 4294967296.0) * kRc532StableScale);
+        const float previous_mean = mean_abs[value_index];
+        const float delta = value - previous_mean;
+        const float next_mean = previous_mean + delta / static_cast<float>(sample_count);
+
+        mean_abs[value_index] = next_mean;
+        m2_abs[value_index] += delta * (value - next_mean);
+        idx += stride;
+    }
+}
+
+__global__ void rc532_finalize_stable_kernel(double* out_scores,
+                                             const float* mean_abs,
+                                             const float* m2_abs,
+                                             uint64_t n,
+                                             size_t key_count) {
+    uint64_t idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (idx < n) {
+        const size_t value_index = static_cast<size_t>(idx);
+        const double mean_value = static_cast<double>(mean_abs[value_index]) / kRc532StableScale;
+        const double stddev_value = sqrt(m2_abs[value_index] > 0.0f
+            ? static_cast<double>(m2_abs[value_index]) / static_cast<double>(key_count - 1u)
+            : 0.0) / kRc532StableScale;
+
+        out_scores[value_index] = mean_value - stddev_value;
+        idx += stride;
+    }
+}
+
+__global__ void rc532_accumulate_correlation_signs_kernel(uint8_t* sign_states,
+                                                           const double* spectrum,
+                                                           uint64_t n,
+                                                           size_t sample_count) {
+    uint64_t byte_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+    const uint64_t byte_count = n / 4u;
+
+    while (byte_index < byte_count) {
+        uint8_t packed = sample_count == 1u ? 0u : sign_states[byte_index];
+
+        for (unsigned int offset = 0u; offset < 4u; ++offset) {
+            const double value = spectrum[byte_index * 4u + offset];
+            const uint8_t observed = value > 0.0
+                ? RC532_EXACT_CORRELATION_SIGN_POSITIVE
+                : value < 0.0 ? RC532_EXACT_CORRELATION_SIGN_NEGATIVE
+                              : RC532_EXACT_CORRELATION_SIGN_MIXED;
+            const unsigned int shift = offset * 2u;
+            const uint8_t previous = static_cast<uint8_t>((packed >> shift) & 0x3u);
+            const uint8_t combined = sample_count == 1u || previous == observed
+                ? observed
+                : RC532_EXACT_CORRELATION_SIGN_MIXED;
+
+            packed = static_cast<uint8_t>((packed & ~(0x3u << shift)) | (combined << shift));
+        }
+        sign_states[byte_index] = packed;
+        byte_index += stride;
+    }
+}
+
+__global__ void rc532_decorate_stable_top_entries_kernel(rc532_exact_top_entry_t* entries,
+                                                          const float* mean_abs,
+                                                          const float* m2_abs,
+                                                          size_t top_k,
+                                                          size_t key_count) {
+    const size_t entry_index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (entry_index < top_k) {
+        rc532_exact_top_entry_t* entry = entries + entry_index;
+        const size_t value_index = static_cast<size_t>(entry->mask);
+        const float mean = mean_abs[value_index];
+        const float m2 = m2_abs[value_index];
+
+        entry->mean_abs = static_cast<double>(mean) / kRc532StableScale;
+        entry->stddev_abs = sqrt(m2 > 0.0f
+            ? static_cast<double>(m2) / static_cast<double>(key_count - 1u) : 0.0) / kRc532StableScale;
+    }
+}
+
+__global__ void rc532_decorate_top_entry_signs_kernel(rc532_exact_top_entry_t* entries,
+                                                       const uint8_t* sign_states,
+                                                       size_t top_k) {
+    const size_t entry_index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+
+    if (entry_index < top_k) {
+        const uint32_t mask = entries[entry_index].mask;
+        const uint8_t packed = sign_states[static_cast<size_t>(mask) / 4u];
+        const uint8_t sign = static_cast<uint8_t>((packed >> ((mask % 4u) * 2u)) & 0x3u);
+
+        entries[entry_index].sign = sign <= RC532_EXACT_CORRELATION_SIGN_MIXED
+            ? sign
+            : RC532_EXACT_CORRELATION_SIGN_MIXED;
+    }
+}
+
+__device__ __forceinline__ bool rc532_candidate_better(double lhs_score,
+                                                        uint32_t lhs_mask,
+                                                        double rhs_score,
+                                                        uint32_t rhs_mask) {
+    return lhs_score > rhs_score || (lhs_score == rhs_score && lhs_mask < rhs_mask);
+}
+
+__device__ __forceinline__ void rc532_topk_insert(double score,
+                                                   double value,
+                                                   uint32_t mask,
+                                                   double* scores,
+                                                   double* values,
+                                                   uint32_t* masks,
+                                                   unsigned int top_k) {
+    if (top_k == 0u || score <= scores[top_k - 1u]) {
+        return;
+    }
+
+    scores[top_k - 1u] = score;
+    values[top_k - 1u] = value;
+    masks[top_k - 1u] = mask;
+
+    for (int index = static_cast<int>(top_k) - 1; index > 0; --index) {
+        if (scores[index] <= scores[index - 1]) {
+            break;
+        }
+
+        const double tmp_score = scores[index - 1];
+        const double tmp_value = values[index - 1];
+        const uint32_t tmp_mask = masks[index - 1];
+
+        scores[index - 1] = scores[index];
+        values[index - 1] = values[index];
+        masks[index - 1] = masks[index];
+
+        scores[index] = tmp_score;
+        values[index] = tmp_value;
+        masks[index] = tmp_mask;
+    }
+}
+
+__device__ __forceinline__ void rc532_block_sort_candidates(double* scores,
+                                                             double* values,
+                                                             uint32_t* masks) {
+    const unsigned int index = threadIdx.x;
+    for (unsigned int size = 2u; size <= kRc532Threads; size <<= 1u) {
+        for (unsigned int stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            const unsigned int partner = index ^ stride;
+            if (partner > index) {
+                const bool descending = (index & size) == 0u;
+                const bool partner_better = rc532_candidate_better(
+                    scores[partner], masks[partner], scores[index], masks[index]);
+                const bool index_better = rc532_candidate_better(
+                    scores[index], masks[index], scores[partner], masks[partner]);
+                if ((descending && partner_better) || (!descending && index_better)) {
+                    const double score = scores[index];
+                    const double value = values[index];
+                    const uint32_t mask = masks[index];
+                    scores[index] = scores[partner];
+                    values[index] = values[partner];
+                    masks[index] = masks[partner];
+                    scores[partner] = score;
+                    values[partner] = value;
+                    masks[partner] = mask;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+__global__ void rc532_topk_stage_filtered_kernel(const double* values_in,
+                                                  uint64_t n,
+                                                  size_t top_k,
+                                                  Rc532GpuCandidate* stage,
+                                                  bool exclude_zero_mask,
+                                                  bool direct_score) {
+    __shared__ double candidate_scores[kRc532Threads];
+    __shared__ double candidate_values[kRc532Threads];
+    __shared__ uint32_t candidate_masks[kRc532Threads];
+    __shared__ unsigned int candidate_count;
+    __shared__ double filter_threshold;
+    __shared__ double fallback_scores[kRc532TopKMax];
+    __shared__ double fallback_values[kRc532TopKMax];
+    __shared__ uint32_t fallback_masks[kRc532TopKMax];
+    __shared__ int lock_flag;
+
+    const unsigned int k = static_cast<unsigned int>(top_k);
+    if (k == 0u || k > kRc532TopKMax) {
+        return;
+    }
+
+    const double sentinel = direct_score ? -DBL_MAX : -1.0;
+    const uint64_t first_idx = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t grid_stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    double local_score = sentinel;
+    double local_value = 0.0;
+    uint32_t local_mask = UINT32_MAX;
+    for (uint64_t idx = first_idx; idx < n; idx += grid_stride) {
+        const double value = values_in[static_cast<size_t>(idx)];
+        const double score = direct_score ? value : fabs(value);
+        const uint32_t mask = static_cast<uint32_t>(idx);
+        if ((!exclude_zero_mask || idx != 0u) &&
+            rc532_candidate_better(score, mask, local_score, local_mask)) {
+            local_score = score;
+            local_value = value;
+            local_mask = mask;
+        }
+    }
+
+    candidate_scores[threadIdx.x] = local_score;
+    candidate_values[threadIdx.x] = local_value;
+    candidate_masks[threadIdx.x] = local_mask;
+    __syncthreads();
+    rc532_block_sort_candidates(candidate_scores, candidate_values, candidate_masks);
+
+    if (threadIdx.x == 0u) {
+        filter_threshold = candidate_scores[k - 1u];
+        candidate_count = 0u;
+    }
+    __syncthreads();
+
+    for (uint64_t idx = first_idx; idx < n; idx += grid_stride) {
+        const double value = values_in[static_cast<size_t>(idx)];
+        const double score = direct_score ? value : fabs(value);
+        if ((!exclude_zero_mask || idx != 0u) && score >= filter_threshold) {
+            const unsigned int position = atomicAdd(&candidate_count, 1u);
+            if (position < kRc532Threads) {
+                candidate_scores[position] = score;
+                candidate_values[position] = value;
+                candidate_masks[position] = static_cast<uint32_t>(idx);
+            }
+        }
+    }
+    __syncthreads();
+
+    if (candidate_count <= kRc532Threads) {
+        for (unsigned int index = candidate_count + threadIdx.x;
+             index < kRc532Threads;
+             index += blockDim.x) {
+            candidate_scores[index] = sentinel;
+            candidate_values[index] = 0.0;
+            candidate_masks[index] = UINT32_MAX;
+        }
+        __syncthreads();
+        rc532_block_sort_candidates(candidate_scores, candidate_values, candidate_masks);
+    } else {
+        for (unsigned int index = threadIdx.x; index < k; index += blockDim.x) {
+            fallback_scores[index] = sentinel;
+            fallback_values[index] = 0.0;
+            fallback_masks[index] = UINT32_MAX;
+        }
+        if (threadIdx.x == 0u) {
+            lock_flag = 0;
+        }
+        __syncthreads();
+
+        for (uint64_t idx = first_idx; idx < n; idx += grid_stride) {
+            const double value = values_in[static_cast<size_t>(idx)];
+            const double score = direct_score ? value : fabs(value);
+            if ((!exclude_zero_mask || idx != 0u) && score >= filter_threshold) {
+                while (atomicCAS(&lock_flag, 0, 1) != 0) {
+                }
+                rc532_topk_insert(score, value, static_cast<uint32_t>(idx),
+                                  fallback_scores, fallback_values, fallback_masks, k);
+                __threadfence_block();
+                atomicExch(&lock_flag, 0);
+            }
+        }
+        __syncthreads();
+
+        for (unsigned int index = threadIdx.x; index < k; index += blockDim.x) {
+            candidate_scores[index] = fallback_scores[index];
+            candidate_values[index] = fallback_values[index];
+            candidate_masks[index] = fallback_masks[index];
+        }
+    }
+    __syncthreads();
+
+    const size_t out_base = static_cast<size_t>(blockIdx.x) * top_k;
+    for (unsigned int index = threadIdx.x; index < k; index += blockDim.x) {
+        stage[out_base + index].mask = candidate_masks[index];
+        stage[out_base + index].value = candidate_values[index];
+        stage[out_base + index].score = candidate_scores[index];
+    }
+}
+
+__global__ void rc532_topk_merge_filtered_kernel(const Rc532GpuCandidate* stage,
+                                                  size_t stage_blocks,
+                                                  size_t top_k,
+                                                  rc532_exact_top_entry_t* out_top_entries,
+                                                  bool direct_score) {
+    __shared__ double top_scores[kRc532TopKMax];
+    __shared__ double top_values[kRc532TopKMax];
+    __shared__ uint32_t top_masks[kRc532TopKMax];
+    __shared__ int lock_flag;
+    __shared__ double filter_threshold;
+
+    const unsigned int k = static_cast<unsigned int>(top_k);
+    if (k == 0u || k > kRc532TopKMax) {
+        return;
+    }
+
+    for (unsigned int i = threadIdx.x; i < k; i += blockDim.x) {
+        top_scores[i] = direct_score ? -DBL_MAX : -1.0;
+        top_values[i] = 0.0;
+        top_masks[i] = 0u;
+    }
+    if (threadIdx.x == 0u) {
+        lock_flag = 0;
+    }
+    __syncthreads();
+
+    const size_t candidate_count = stage_blocks * top_k;
+    double local_score = direct_score ? -DBL_MAX : -1.0;
+    double local_value = 0.0;
+    uint32_t local_mask = 0u;
+    for (size_t idx = threadIdx.x; idx < candidate_count; idx += blockDim.x) {
+        const Rc532GpuCandidate candidate = stage[idx];
+        if (candidate.score > local_score) {
+            local_score = candidate.score;
+            local_value = candidate.value;
+            local_mask = candidate.mask;
+        }
+    }
+
+    while (atomicCAS(&lock_flag, 0, 1) != 0) {
+    }
+    rc532_topk_insert(local_score, local_value, local_mask, top_scores, top_values, top_masks, k);
+    __threadfence_block();
+    atomicExch(&lock_flag, 0);
+    __syncthreads();
+
+    if (threadIdx.x == 0u) {
+        filter_threshold = top_scores[k - 1u];
+        lock_flag = 0;
+    }
+    for (unsigned int i = threadIdx.x; i < k; i += blockDim.x) {
+        top_scores[i] = direct_score ? -DBL_MAX : -1.0;
+        top_values[i] = 0.0;
+        top_masks[i] = 0u;
+    }
+    __syncthreads();
+
+    for (size_t idx = threadIdx.x; idx < candidate_count; idx += blockDim.x) {
+        const Rc532GpuCandidate candidate = stage[idx];
+        if (candidate.score >= filter_threshold) {
+            while (atomicCAS(&lock_flag, 0, 1) != 0) {
+            }
+            rc532_topk_insert(candidate.score, candidate.value, candidate.mask,
+                              top_scores, top_values, top_masks, k);
+            __threadfence_block();
+            atomicExch(&lock_flag, 0);
+        }
+    }
+    __syncthreads();
+
+    for (unsigned int i = threadIdx.x; i < k; i += blockDim.x) {
+        out_top_entries[i].mask = top_masks[i];
+        out_top_entries[i].value = top_values[i];
+        out_top_entries[i].score = top_scores[i];
+        out_top_entries[i].mean_abs = 0.0;
+        out_top_entries[i].stddev_abs = 0.0;
+        out_top_entries[i].sign = RC532_EXACT_CORRELATION_SIGN_MIXED;
+    }
+}
+
 }  // namespace
 
 struct rc532_gpu_ddt_state {
@@ -1423,6 +1837,185 @@ fwht_status_t fwht_rc532_gpu_cube_output_walsh(const rc532_exact_key_t* schedule
                                                 double* out_walsh, size_t walsh_length,
                                                 int gpu_device) {
     return rc532_gpu_cube_output_walsh(schedule, cube_base, cube_mask, out_walsh, walsh_length, gpu_device);
+}
+
+fwht_status_t fwht_rc532_gpu_dl_window_topk(const rc532_exact_key_t* schedules,
+                                            size_t key_count,
+                                            uint32_t input_difference,
+                                            rc532_exact_discovery_mode_t discovery_mode,
+                                            size_t top_k,
+                                            rc532_exact_top_entry_t* out_top_entries,
+                                            int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    cudaError_t error;
+    cudaDeviceProp properties;
+    const uint64_t n = kRc532DomainSize;
+    const bool use_stable = discovery_mode == RC532_EXACT_DISCOVERY_STABLE;
+    unsigned int grid_size;
+    unsigned int split_bit;
+    size_t subkey_count;
+    size_t stage_entries;
+    size_t key_index;
+
+    uint16_t* d_subkeys = NULL;
+    double* d_spectrum = NULL;
+    double* d_rms_accum = NULL;
+    float* d_stable_mean = NULL;
+    float* d_stable_m2 = NULL;
+    uint8_t* d_sign_states = NULL;
+    Rc532GpuCandidate* d_top_stage = NULL;
+    rc532_exact_top_entry_t* d_top_entries = NULL;
+
+    if (schedules == NULL || out_top_entries == NULL) {
+        return FWHT_ERROR_NULL_POINTER;
+    }
+    if (key_count == 0u || top_k == 0u || top_k > kRc532TopKMax ||
+        (use_stable && key_count < 2u) ||
+        !rc532_gpu_schedule_valid(&schedules[0])) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    for (key_index = 1u; key_index < key_count; ++key_index) {
+        if (!rc532_gpu_schedule_valid(&schedules[key_index]) ||
+            schedules[key_index].total_rounds != schedules[0].total_rounds ||
+            schedules[key_index].offset != schedules[0].offset ||
+            schedules[key_index].rounds != schedules[0].rounds ||
+            schedules[key_index].final_half_round != schedules[0].final_half_round) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+    }
+
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) {
+        fprintf(stderr, "RC5-16 GPU window-topk: unable to select CUDA device %d (%s).\n",
+                gpu_device, fwht_error_string(status));
+        return status;
+    }
+    error = cudaGetDeviceProperties(&properties, gpu_device);
+    if (error != cudaSuccess) {
+        return rc532_gpu_report(error, __FILE__, __LINE__);
+    }
+
+    subkey_count = 2u * (static_cast<size_t>(schedules[0].total_rounds) + 1u);
+    grid_size = rc532_gpu_grid_size(n, properties, 65535u);
+    stage_entries = static_cast<size_t>(grid_size) * top_k;
+    split_bit = input_difference == 0u ? 0u
+        : static_cast<unsigned int>(__builtin_ctz(input_difference));
+
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_subkeys),
+                                         subkey_count * sizeof(*d_subkeys)), status);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_spectrum),
+                                         static_cast<size_t>(n) * sizeof(*d_spectrum)), status);
+    if (use_stable) {
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_stable_mean),
+                                             static_cast<size_t>(n) * sizeof(*d_stable_mean)), status);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_stable_m2),
+                                             static_cast<size_t>(n) * sizeof(*d_stable_m2)), status);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_stable_mean, 0,
+                                             static_cast<size_t>(n) * sizeof(*d_stable_mean)), status);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_stable_m2, 0,
+                                             static_cast<size_t>(n) * sizeof(*d_stable_m2)), status);
+    } else {
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_rms_accum),
+                                             static_cast<size_t>(n) * sizeof(*d_rms_accum)), status);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_rms_accum, 0,
+                                             static_cast<size_t>(n) * sizeof(*d_rms_accum)), status);
+    }
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_sign_states),
+                                         (static_cast<size_t>(n) / 4u) * sizeof(*d_sign_states)), status);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_top_stage),
+                                         stage_entries * sizeof(*d_top_stage)), status);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMalloc(reinterpret_cast<void**>(&d_top_entries),
+                                         top_k * sizeof(*d_top_entries)), status);
+
+    for (key_index = 0u; key_index < key_count; ++key_index) {
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(d_subkeys, schedules[key_index].subkeys,
+                                             subkey_count * sizeof(*d_subkeys),
+                                             cudaMemcpyHostToDevice), status);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_spectrum, 0,
+                                             static_cast<size_t>(n) * sizeof(*d_spectrum)), status);
+
+        if (input_difference == 0u) {
+            const double domain_size_value = static_cast<double>(n);
+            RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(d_spectrum, &domain_size_value,
+                                                 sizeof(domain_size_value),
+                                                 cudaMemcpyHostToDevice), status);
+        } else {
+            rc532_gpu_dl_histogram_kernel<<<grid_size, kRc532Threads>>>(
+                d_subkeys, schedules[key_index].offset, schedules[key_index].rounds,
+                schedules[key_index].final_half_round, input_difference, split_bit, d_spectrum);
+            RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+        }
+
+        status = fwht_batch_f64_cuda_device_async(d_spectrum, static_cast<size_t>(n), 1u, 0);
+        if (status != FWHT_SUCCESS) {
+            goto cleanup;
+        }
+
+        rc532_accumulate_correlation_signs_kernel<<<grid_size, kRc532Threads>>>(
+            d_sign_states, d_spectrum, n, key_index + 1u);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+
+        if (use_stable) {
+            rc532_accumulate_stable_kernel<<<grid_size, kRc532Threads>>>(
+                d_stable_mean, d_stable_m2, d_spectrum, n, key_index + 1u);
+        } else {
+            rc532_accumulate_squared_kernel<<<grid_size, kRc532Threads>>>(d_rms_accum, d_spectrum, n);
+        }
+        RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    }
+
+    /* d_spectrum's last per-key contents are no longer needed once the final
+     * key's sign/RMS/STABLE accumulation above has run; reuse it in place for
+     * the finalized ranking scores instead of allocating a separate 32 GiB
+     * buffer (which previously duplicated d_spectrum and could exhaust
+     * device memory before the STABLE accumulators were even allocated). */
+    if (use_stable) {
+        rc532_finalize_stable_kernel<<<grid_size, kRc532Threads>>>(
+            d_spectrum, d_stable_mean, d_stable_m2, n, key_count);
+    } else {
+        rc532_finalize_rms_kernel<<<grid_size, kRc532Threads>>>(
+            d_spectrum, d_rms_accum, n, 1.0 / static_cast<double>(key_count), 1.0 / 4294967296.0);
+    }
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+
+    rc532_topk_stage_filtered_kernel<<<grid_size, kRc532Threads>>>(
+        d_spectrum, n, top_k, d_top_stage, true, use_stable);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+
+    rc532_topk_merge_filtered_kernel<<<1u, kRc532Threads>>>(
+        d_top_stage, grid_size, top_k, d_top_entries, use_stable);
+    RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+
+    if (use_stable) {
+        const unsigned int decorate_blocks =
+            static_cast<unsigned int>((top_k + kRc532Threads - 1u) / kRc532Threads);
+        rc532_decorate_stable_top_entries_kernel<<<decorate_blocks, kRc532Threads>>>(
+            d_top_entries, d_stable_mean, d_stable_m2, top_k, key_count);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    }
+
+    {
+        const unsigned int sign_blocks =
+            static_cast<unsigned int>((top_k + kRc532Threads - 1u) / kRc532Threads);
+        rc532_decorate_top_entry_signs_kernel<<<sign_blocks, kRc532Threads>>>(
+            d_top_entries, d_sign_states, top_k);
+        RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+    }
+
+    RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(out_top_entries, d_top_entries,
+                                         top_k * sizeof(*out_top_entries),
+                                         cudaMemcpyDeviceToHost), status);
+
+cleanup:
+    if (d_top_entries != NULL) cudaFree(d_top_entries);
+    if (d_top_stage != NULL) cudaFree(d_top_stage);
+    if (d_sign_states != NULL) cudaFree(d_sign_states);
+    if (d_stable_m2 != NULL) cudaFree(d_stable_m2);
+    if (d_stable_mean != NULL) cudaFree(d_stable_mean);
+    if (d_rms_accum != NULL) cudaFree(d_rms_accum);
+    if (d_spectrum != NULL) cudaFree(d_spectrum);
+    if (d_subkeys != NULL) cudaFree(d_subkeys);
+    return status;
 }
 
 }  // extern "C"
