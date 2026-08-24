@@ -196,7 +196,7 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "  Each spectrum is 2^32 doubles (~32 GiB); use --chunk-size 1 unless memory permits more.\n"
             "  U-shape mode (beanie_cipher.pdf): giving --key-T2 and/or --rounds-r1/--rounds-r2 sweeps\n"
             "  U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)) instead of a plain R-round encryption/decryption.\n"
-            "  U-shape stable discovery supports the GPU pipeline and keeps the composite codebook on-device.\n"
+            "  U-shape GPU discovery keeps the composite codebook on-device.\n"
             "  Stable ranks mean(abs(correlation)) minus sample stddev.\n"
             "  --discovery-mode stable and the auxiliary ZC/v2 CSVs are also GPU-accelerated;\n"
             "  --backend auto picks the GPU pipeline whenever a device is available.\n"
@@ -1022,12 +1022,6 @@ static int beanie_linear_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --backend gpu requested but the GPU backend is unavailable.\n");
         return -1;
     }
-    if (options->ushape_mode && options->discovery_mode != BEANIE_SWEEP_DISCOVERY_STABLE &&
-        (options->backend == FWHT_BACKEND_GPU ||
-         (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
-        fprintf(stderr, "Error: GPU U-shape mode currently requires --discovery-mode stable.\n");
-        return -1;
-    }
     if (options->discovery_mode == BEANIE_SWEEP_DISCOVERY_STABLE &&
         (!options->key_count_is_set || options->key_count < 2u)) {
         fprintf(stderr, "Error: --discovery-mode stable requires --num-keys of at least 2.\n");
@@ -1366,11 +1360,17 @@ int main(int argc, char** argv) {
                     gpu_top_entries, zero_survivors, zero_words_per_selector,
                     options.v2_top_k, gpu_v2_entries, gpu_v2_counts);
             } else if (options.ushape_mode) {
-                status = beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
-                    gpu_ctx, options.rounds_r1, options.rounds_r2,
-                    master_keys, tweak_T2s, effective_key_count, fixed_input_side,
-                    fixed_masks + chunk_start, current_chunk, options.top_k,
-                    gpu_top_entries);
+                status = use_stable
+                    ? beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
+                          gpu_ctx, options.rounds_r1, options.rounds_r2,
+                          master_keys, tweak_T2s, effective_key_count, fixed_input_side,
+                          fixed_masks + chunk_start, current_chunk, options.top_k,
+                          gpu_top_entries)
+                    : beanie_exact_gpu_ushape_linear_sweep_chunk_topk(
+                          gpu_ctx, options.rounds_r1, options.rounds_r2,
+                          master_keys, tweak_T2s, effective_key_count, fixed_input_side,
+                          fixed_masks + chunk_start, current_chunk, options.top_k,
+                          gpu_top_entries);
             } else if (use_auxiliary) {
                 status = use_stable
                     ? beanie_exact_gpu_linear_discovery_chunk_stable_auxiliary(

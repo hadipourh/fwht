@@ -2294,6 +2294,79 @@ static fwht_status_t beanie_gpu_ushape_discovery_chunk_stable(
     return status;
 }
 
+static fwht_status_t beanie_gpu_ushape_linear_sweep_chunk_rms(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* master_keys,
+    const uint8_t* tweak_T2s,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* selectors,
+    size_t selector_count,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries) {
+    const bool inverse_direction = fixed_input_side != 0;
+    fwht_status_t status;
+    cudaError_t error;
+
+    if (ctx == NULL || master_keys == NULL || tweak_T2s == NULL || selectors == NULL ||
+        out_top_entries == NULL || key_count == 0u || selector_count == 0u ||
+        selector_count > ctx->max_chunk_size || top_k == 0u || top_k > ctx->max_top_k ||
+        top_k > kBeanieTopKMax || (fixed_input_side != 0 && fixed_input_side != 1) ||
+        !beanie_exact_rounds_supported(rounds_r1) ||
+        !beanie_exact_rounds_supported(rounds_r2)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    status = beanie_gpu_ensure_rms_buffer(ctx);
+    if (status != FWHT_SUCCESS) return status;
+    error = cudaMemsetAsync(ctx->d_rms_accum, 0,
+                            selector_count * static_cast<size_t>(kBeanieDomainSize) *
+                                sizeof(*ctx->d_rms_accum),
+                            ctx->stream);
+    if (error != cudaSuccess) return beanie_gpu_error(error, __FILE__, __LINE__);
+
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        beanie_exact_ushape_key_t schedule;
+        const uint8_t* master_key = master_keys + key_index * BEANIE_EXACT_KEY_BYTES;
+
+        if (!beanie_exact_ushape_init_key(
+                &schedule, master_key,
+                master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                rounds_r1, rounds_r2)) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+        status = beanie_gpu_build_ushape_codebook(ctx, &schedule, inverse_direction);
+        if (status != FWHT_SUCCESS) return status;
+
+        for (size_t selector_index = 0u; selector_index < selector_count; ++selector_index) {
+            int64_t* spectrum = ctx->d_spectra +
+                selector_index * static_cast<size_t>(kBeanieDomainSize);
+
+            status = beanie_gpu_fill_selector_spectrum(ctx, rounds_r1,
+                                                        selectors[selector_index],
+                                                        fixed_input_side, 1, false, spectrum);
+            if (status != FWHT_SUCCESS) return status;
+            beanie_gpu_accumulate_rms_kernel<<<beanie_gpu_grid_size(ctx, kBeanieDomainSize),
+                                               kBeanieFwhtThreads, 0u, ctx->stream>>>(
+                ctx->d_rms_accum + selector_index * static_cast<size_t>(kBeanieDomainSize),
+                spectrum, kBeanieDomainSize);
+            error = cudaGetLastError();
+            if (error != cudaSuccess) return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+    }
+
+    for (size_t selector_index = 0u; selector_index < selector_count; ++selector_index) {
+        status = beanie_gpu_find_rms_topk(
+            ctx, ctx->d_rms_accum + selector_index * static_cast<size_t>(kBeanieDomainSize),
+            key_count, top_k, false, out_top_entries + selector_index * top_k);
+        if (status != FWHT_SUCCESS) return status;
+    }
+    return FWHT_SUCCESS;
+}
+
 static unsigned int beanie_gpu_host_lowest_set_bit(uint32_t value) {
     unsigned int index = 0u;
 
@@ -3482,6 +3555,23 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable(
         ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
         fixed_input_side, fixed_masks, mask_count, top_k, false, out_top_entries,
         NULL, 0u, 0u, NULL, NULL);
+}
+
+fwht_status_t fwht_beanie_gpu_ushape_linear_sweep_chunk_topk(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* master_keys,
+    const uint8_t* tweak_T2s,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries) {
+    return beanie_gpu_ushape_linear_sweep_chunk_rms(
+        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
+        fixed_masks, mask_count, top_k, out_top_entries);
 }
 
 fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable_auxiliary(

@@ -1376,6 +1376,9 @@ extern fwht_status_t fwht_beanie_gpu_dl_discovery_chunk_stable(
 extern fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable(
     beanie_exact_gpu_context_t*, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
     size_t, int, const uint32_t*, size_t, size_t, beanie_exact_top_entry_t*);
+extern fwht_status_t fwht_beanie_gpu_ushape_linear_sweep_chunk_topk(
+    beanie_exact_gpu_context_t*, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
+    size_t, int, const uint32_t*, size_t, size_t, beanie_exact_top_entry_t*);
 extern fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable(
     beanie_exact_gpu_context_t*, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
     size_t, const uint32_t*, size_t, size_t, beanie_exact_top_entry_t*);
@@ -1719,6 +1722,23 @@ fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
     beanie_exact_top_entry_t* out_top_entries) {
 #ifdef USE_CUDA
     return fwht_beanie_gpu_ushape_linear_discovery_chunk_stable(
+        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
+        fixed_masks, mask_count, top_k, out_top_entries);
+#else
+    (void)ctx; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
+    (void)key_count; (void)fixed_input_side; (void)fixed_masks; (void)mask_count;
+    (void)top_k; (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t beanie_exact_gpu_ushape_linear_sweep_chunk_topk(
+    beanie_exact_gpu_context_t* ctx, unsigned int rounds_r1, unsigned int rounds_r2,
+    const uint8_t* master_keys, const uint8_t* tweak_T2s, size_t key_count,
+    int fixed_input_side, const uint32_t* fixed_masks, size_t mask_count, size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries) {
+#ifdef USE_CUDA
+    return fwht_beanie_gpu_ushape_linear_sweep_chunk_topk(
         ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
         fixed_masks, mask_count, top_k, out_top_entries);
 #else
