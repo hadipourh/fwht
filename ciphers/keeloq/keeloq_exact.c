@@ -909,6 +909,16 @@ extern fwht_status_t fwht_keeloq_gpu_dl_discovery_chunk_stable(
     int use_codebook,
     size_t top_k,
     keeloq_exact_top_entry_t* out_top_entries);
+extern fwht_status_t fwht_keeloq_gpu_linear_pinned_correlations(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device);
 extern fwht_status_t fwht_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t* ctx,
                                                               unsigned int rounds,
                                                               const uint64_t* master_keys,
@@ -1126,6 +1136,40 @@ fwht_status_t keeloq_exact_gpu_dl_discovery_chunk_stable(
     (void)ctx; (void)rounds; (void)master_keys; (void)key_count;
     (void)input_differences; (void)difference_count; (void)use_codebook;
     (void)top_k; (void)out_top_entries;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t keeloq_exact_gpu_linear_pinned_correlations(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device) {
+#if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
+    return fwht_keeloq_gpu_linear_pinned_correlations(ctx,
+                                                        rounds,
+                                                        master_keys,
+                                                        key_count,
+                                                        input_mask,
+                                                        output_mask,
+                                                        out_values,
+                                                        out_rms,
+                                                        gpu_device);
+#else
+    (void)ctx;
+    (void)rounds;
+    (void)master_keys;
+    (void)key_count;
+    (void)input_mask;
+    (void)output_mask;
+    (void)out_values;
+    (void)out_rms;
+    (void)gpu_device;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif
 }
