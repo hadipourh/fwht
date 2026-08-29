@@ -1,4 +1,11 @@
 #include "fwht.h"
+
+// This benchmark has two independent halves: a host comparison against sboxU and
+// a LibFWHT-only CUDA characterization. Building with neither leaves nothing to
+// measure, so say so rather than emitting a wall of unused-function warnings.
+#if !defined(WITH_SBOXU) && !defined(USE_CUDA)
+#error "define WITH_SBOXU (host comparison) and/or USE_CUDA (GPU benchmark)"
+#endif
 // sboxU is needed only by host mode. GPU mode validates against LibFWHT's
 // own forced-CPU result, so a GPU-only build does not require sboxU.
 #ifdef WITH_SBOXU
@@ -95,10 +102,12 @@ static volatile int64_t g_result_sink = 0;
     std::exit(EXIT_FAILURE);
 }
 
+#ifdef WITH_SBOXU
 static double seconds_between(std::chrono::steady_clock::time_point start,
                               std::chrono::steady_clock::time_point end) {
     return std::chrono::duration<double>(end - start).count();
 }
+#endif  // WITH_SBOXU
 
 static TimingSummary summarize_samples(std::vector<double> values) {
     if (values.empty()) {
@@ -200,6 +209,7 @@ static void check_correctness(const Options& options, std::mt19937_64& rng) {
 }
 
 #endif  // WITH_SBOXU
+#ifdef WITH_SBOXU
 static unsigned int available_threads(void) {
 #ifdef _OPENMP
     const int threads = omp_get_max_threads();
@@ -208,11 +218,13 @@ static unsigned int available_threads(void) {
     return 1u;
 #endif
 }
+#endif  // WITH_SBOXU
 
 static bool openmp_available(void) {
     return fwht_has_openmp();
 }
 
+#ifdef WITH_SBOXU
 static const char* strategy_name(HostStrategy strategy) {
     switch (strategy) {
         case HostStrategy::Cpu:
@@ -225,7 +237,9 @@ static const char* strategy_name(HostStrategy strategy) {
             return "unknown";
     }
 }
+#endif  // WITH_SBOXU
 
+#ifdef WITH_SBOXU
 static HostStrategy select_host_strategy(const Options& options, size_t n) {
     if (options.host_strategy == HostStrategy::Cpu) {
         return HostStrategy::Cpu;
@@ -246,6 +260,7 @@ static HostStrategy select_host_strategy(const Options& options, size_t n) {
                ? HostStrategy::Cpu
                : HostStrategy::Openmp;
 }
+#endif  // WITH_SBOXU
 
 static size_t calibrate_iterations(double first_pilot_s,
                                    double second_pilot_s,
@@ -277,6 +292,7 @@ static double bytes_to_gib(uint64_t bytes) {
     return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
 }
 
+#ifdef WITH_SBOXU
 static void print_host_memory_estimate(size_t n, size_t batch_size) {
     const uint64_t sboxu_bytes = saturating_multiply(
         static_cast<uint64_t>(n),
@@ -289,6 +305,7 @@ static void print_host_memory_estimate(size_t n, size_t batch_size) {
                 bytes_to_gib(sboxu_bytes),
                 bytes_to_gib(libfwht_bytes));
 }
+#endif  // WITH_SBOXU
 
 #ifdef WITH_SBOXU
 static int64_t run_sboxu_batch(const cpp_S_box& sbox,
