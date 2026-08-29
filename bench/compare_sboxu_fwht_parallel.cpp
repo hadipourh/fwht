@@ -90,7 +90,12 @@ struct GpuResult {
     TimingSummary end_to_end;
 };
 
+#ifdef WITH_SBOXU
+// Keeps the host comparison's return values observable so neither library's
+// batch call can be optimized away. The GPU path validates its own output and
+// needs no sink.
 static volatile int64_t g_result_sink = 0;
+#endif
 
 [[noreturn]] static void die(const char* message) {
     std::fprintf(stderr, "%s\n", message);
@@ -278,6 +283,7 @@ static size_t calibrate_iterations(double first_pilot_s,
     return std::max<size_t>(1u, static_cast<size_t>(iterations));
 }
 
+#ifdef WITH_SBOXU
 static uint64_t saturating_multiply(uint64_t left, uint64_t right) {
     if (left == 0u || right == 0u) {
         return 0u;
@@ -292,7 +298,6 @@ static double bytes_to_gib(uint64_t bytes) {
     return static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0);
 }
 
-#ifdef WITH_SBOXU
 static void print_host_memory_estimate(size_t n, size_t batch_size) {
     const uint64_t sboxu_bytes = saturating_multiply(
         static_cast<uint64_t>(n),
