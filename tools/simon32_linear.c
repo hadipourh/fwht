@@ -752,11 +752,17 @@ static void print_pinned_linear_distribution(const double* values,
 
     format_abs_power_of_two(rms, rms_buf, sizeof(rms_buf));
     printf("\nStatistics over %zu keys:\n", count);
-    printf("  min  = %+.4e\n", vmin);
-    printf("  max  = %+.4e\n", vmax);
-    printf("  mean = %+.4e\n", vmean);
-    printf("  std  =  %.4e\n", vstd);
-    printf("  rms  =  %s\n",   rms_buf);
+    printf("  min          = %+.4e\n", vmin);
+    printf("  max          = %+.4e\n", vmax);
+    printf("  signed mean  = %+.4e\n", vmean);
+    printf("  std          =  %.4e\n", vstd);
+    printf("  rms          =  %s\n",   rms_buf);
+    if (rms > 0.0) {
+        printf("  mean^2/rms^2 =  %.4f\n", (vmean * vmean) / (rms * rms));
+    }
+    printf("  note: rms is the strength metric; the signed mean is E[c] and\n");
+    printf("        measures sign consistency across keys, not strength.\n");
+    printf("        Figures plot mean|c|, a third and different quantity.\n");
 
     if (vmax - vmin < 1e-300) {
         printf("  (all values identical, no histogram)\n");

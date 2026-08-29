@@ -162,6 +162,41 @@ Run the exact search on a machine with enough memory:
   --force
 ```
 
+## Separating Key Dependence From Tweak Dependence
+
+By default `--num-keys n` draws `n` uniformly random `(K, T)` pairs, and in
+U-shape mode it also draws a fresh `T2` for every sample. The reported RMS is
+therefore a spread over the key *and* both tweaks together.
+
+`--fixed-tweak` holds the tweaks at values you supply and redraws only `K`, so
+the spread isolates the master key. It requires `--num-keys` and `--key-T`
+(plus `--key-T2` in U-shape mode), and it rejects `--key-K`, since `K` is the
+quantity that has to vary.
+
+```bash
+./build/beanie_dl \
+  --rounds-r1 3 --rounds-r2 2 \
+  --input-difference 0x00000080 --output-mask 0x20000700 \
+  --num-keys 10000 --seed 0x20260824 \
+  --fixed-tweak \
+  --key-T  0x9750cc153926e8e2430795447f279c18 \
+  --key-T2 0x99344f7e18c0d9338d84be1bb6937d4d \
+  --backend gpu --csv-out fixed_tweak.csv
+```
+
+The random draws happen whether or not the tweaks are pinned, so a
+`--fixed-tweak` run and a plain run under the same `--seed` walk the identical
+`K` sequence. Running both and comparing the two distributions is the intended
+way to tell a key-dependent effect from a tweak-dependent one. Both tools print
+which quantities are held fixed in their run banner, and the per-key CSV records
+`key_K_hex`, `key_T_hex` and `key_T2_hex` for every sample.
+
+Note that BEANIE's tweakey schedule XORs `K` into the tweak state at every
+round, and all round keys are derived from the single 128-bit result, so
+randomizing `K` alone already randomizes the whole schedule. The flag exists to
+let an experiment fix the attacker-chosen tweaks rather than to correct a
+sampling defect.
+
 ## Sweep Backends
 
 `build/beanie_linear_sweep` and `build/beanie_dl_sweep` sweep every
