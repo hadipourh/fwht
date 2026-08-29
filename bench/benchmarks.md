@@ -111,7 +111,12 @@ The full-precision artifact is [fwht_cpu_openmp_server01_epyc7742_20260717_256th
 
 At 256 logical workers, OpenMP is counterproductive below $2^{18}$ because coordination and placement overhead dominate. It first wins at $2^{18}$, reaches a median $12.60\times$ paired throughput at $2^{26}$, and remains $9.58\times$ faster at $2^{29}$. The wider paired range at $2^{28}$ shows substantial run-to-run variability at the largest sizes.
 
-## 2026-07-17 - LibFWHT GPU Kernel and Transfer Characterization
+## 2026-07-17 - LibFWHT GPU Kernel and Transfer Characterization (SUPERSEDED)
+
+> **Superseded.** Kept for reference only; its artifact now carries an `_old` suffix.
+> The GPU model, driver, and CUDA toolkit of this run were not recorded, so it cannot
+> support the device-specific throughput rows reported in the paper. A fresh GPU
+> benchmark replaces it.
 
 **Description:** LibFWHT 2.0.1 exact `int32_t` timing from $2^{10}$ through $2^{30}` on GPU-server container `C.45169704`. This is a LibFWHT-only CUDA characterization, not a comparison against sboxU: upstream sboxU has no GPU backend. Every size is checked once against a forced LibFWHT CPU reference before timing. The retrieved CSV contains timing data and correctness results; its associated GPU model, driver, and CUDA toolkit inventory were not captured with this rerun.
 
@@ -129,10 +134,10 @@ make -C bench -f Makefile.sboxu \
   --max-exp 30 \
   --samples 20 \
   --min-sample-ms 100 \
-  --csv bench/libfwht_gpu_kernel_e2e_c45169704_20260717.csv
+  --csv bench/libfwht_gpu_kernel_e2e_c45169704_20260717_old.csv
 ```
 
-The full-precision artifact is [libfwht_gpu_kernel_e2e_c45169704_20260717.csv](libfwht_gpu_kernel_e2e_c45169704_20260717.csv) (SHA-256: `a0978bb28ff95e14d4837b17743210917a29ebe3ef6eb9645758ec39c376d928`). All CPU/GPU correctness checks passed.
+The full-precision artifact is [libfwht_gpu_kernel_e2e_c45169704_20260717_old.csv](libfwht_gpu_kernel_e2e_c45169704_20260717_old.csv) (SHA-256: `a0978bb28ff95e14d4837b17743210917a29ebe3ef6eb9645758ec39c376d928`). All CPU/GPU correctness checks passed.
 
 | n | Transforms/sample | Kernel median (us) | H2D median (us) | D2H median (us) | H2D + kernel + D2H median (us) | Check |
 | --: | --: | --: | --: | --: | --: | :-- |

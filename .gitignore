@@ -80,5 +80,7 @@ todosweeps.md
 
 # Local mix-basis research code, kept out of the published repository
 ciphers/simon/mixbasis/
+ciphers/beanie/mixbasis/
+ciphers/katan/mixbasis/
 ciphers/simon/dlsearch/
 

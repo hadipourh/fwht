@@ -13,7 +13,7 @@ from matplotlib.ticker import LogLocator, NullFormatter
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_CPU_OPENMP = ROOT / "bench" / "fwht_cpu_openmp_macos_m4_20260717.csv"
-DEFAULT_GPU = ROOT / "bench" / "libfwht_gpu_kernel_e2e_c45169704_20260717.csv"
+DEFAULT_GPU = ROOT / "bench" / "libfwht_gpu_kernel_e2e_c45169704_20260717_old.csv"
 DEFAULT_OUTPUT = ROOT / "draft" / "paper" / "figures" / "fwht_backend_latency_scaling.pdf"
 
 COLORS = {
