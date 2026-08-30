@@ -10,11 +10,15 @@ ifneq ($(NO_OPENMP),1)
 CFLAGS += -Xpreprocessor -fopenmp -isystem /opt/homebrew/opt/libomp/include
 LDFLAGS += -L/opt/homebrew/opt/libomp/lib -lomp
 endif
+# Find ../lib/libfwht.dylib at run time relative to the binary.
+LDFLAGS += -Wl,-rpath,@loader_path/../lib
 else ifeq ($(UNAME_S),Linux)
 ifneq ($(NO_OPENMP),1)
 CFLAGS += -fopenmp
 LDFLAGS += -fopenmp
 endif
+# Find ../lib/libfwht.so at run time relative to the binary, not via LD_LIBRARY_PATH.
+LDFLAGS += -Wl,-rpath,'$$ORIGIN/../lib'
 endif
 
 FFTW_CFLAGS := $(shell pkg-config --cflags fftw3 2>/dev/null)

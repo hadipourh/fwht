@@ -11,8 +11,11 @@ host runs.
 
 | folder | backends | machine | status |
 |---|---|---|---|
-| `m4_macos_20260717/` | CPU, OpenMP | Apple M4, 10 cores | current |
-| `epyc7742_linux_20260717/` | CPU, OpenMP | AMD EPYC 7742, 128 cores | current, but not the paper's x86 host |
+| `m4_macos_20260717/` | CPU, OpenMP | Apple M4, 10 cores | current, cited by the paper |
+| `m4_macos_20260830/` | CPU, OpenMP, Python comparisons | Apple M4, 10 cores | current; its CPU/OpenMP sweep is a second sample |
+| `epyc7742_linux_20260717/` | CPU, OpenMP | AMD EPYC 7742, 128 cores | superseded by `epyc7742_linux_20260830/` |
+| `epyc7742_linux_20260830/` | CPU, OpenMP, FFHT | AMD EPYC 7742, 256 workers | current, transcribed |
+| `epyc9554_linux_20260830/` | CPU (8-worker OpenMP, batched sboxU), GPU (sboxU kernel) | AMD EPYC 9554 + H200 | current; FFHT half superseded by 7742 |
 | `h200_epyc9554_20260829/` | GPU | NVIDIA H200 | current |
 | `rtxpro6000_epyc9534_20260830/` | GPU | RTX PRO 6000 Blackwell | current |
 | `gpu_unidentified_20260717/` | GPU | **device never recorded** | superseded |
@@ -29,7 +32,9 @@ Verified against the files themselves:
 |---|---|---|
 | OpenMP overtakes CPU at \(2^{18}\); 4.13x at \(2^{22}\); 2.01x at \(2^{30}\) | `m4_macos_20260717/` | backed |
 | 2.00x versus `sboxU` at \(2^{29}\) | `m4_macos_20260717/` | backed |
-| 2.7 to 4.2x versus `FFTW`, single thread | `benchmarks.md`, 2026-04-18 | backed |
+| 2.7 to 4.2x versus `FFTW`, single thread | `m4_macos_20260830/` | **contradicted: measured 2.47-3.26x** |
+| pyfwht versus `Hadamard.jl` and SymPy | `m4_macos_20260830/` | backed |
+| `FFHT` faster on single-thread x86 | `epyc7742_linux_20260830/` | backed, transcribed |
 | GPU kernel 17.709 ms and end-to-end 358.880 ms at \(2^{30}\) | `h200_epyc9554_20260829/` | backed |
 | CPU/OpenMP table, all 8 rows | `draft/report/`, no CSV | **artifact missing** |
 | former GPU rows, A30 and H100 | `draft/report/`, no CSV | replaced by the two GPU folders |
@@ -50,6 +55,8 @@ where the table claims 2.16x at \(2^{30}\) while the figure text says 2.01x.
 Both current GPU servers carry EPYC processors, so the x86 half could be
 measured there and kept beside an existing machine record.
 
-Two runs have no host recorded anywhere, the report included: the batched
-12-worker sboxU host sweep in `benchmarks.md`, and the superseded GPU run in
-`gpu_unidentified_20260717/`.
+The batched sboxU sweep was re-run on 2026-08-30 with its host and GPU
+recorded, so the only run left with no machine identity is the superseded GPU
+run in `gpu_unidentified_20260717/`. The new sboxU artifacts record
+`sboxu_commit = unknown`, but their sboxU revision was confirmed by hashing all
+68 C++ sources against the pinned `7066b825c979` checkout.
