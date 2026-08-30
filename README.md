@@ -150,7 +150,7 @@ Interpret GPU measurements by scope: end-to-end timings include transfers, while
 
 The vendored sboxU dependency is pinned to upstream revision `7066b825c979ceefa901e7be3b2afcc63f587bcf`. LibFWHT compares its native Boolean `cpp_walsh_transform` with forced `FWHT_BACKEND_CPU`, using the same $0 \mapsto +1$, $1 \mapsto -1$ convention and exact spectrum checks.
 
-The macOS scalar run uses 20 balanced paired samples per size, with 10 measurements in each library order and a 250 ms minimum sample target. It covers $2^{10}$ through $2^{29}$; the full data are in [bench/sboxu_macos_scalar_paired_20260717.csv](bench/sboxu_macos_scalar_paired_20260717.csv).
+The macOS scalar run uses 20 balanced paired samples per size, with 10 measurements in each library order and a 250 ms minimum sample target. It covers $2^{10}$ through $2^{29}$; the full data are in [bench/m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv](bench/m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv).
 
 | n | sboxU median (us/transform) | LibFWHT median (us/transform) | Paired throughput |
 | --: | --: | --: | --: |

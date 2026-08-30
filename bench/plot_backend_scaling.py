@@ -12,8 +12,8 @@ from matplotlib.ticker import LogLocator, NullFormatter
 
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_CPU_OPENMP = ROOT / "bench" / "fwht_cpu_openmp_macos_m4_20260717.csv"
-DEFAULT_GPU = ROOT / "bench" / "libfwht_gpu_kernel_e2e_c45169704_20260717_old.csv"
+DEFAULT_CPU_OPENMP = ROOT / "bench" / "m4_macos_20260717" / "fwht_cpu_openmp_macos_m4_20260717.csv"
+DEFAULT_GPU = ROOT / "bench" / "h200_epyc9554_20260829" / "gpu_h200.csv"
 DEFAULT_OUTPUT = ROOT / "draft" / "paper" / "figures" / "fwht_backend_latency_scaling.pdf"
 
 COLORS = {
@@ -117,7 +117,7 @@ def main() -> None:
         markersize=4.8,
         markerfacecolor="white",
         markeredgewidth=1.3,
-        label="GPU kernel (GPU server)",
+        label="GPU kernel (NVIDIA H200)",
         zorder=4,
     )
     if has_end_to_end:
@@ -131,7 +131,7 @@ def main() -> None:
             markersize=4.8,
             markerfacecolor="white",
             markeredgewidth=1.3,
-            label="GPU H2D + kernel + D2H (GPU server)",
+            label="GPU H2D + kernel + D2H (NVIDIA H200)",
             zorder=4,
         )
 
@@ -164,9 +164,9 @@ def main() -> None:
         handle.set_linewidth(2.0)
 
     gpu_scope = (
-        "GPU: kernel and H2D + kernel + D2H, GPU server"
+        "GPU: kernel and H2D + kernel + D2H, NVIDIA H200"
         if has_end_to_end
-        else "GPU: device-resident kernel, GPU server"
+        else "GPU: device-resident kernel, NVIDIA H200"
     )
     axis.text(
         0.985,

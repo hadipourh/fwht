@@ -25,10 +25,10 @@ make thread-bench -j4
   --min-sample-ms 100 \
   --check-max-exp 20 \
   --check-trials 2 \
-  --csv bench/fwht_cpu_openmp_macos_m4_20260717.csv
+  --csv bench/m4_macos_20260717/fwht_cpu_openmp_macos_m4_20260717.csv
 ```
 
-The full-precision artifact is [fwht_cpu_openmp_macos_m4_20260717.csv](fwht_cpu_openmp_macos_m4_20260717.csv) (SHA-256: `59da33d9bf1ad1542aa2197c536bb0af954b9466a88bab2914055fe63daff745`). A paired throughput above $1$ means OpenMP is faster; below $1$ means its thread overhead is larger than its benefit.
+The full-precision artifact is [fwht_cpu_openmp_macos_m4_20260717.csv](m4_macos_20260717/fwht_cpu_openmp_macos_m4_20260717.csv) (SHA-256: `59da33d9bf1ad1542aa2197c536bb0af954b9466a88bab2914055fe63daff745`). A paired throughput above $1$ means OpenMP is faster; below $1$ means its thread overhead is larger than its benefit.
 
 | n | CPU median (us/transform) | OpenMP median (us/transform) | OpenMP / CPU paired throughput | Check |
 | --: | --: | --: | --: | :-- |
@@ -81,10 +81,10 @@ make NO_CUDA=1 thread-bench -j8
   --min-sample-ms 100 \
   --check-max-exp 20 \
   --check-trials 2 \
-  --csv bench/fwht_cpu_openmp_server01_epyc7742_20260717_256threads.csv
+  --csv bench/epyc7742_linux_20260717/fwht_cpu_openmp_server01_epyc7742_20260717_256threads.csv
 ```
 
-The full-precision artifact is [fwht_cpu_openmp_server01_epyc7742_20260717_256threads.csv](fwht_cpu_openmp_server01_epyc7742_20260717_256threads.csv) (SHA-256: `0d258d3ca90b6660b93c804bad6455b25f9c087f3e04bc95a29168a73fc2cf24`). A paired throughput above $1$ means OpenMP is faster; below $1$ means its thread overhead is larger than its benefit.
+The full-precision artifact is [fwht_cpu_openmp_server01_epyc7742_20260717_256threads.csv](epyc7742_linux_20260717/fwht_cpu_openmp_server01_epyc7742_20260717_256threads.csv) (SHA-256: `0d258d3ca90b6660b93c804bad6455b25f9c087f3e04bc95a29168a73fc2cf24`). A paired throughput above $1$ means OpenMP is faster; below $1$ means its thread overhead is larger than its benefit.
 
 | n | CPU median (us/transform) | OpenMP median (us/transform) | OpenMP / CPU paired throughput | Check |
 | --: | --: | --: | --: | :-- |
@@ -111,59 +111,141 @@ The full-precision artifact is [fwht_cpu_openmp_server01_epyc7742_20260717_256th
 
 At 256 logical workers, OpenMP is counterproductive below $2^{18}$ because coordination and placement overhead dominate. It first wins at $2^{18}$, reaches a median $12.60\times$ paired throughput at $2^{26}$, and remains $9.58\times$ faster at $2^{29}$. The wider paired range at $2^{28}$ shows substantial run-to-run variability at the largest sizes.
 
-## 2026-07-17 - LibFWHT GPU Kernel and Transfer Characterization (SUPERSEDED)
+## Undated — CPU and OpenMP campaign behind the paper's table (no artifact)
 
-> **Superseded.** Kept for reference only; its artifact now carries an `_old` suffix.
-> The GPU model, driver, and CUDA toolkit of this run were not recorded, so it cannot
-> support the device-specific throughput rows reported in the paper. A fresh GPU
-> benchmark replaces it.
+> **No artifact.** This entry documents a campaign whose raw CSVs were never
+> archived. It is recorded here because the paper's CPU/OpenMP table is
+> transcribed from it, so its provenance would otherwise be untraceable.
 
-**Description:** LibFWHT 2.0.1 exact `int32_t` timing from $2^{10}$ through $2^{30}` on GPU-server container `C.45169704`. This is a LibFWHT-only CUDA characterization, not a comparison against sboxU: upstream sboxU has no GPU backend. Every size is checked once against a forced LibFWHT CPU reference before timing. The retrieved CSV contains timing data and correctness results; its associated GPU model, driver, and CUDA toolkit inventory were not captured with this rerun.
+**Description:** An earlier CPU versus OpenMP campaign on two hosts, reported as
+means over 10 repetitions. The results survive only in
+`draft/report/report_evaluation.tex`, whose backend-snapshot table carries
+exactly the eight values the paper reports, and in that report's abstract.
 
-**Method:** Each size uses two persistent GPU allocations. The kernel-only path copies a seed input to an already allocated device buffer outside the recorded metric, then records the device-transform CUDA kernel time. The end-to-end path uses a persistent GPU context and records CUDA events spanning H2D copy, kernel execution, and D2H copy. Host-side input preparation, allocation, validation, and timing setup are excluded from both paths. The harness alternates the kernel-only and transfer-inclusive sample order, calibrates the transforms per sample using the faster path to target at least 100 ms, and reports the median of 20 independent samples. At $2^{30}$, each sample contains one transform.
+**System configuration:** Apple M4 running macOS, and an AMD EPYC 9254 running
+Linux, spanning the ARM NEON and x86-64 AVX2 paths. Core counts, memory, and
+compiler versions were not recorded for this campaign. Note that the EPYC 9254
+is a different machine from the EPYC 7742 of the 2026-07-17 run above, and that
+the Apple M4 figures below come from a different campaign than the 2026-07-17
+Apple M4 sweep, which is why the two sets of numbers differ.
+
+| Platform | Backend | Size | Mean (ms) |
+| :-- | :-- | --: | --: |
+| Apple M4 | CPU | $2^{24}$ | 27.4 |
+| Apple M4 | OpenMP | $2^{24}$ | 15.3 |
+| Apple M4 | CPU | $2^{30}$ | 2417.8 |
+| Apple M4 | OpenMP | $2^{30}$ | 1119.7 |
+| AMD EPYC 9254 | CPU | $2^{24}$ | 56.1 |
+| AMD EPYC 9254 | OpenMP | $2^{24}$ | 29.5 |
+| AMD EPYC 9254 | CPU | $2^{30}$ | 7286.1 |
+| AMD EPYC 9254 | OpenMP | $2^{30}$ | 2235.8 |
+
+The same campaign produced the A30 and H100 int32 rows and the RTX 4090 fp16
+DLPack rows that the report keeps in its appendix. Those also have no archived
+CSV and no recorded driver or toolkit version, which is why the paper's GPU
+table now uses the 2026-08-29 and 2026-08-30 runs instead.
+
+Re-measuring both hosts with the 20-sample paired sweep used elsewhere in this
+log would give the table an artifact and align it with the latency figure.
+
+
+## 2026-08-29 — LibFWHT GPU Kernel and Transfer Characterization (NVIDIA H200)
+
+**Description:** LibFWHT exact `int32_t` timing from $2^{10}$ through $2^{30}$ on an NVIDIA H200. This is a LibFWHT-only CUDA characterization, not a comparison against sboxU: upstream sboxU has no GPU backend. Every row of the CSV carries its own device identity, so the hardware behind each number is recorded in the data itself.
+
+**System configuration:**
+- GPU: NVIDIA H200, 143771 MiB, compute capability 9.0.
+- NVIDIA driver: 595.91.07. CUDA toolkit: 12.6, `nvcc` V12.6.68.
+- Host: 2 x AMD EPYC 9554 64-Core, 128 cores, 2267 GiB system memory.
+
+**Method:** Each size uses persistent GPU allocations. The kernel-only path copies a seed input to an already allocated device buffer outside the recorded metric, then records the device-transform CUDA kernel time. The end-to-end path uses a persistent GPU context and records CUDA events spanning H2D copy, kernel execution, and D2H copy. Host-side input preparation, allocation, validation, and timing setup are excluded from both paths. Every size is checked against a forced LibFWHT CPU reference before timing. The harness reports the median of 20 independent samples. At $2^{30}$, each sample contains one transform.
 
 ```bash
-make -j"$(nproc)" lib
-make -C bench -f Makefile.sboxu \
-  SBOXU_COMMIT="7066b825c979ceefa901e7be3b2afcc63f587bcf" \
-  -j"$(nproc)"
-
-./build/compare_sboxu_fwht_parallel \
-  --mode gpu \
-  --min-exp 10 \
-  --max-exp 30 \
-  --samples 20 \
-  --min-sample-ms 100 \
-  --csv bench/libfwht_gpu_kernel_e2e_c45169704_20260717_old.csv
+make CXX=/usr/bin/g++ static
+make -C bench -f Makefile.gpu CXX=/usr/bin/g++
+./build/fwht_gpu_bench \
+  --mode gpu --min-exp 10 --max-exp 30 \
+  --samples 20 --min-sample-ms 100 \
+  --csv bench/h200_epyc9554_20260829/gpu_h200.csv
 ```
 
-The full-precision artifact is [libfwht_gpu_kernel_e2e_c45169704_20260717_old.csv](libfwht_gpu_kernel_e2e_c45169704_20260717_old.csv) (SHA-256: `a0978bb28ff95e14d4837b17743210917a29ebe3ef6eb9645758ec39c376d928`). All CPU/GPU correctness checks passed.
+The full-precision artifact is [h200_epyc9554_20260829/gpu_h200.csv](h200_epyc9554_20260829/gpu_h200.csv). All 21 sizes passed the CPU-reference check.
 
-| n | Transforms/sample | Kernel median (us) | H2D median (us) | D2H median (us) | H2D + kernel + D2H median (us) | Check |
+| n | transforms/sample | kernel (us/transform) | H2D (us) | D2H (us) | end-to-end (us) | check |
 | --: | --: | --: | --: | --: | --: | :-- |
-| $2^{10}$ | 26,940 | 5.446 | 2.777 | 6.870 | 13.490 | PASS |
-| $2^{11}$ | 4,043 | 20.338 | 2.730 | 7.052 | 26.591 | PASS |
-| $2^{12}$ | 4,757 | 21.953 | 2.484 | 7.823 | 29.191 | PASS |
-| $2^{13}$ | 4,390 | 23.196 | 2.913 | 9.531 | 32.954 | PASS |
-| $2^{14}$ | 4,377 | 23.582 | 5.945 | 13.429 | 40.248 | PASS |
-| $2^{15}$ | 4,075 | 25.410 | 9.970 | 21.521 | 53.509 | PASS |
-| $2^{16}$ | 4,033 | 24.249 | 13.030 | 41.962 | 78.504 | PASS |
-| $2^{17}$ | 3,609 | 26.966 | 24.486 | 56.859 | 105.671 | PASS |
-| $2^{18}$ | 3,504 | 29.308 | 46.039 | 76.157 | 148.161 | PASS |
-| $2^{19}$ | 2,288 | 44.338 | 72.075 | 113.864 | 226.549 | PASS |
-| $2^{20}$ | 1,592 | 63.008 | 124.841 | 191.868 | 377.362 | PASS |
-| $2^{21}$ | 920 | 110.228 | 249.440 | 356.397 | 712.892 | PASS |
-| $2^{22}$ | 505 | 200.546 | 619.926 | 709.278 | 1,530.530 | PASS |
-| $2^{23}$ | 256 | 389.329 | 1,253.720 | 1,279.703 | 2,917.683 | PASS |
-| $2^{24}$ | 129 | 785.048 | 2,385.742 | 2,426.313 | 5,587.462 | PASS |
-| $2^{25}$ | 50 | 2,026.857 | 5,207.003 | 4,658.987 | 13,156.669 | PASS |
-| $2^{26}$ | 11 | 9,323.809 | 10,773.767 | 9,323.809 | 29,248.014 | PASS |
-| $2^{27}$ | 6 | 19,480.016 | 21,221.173 | 17,502.355 | 58,264.715 | PASS |
-| $2^{28}$ | 3 | 40,475.893 | 42,470.037 | 34,774.923 | 117,805.873 | PASS |
-| $2^{29}$ | 2 | 83,937.254 | 84,210.186 | 69,389.503 | 238,719.730 | PASS |
-| $2^{30}$ | 1 | 173,866.653 | 167,356.964 | 143,545.792 | 485,946.587 | PASS |
+| $2^{10}$ | 16362 | 6.498 | 4.598 | 12.507 | 23.364 | PASS |
+| $2^{11}$ | 11532 | 8.947 | 4.780 | 15.173 | 28.859 | PASS |
+| $2^{12}$ | 7912 | 12.759 | 5.231 | 14.958 | 32.879 | PASS |
+| $2^{13}$ | 6976 | 14.914 | 6.285 | 15.815 | 36.644 | PASS |
+| $2^{14}$ | 6809 | 14.868 | 9.995 | 16.992 | 41.960 | PASS |
+| $2^{15}$ | 6579 | 15.181 | 12.993 | 25.696 | 58.677 | PASS |
+| $2^{16}$ | 5703 | 17.300 | 20.684 | 35.942 | 77.408 | PASS |
+| $2^{17}$ | 5531 | 18.689 | 34.596 | 56.438 | 112.603 | PASS |
+| $2^{18}$ | 5200 | 19.259 | 62.328 | 81.116 | 165.801 | PASS |
+| $2^{19}$ | 4402 | 22.772 | 101.935 | 114.924 | 242.076 | PASS |
+| $2^{20}$ | 3725 | 26.910 | 180.960 | 251.877 | 461.926 | PASS |
+| $2^{21}$ | 2653 | 35.836 | 338.794 | 364.982 | 742.021 | PASS |
+| $2^{22}$ | 1561 | 63.039 | 681.763 | 701.029 | 1,448.646 | PASS |
+| $2^{23}$ | 941 | 107.243 | 1,409.300 | 1,351.413 | 2,869.426 | PASS |
+| $2^{24}$ | 412 | 242.043 | 2,784.961 | 2,650.111 | 5,679.399 | PASS |
+| $2^{25}$ | 186 | 533.097 | 5,537.828 | 5,253.150 | 11,326.554 | PASS |
+| $2^{26}$ | 99 | 1,014.116 | 11,048.481 | 10,425.353 | 22,488.609 | PASS |
+| $2^{27}$ | 51 | 1,994.597 | 22,062.926 | 20,712.649 | 44,756.636 | PASS |
+| $2^{28}$ | 23 | 4,524.207 | 44,024.031 | 41,345.453 | 89,889.514 | PASS |
+| $2^{29}$ | 12 | 8,878.437 | 87,987.885 | 82,678.533 | 179,531.341 | PASS |
+| $2^{30}$ | 6 | 17,709.477 | 175,919.987 | 165,259.599 | 358,880.002 | PASS |
 
-Kernel latency rises from 5.446 us at $2^{10}$ to 173.867 ms at $2^{30}$. At $2^{30}$, the transfer-inclusive CUDA-event path is 485.947 ms: H2D and D2H together contribute 310.903 ms, or about 64\% of that total. The kernel and transfer-inclusive paths answer different deployment questions and neither is a speedup against sboxU.
+Kernel latency rises from 6.498 us at $2^{10}$ to 17.709 ms at $2^{30}$, and stays below 1 ms through $2^{25}$. At $2^{30}$ the transfer-inclusive CUDA-event path is 358.880 ms, of which H2D and D2H together contribute 341.180 ms, about 95% of the total. Device-resident kernel throughput saturates near 1.82 TOps/s under the $nN$ convention. The kernel and transfer-inclusive paths answer different deployment questions, and neither is a speedup against sboxU.
+
+
+## 2026-08-30 — LibFWHT GPU Kernel and Transfer Characterization (RTX PRO 6000 Blackwell)
+
+**Description:** The same LibFWHT-only CUDA characterization on an NVIDIA RTX PRO 6000 Blackwell Workstation Edition, run to compare a GDDR7 workstation card against the H200's HBM3e.
+
+**System configuration:**
+- GPU: NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 97887 MiB, compute capability 12.0.
+- NVIDIA driver: 590.44.01. CUDA toolkit: 12.8, `nvcc` V12.8.93.
+- Host: 2 x AMD EPYC 9534 64-Core, 128 cores, 1511 GiB system memory.
+- Compute capability 12.0 is Blackwell; the root `Makefile` finds `compute_120` under CUDA 12.8 and compiles natively for `sm_120` rather than reaching the device through PTX just-in-time compilation.
+
+**Method:** Each size uses persistent GPU allocations. The kernel-only path copies a seed input to an already allocated device buffer outside the recorded metric, then records the device-transform CUDA kernel time. The end-to-end path uses a persistent GPU context and records CUDA events spanning H2D copy, kernel execution, and D2H copy. Host-side input preparation, allocation, validation, and timing setup are excluded from both paths. Every size is checked against a forced LibFWHT CPU reference before timing. The harness reports the median of 20 independent samples. At $2^{30}$, each sample contains one transform.
+
+```bash
+make static
+make -C bench -f Makefile.gpu
+./build/fwht_gpu_bench \
+  --mode gpu --min-exp 10 --max-exp 30 \
+  --samples 20 --min-sample-ms 100 \
+  --csv bench/rtxpro6000_epyc9534_20260830/gpu_rtxpro6000.csv
+```
+
+The full-precision artifact is [rtxpro6000_epyc9534_20260830/gpu_rtxpro6000.csv](rtxpro6000_epyc9534_20260830/gpu_rtxpro6000.csv). All 21 sizes passed the CPU-reference check.
+
+| n | transforms/sample | kernel (us/transform) | H2D (us) | D2H (us) | end-to-end (us) | check |
+| --: | --: | --: | --: | --: | --: | :-- |
+| $2^{10}$ | 23675 | 5.013 | 2.685 | 6.957 | 13.443 | PASS |
+| $2^{11}$ | 14603 | 6.374 | 3.097 | 7.587 | 16.379 | PASS |
+| $2^{12}$ | 9797 | 9.014 | 2.127 | 12.744 | 25.249 | PASS |
+| $2^{13}$ | 9138 | 11.066 | 3.168 | 14.659 | 29.126 | PASS |
+| $2^{14}$ | 9138 | 11.115 | 5.950 | 16.427 | 32.925 | PASS |
+| $2^{15}$ | 9705 | 10.692 | 9.704 | 19.749 | 41.232 | PASS |
+| $2^{16}$ | 7388 | 13.009 | 17.023 | 28.803 | 59.531 | PASS |
+| $2^{17}$ | 7852 | 12.590 | 31.099 | 50.586 | 100.734 | PASS |
+| $2^{18}$ | 6080 | 16.080 | 59.248 | 76.134 | 149.479 | PASS |
+| $2^{19}$ | 5611 | 18.093 | 97.788 | 109.016 | 222.643 | PASS |
+| $2^{20}$ | 3835 | 26.314 | 174.318 | 213.281 | 411.628 | PASS |
+| $2^{21}$ | 3435 | 29.136 | 328.450 | 426.041 | 782.678 | PASS |
+| $2^{22}$ | 2035 | 49.008 | 699.294 | 865.498 | 1,619.019 | PASS |
+| $2^{23}$ | 1320 | 78.530 | 1,367.318 | 1,677.550 | 3,125.479 | PASS |
+| $2^{24}$ | 661 | 147.534 | 2,693.995 | 3,310.560 | 6,152.504 | PASS |
+| $2^{25}$ | 188 | 513.584 | 5,358.596 | 6,573.861 | 12,688.721 | PASS |
+| $2^{26}$ | 47 | 2,147.693 | 10,691.129 | 12,730.930 | 25,559.209 | PASS |
+| $2^{27}$ | 23 | 4,390.784 | 21,308.986 | 25,056.699 | 50,738.422 | PASS |
+| $2^{28}$ | 10 | 10,275.018 | 43,583.175 | 50,494.926 | 104,340.880 | PASS |
+| $2^{29}$ | 5 | 20,599.524 | 84,378.361 | 98,722.630 | 204,084.623 | PASS |
+| $2^{30}$ | 3 | 41,327.093 | 171,973.729 | 200,132.530 | 413,464.555 | PASS |
+
+Kernel throughput peaks at 2729 GOps/s at $2^{24}$, then falls to roughly 780 GOps/s once the working set no longer fits in cache. The two cards swap places at $2^{26}$: below that size this card is faster, by as much as 1.6x at $2^{24}$; above it the H200 leads by a ratio settling near 2.3x, which is the memory-bandwidth gap between HBM3e and GDDR7. A per-size comparison is tabulated in [h200_epyc9554_20260829/README.md](h200_epyc9554_20260829/README.md).
 
 
 ## 2025-11-30 — SymPy FWHT vs pyfwht (CPU)
@@ -344,9 +426,14 @@ DYLD_LIBRARY_PATH=/opt/homebrew/opt/libomp/lib:$(pwd)/lib ./bench/compare_fftw_f
 - FFTW planning overhead remains small in absolute terms even at the large end, but it is still reported separately because libfwht does not rely on a comparable heavy planning phase.
 
 
-## Current upstream sboxU Host and GPU Characterization
+## Current upstream sboxU Host Characterization
 
 The active vendor checkout is upstream `main` at `7066b825c979ceefa901e7be3b2afcc63f587bcf`. The fair comparison is `cpp_walsh_transform` on one Boolean `cpp_S_box` versus LibFWHT's `FWHT_BACKEND_CPU` path with the same $0 \mapsto +1$, $1 \mapsto -1$ convention. `bench/compare_sboxu_fwht.cpp` verifies exact spectrum equality before timing, records the sboxU commit in the CSV, and intentionally rejects thread counts other than one because upstream's parallel API aggregates a different vectorial S-box workload.
+
+**System configuration (scalar run):**
+- macOS, Apple M4 (arm64), 10 cores; the same laptop as the 2026-07-17 CPU versus OpenMP run.
+- Single-threaded on both sides. The artifact is [m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv](m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv).
+- The host was not written into this section when the run was logged. It is recorded here from the artifact filename, the matching 2026-07-17 date, and the fact that the scalar run shares its machine with the Apple M4 sweep of the same day.
 
 ```bash
 make -C bench sboxu
@@ -359,15 +446,15 @@ make -C bench sboxu
   --min-sample-ms 250 \
   --check-max-exp 13 \
   --check-trials 6 \
-  --csv bench/sboxu_macos_scalar_paired_20260717.csv
-python3 bench/plot_bench.py --csv bench/sboxu_macos_scalar_paired_20260717.csv
+  --csv bench/m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv
+python3 bench/plot_bench.py --csv bench/m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv
 ```
 
 ### Current macOS Single-Core Results
 
 The 2026-07-17 macOS run covers $2^{10}$ through $2^{29}$ with current upstream sboxU `7066b825c979`. It is a strict one-thread comparison: sboxU runs one native `cpp_walsh_transform` per measurement and LibFWHT is forced to `FWHT_BACKEND_CPU`; neither side uses OpenMP. Exact equality of the unnormalized integer spectra was checked through $2^{13}$ with six randomized trials per size before timing.
 
-For each size, 20 samples were collected, balanced as 10 sboxU-first and 10 LibFWHT-first paired measurements. Samples are calibrated to a 250 ms minimum target. Times are per-transform medians, and the throughput range is the observed range of the paired ratios. The full reproducibility artifact is [sboxu_macos_scalar_paired_20260717.csv](sboxu_macos_scalar_paired_20260717.csv).
+For each size, 20 samples were collected, balanced as 10 sboxU-first and 10 LibFWHT-first paired measurements. Samples are calibrated to a 250 ms minimum target. Times are per-transform medians, and the throughput range is the observed range of the paired ratios. The full reproducibility artifact is [sboxu_macos_scalar_paired_20260717.csv](m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv).
 
 | n | Samples | sboxU median (us/transform) | LibFWHT CPU median (us/transform) | LibFWHT / sboxU paired throughput | Check |
 | --: | --: | --: | --: | --: | :-- |
@@ -392,9 +479,9 @@ For each size, 20 samples were collected, balanced as 10 sboxU-first and 10 LibF
 | $2^{28}$ | 20 | 2148276.728 | 1334467.479 | 1.61x [1.56, 1.75] | PASS |
 | $2^{29}$ | 20 | 5675186.562 | 2823740.146 | 2.00x [1.82, 2.11] | PASS |
 
-Current upstream sboxU has no GPU backend. The completed GPU-server sweep below therefore combines a fair host-throughput comparison with a separate LibFWHT device-kernel measurement; the GPU column is not a speedup against sboxU.
+Current upstream sboxU has no GPU backend, so the batched host sweep below compares host throughput only. Its host is not recorded: it used 12 workers on the GPU server, not the 10-core laptop of the scalar run above, and that machine's CPU was never captured. This run also recorded LibFWHT device-kernel timings, but on a GPU whose model, driver, and CUDA toolkit were never captured; those columns have been removed rather than left unattributable. The identified GPU characterizations are the 2026-08-29 and 2026-08-30 runs above.
 
-**Configuration:** current upstream sboxU `7066b825c979ceefa901e7be3b2afcc63f587bcf`; same Boolean truth table and unnormalized $0 \mapsto +1$, $1 \mapsto -1$ convention; exact coefficient equality checked before timing. LibFWHT used its serial CPU path at $2^{10}$ through $2^{12}$. At $2^{13}$ through $2^{27}$, both implementations processed the same batch of 12 independent Boolean WHTs across 12 host workers. GPU values are LibFWHT kernel-only timings with input-reset transfer time excluded.
+**Configuration:** current upstream sboxU `7066b825c979ceefa901e7be3b2afcc63f587bcf`; same Boolean truth table and unnormalized $0 \mapsto +1$, $1 \mapsto -1$ convention; exact coefficient equality checked before timing. LibFWHT used its serial CPU path at $2^{10}$ through $2^{12}$. At $2^{13}$ through $2^{27}$, both implementations processed the same batch of 12 independent Boolean WHTs across 12 host workers.
 
 ```bash
 make -C bench sboxu CXX=g++
@@ -416,25 +503,25 @@ python3 bench/summarize_sboxu_parallel.py \
   --output build/sboxu_parallel_table.md
 ```
 
-| n | Host strategy | Workers | Batch | sboxU (us/transform) | LibFWHT host (us/transform) | LibFWHT / sboxU throughput | LibFWHT GPU kernel (us/transform) | GPU / LibFWHT-host throughput | Check |
-| --: | :-- | --: | --: | --: | --: | --: | --: | --: | :-- |
-| $2^{10}$ | cpu | 1 | 1 | 3.245 | 3.856 | 0.84x | 6.620 | 0.58x | PASS |
-| $2^{11}$ | cpu | 1 | 1 | 6.965 | 7.426 | 0.94x | 32.432 | 0.23x | PASS |
-| $2^{12}$ | cpu | 1 | 1 | 15.465 | 15.894 | 0.97x | 35.437 | 0.45x | PASS |
-| $2^{13}$ | openmp-batch | 12 | 12 | 3.142 | 2.743 | 1.15x | 38.020 | 0.07x | PASS |
-| $2^{14}$ | openmp-batch | 12 | 12 | 6.232 | 5.391 | 1.16x | 41.945 | 0.13x | PASS |
-| $2^{15}$ | openmp-batch | 12 | 12 | 12.772 | 10.416 | 1.23x | 44.385 | 0.23x | PASS |
-| $2^{16}$ | openmp-batch | 12 | 12 | 26.980 | 30.409 | 0.89x | 47.858 | 0.64x | PASS |
-| $2^{17}$ | openmp-batch | 12 | 12 | 57.660 | 69.650 | 0.83x | 51.584 | 1.35x | PASS |
-| $2^{18}$ | openmp-batch | 12 | 12 | 122.395 | 142.920 | 0.86x | 56.386 | 2.53x | PASS |
-| $2^{19}$ | openmp-batch | 12 | 12 | 271.702 | 290.760 | 0.93x | 67.754 | 4.29x | PASS |
-| $2^{20}$ | openmp-batch | 12 | 12 | 1745.590 | 594.122 | 2.94x | 96.693 | 6.14x | PASS |
-| $2^{21}$ | openmp-batch | 12 | 12 | 4807.740 | 2155.030 | 2.23x | 147.388 | 14.62x | PASS |
-| $2^{22}$ | openmp-batch | 12 | 12 | 12334.300 | 6118.410 | 2.02x | 247.619 | 24.71x | PASS |
-| $2^{23}$ | openmp-batch | 12 | 12 | 28333.400 | 15035.000 | 1.88x | 585.713 | 25.67x | PASS |
-| $2^{24}$ | openmp-batch | 12 | 12 | 59609.400 | 33332.400 | 1.79x | 1393.690 | 23.92x | PASS |
-| $2^{25}$ | openmp-batch | 12 | 12 | 122249.000 | 69081.400 | 1.77x | 2803.480 | 24.64x | PASS |
-| $2^{26}$ | openmp-batch | 12 | 12 | 284625.000 | 141645.000 | 2.01x | 5725.570 | 24.74x | PASS |
+| n | Host strategy | Workers | Batch | sboxU (us/transform) | LibFWHT host (us/transform) | LibFWHT / sboxU throughput | Check |
+| --: | :-- | --: | --: | --: | --: | --: | :-- |
+| $2^{10}$ | cpu | 1 | 1 | 3.245 | 3.856 | 0.84x | PASS |
+| $2^{11}$ | cpu | 1 | 1 | 6.965 | 7.426 | 0.94x | PASS |
+| $2^{12}$ | cpu | 1 | 1 | 15.465 | 15.894 | 0.97x | PASS |
+| $2^{13}$ | openmp-batch | 12 | 12 | 3.142 | 2.743 | 1.15x | PASS |
+| $2^{14}$ | openmp-batch | 12 | 12 | 6.232 | 5.391 | 1.16x | PASS |
+| $2^{15}$ | openmp-batch | 12 | 12 | 12.772 | 10.416 | 1.23x | PASS |
+| $2^{16}$ | openmp-batch | 12 | 12 | 26.980 | 30.409 | 0.89x | PASS |
+| $2^{17}$ | openmp-batch | 12 | 12 | 57.660 | 69.650 | 0.83x | PASS |
+| $2^{18}$ | openmp-batch | 12 | 12 | 122.395 | 142.920 | 0.86x | PASS |
+| $2^{19}$ | openmp-batch | 12 | 12 | 271.702 | 290.760 | 0.93x | PASS |
+| $2^{20}$ | openmp-batch | 12 | 12 | 1745.590 | 594.122 | 2.94x | PASS |
+| $2^{21}$ | openmp-batch | 12 | 12 | 4807.740 | 2155.030 | 2.23x | PASS |
+| $2^{22}$ | openmp-batch | 12 | 12 | 12334.300 | 6118.410 | 2.02x | PASS |
+| $2^{23}$ | openmp-batch | 12 | 12 | 28333.400 | 15035.000 | 1.88x | PASS |
+| $2^{24}$ | openmp-batch | 12 | 12 | 59609.400 | 33332.400 | 1.79x | PASS |
+| $2^{25}$ | openmp-batch | 12 | 12 | 122249.000 | 69081.400 | 1.77x | PASS |
+| $2^{26}$ | openmp-batch | 12 | 12 | 284625.000 | 141645.000 | 2.01x | PASS |
 
 ## 2025-12-02 — libfwht AVX2 vs FFHT (single-threaded x86_64 CPU)
 **Description:** Direct performance comparison between libfwht's AVX2 intrinsics implementation and FFHT (Fast Fast Hadamard Transform), a highly optimized x86-only library using hand-written inline assembly. FFHT operates on `float` arrays while libfwht uses `int32_t`, but both compute the unnormalized Walsh-Hadamard transform. This benchmark measures single-threaded CPU performance across power-of-2 sizes from 2⁸ to 2²⁵.
