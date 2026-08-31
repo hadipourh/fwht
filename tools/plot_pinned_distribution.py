@@ -292,7 +292,12 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
             concentrated = (data_hi - data_lo) < 1.0
             want_min = min(data_lo - 0.4, ref_log - 1.2)
             want_max = max(data_hi + 0.4, ref_log + 1.2)
-            if concentrated:
+            if range_mode == "full":
+                # Keep the reference on the axis however far it sits from the
+                # data. Without this a distinguisher far above random loses the
+                # very curve it is meant to be compared against.
+                log2_min, log2_max = want_min, want_max
+            elif concentrated:
                 log2_min, log2_max = want_min, want_max
             else:
                 log2_min = max(want_min, data_lo - EMPTY_BUDGET)
@@ -554,7 +559,7 @@ def main():
                         help="Number of histogram bins (default: 45).")
     parser.add_argument("--x-scale", choices=("log", "linear"), default="log",
                         help="X-axis scale (default: log).")
-    parser.add_argument("--range-mode", choices=("reference", "data"),
+    parser.add_argument("--range-mode", choices=("reference", "data", "full"),
                         default="reference",
                         help="Horizontal range: include the random-permutation "
                              "reference (default), or focus on the measured "
