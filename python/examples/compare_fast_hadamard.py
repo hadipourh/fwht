@@ -4,7 +4,7 @@ Compare Dao-AILab/fast-hadamard-transform vs libfwht - Fair GPU Benchmark.
 This benchmark performs FAIR, APPLES-TO-APPLES comparisons:
 
 1. **GPU-resident testing**: Both libraries use PyTorch tensors (no H2D/D2H transfers)
-2. **DLPack zero-copy**: pyfwht uses batch_transform_dlpack() for maximum speed
+2. **DLPack zero-copy**: pyfwht uses the batch_*_dlpack() entry points
 3. **Correctness verification**: Validates outputs match within floating-point tolerance
 4. **Same batch sizes**: Ensures fair throughput comparisons
 
@@ -36,14 +36,39 @@ import os
 # Suppress fp16 precision warning for benchmarks
 os.environ['FWHT_SILENCE_FP16_WARNING'] = '1'
 
+# Imported separately on purpose: Dao-AILab's package is an optional comparison
+# baseline, and a missing one must not disable the PyTorch and DLPack paths.
 try:
     import torch
-    import fast_hadamard_transform as dao_fht
-except Exception as e:
+except Exception:
     torch = None
+
+try:
+    import fast_hadamard_transform as dao_fht
+except Exception:
     dao_fht = None
 
 import pyfwht as fwht
+
+
+def pyfwht_dlpack(x):
+    """Transform a 2-D CUDA tensor in place over DLPack, dispatched on dtype.
+
+    The bindings expose one entry point per element type rather than a generic
+    one, and each consumes the capsule it is given, so a fresh capsule is built
+    for every call.
+    """
+    from torch.utils.dlpack import to_dlpack
+    fns = {
+        torch.float16: fwht.gpu.batch_f16_dlpack,
+        torch.float32: fwht.gpu.batch_f32_dlpack,
+        torch.float64: fwht.gpu.batch_f64_dlpack,
+    }
+    fn = fns.get(x.dtype)
+    if fn is None:
+        raise TypeError(f"pyfwht has no DLPack entry point for {x.dtype}")
+    batch, n = x.shape
+    fn(to_dlpack(x), n, batch)
 
 
 def time_cuda(fn, repeats=10, warmup=5):
@@ -87,7 +112,7 @@ def verify_correctness(n: int, dtype_name: str, torch_dtype) -> tuple:
         y_dao = dao_fht.hadamard_transform(x_dao, scale=1.0)
         
         # Compute with pyfwht using DLPack (zero-copy)
-        fwht.gpu.batch_transform_dlpack(x_pyfwht)
+        pyfwht_dlpack(x_pyfwht)
         
         # Compare results
         diff = torch.abs(y_dao - x_pyfwht)
@@ -134,7 +159,7 @@ def verify_boolean_exactness(n: int = 16, dtype_name: str = 'fp16', torch_dtype=
         
         # Compute with pyfwht
         x_pyfwht = torch.from_numpy(bool_input).cuda().to(torch_dtype).unsqueeze(0)
-        fwht.gpu.batch_transform_dlpack(x_pyfwht)
+        pyfwht_dlpack(x_pyfwht)
         output_pyfwht = x_pyfwht.cpu().squeeze().numpy().astype(np.float32)
         
         # Compute CPU reference (int32 for exact arithmetic)
@@ -197,13 +222,12 @@ def bench_pyfwht_gpu(sizes, repeats, warmup):
     if not fwht.has_gpu() or torch is None or not torch.cuda.is_available():
         return results
     
-    # Note: DLPack bindings only support fp16, fp32, bf16 (not fp64)
-    # For fp64, would need to use NumPy arrays with batch_transform_f64()
+    # The DLPack bindings cover fp16, fp32 and fp64. There is no bf16 entry
+    # point, so bf16 is not benchmarked here.
     dtype_map = {
         'fp16': torch.float16,
-        'bf16': torch.bfloat16,
         'fp32': torch.float32,
-        # fp64 removed - DLPack doesn't support it
+        'fp64': torch.float64,
     }
     
     for dtype_name, torch_dtype in dtype_map.items():
@@ -218,7 +242,7 @@ def bench_pyfwht_gpu(sizes, repeats, warmup):
             try:
                 x = torch.randn(batch, n, device='cuda', dtype=torch_dtype)
                 def run():
-                    fwht.gpu.batch_transform_dlpack(x)
+                    pyfwht_dlpack(x)
                     return x
                 tmin, tmean, tstd = time_cuda(run, repeats=repeats, warmup=warmup)
                 ops = hadamard_ops(n) * batch
@@ -326,7 +350,8 @@ def main():
         # Test a few sizes with different dtypes
         test_configs = [
             (1024, 'fp16', torch.float16),
-            (1024, 'bf16', torch.bfloat16),
+            # bf16 is omitted: Dao supports it, pyfwht has no bf16 DLPack
+            # entry point, so there is nothing to cross-validate against.
             (4096, 'fp32', torch.float32),
         ]
         for n, dtype_name, torch_dtype in test_configs:

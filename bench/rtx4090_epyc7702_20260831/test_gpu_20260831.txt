@@ -1,0 +1,282 @@
+make[1]: Entering directory '/workspace/code/libfwht'
+make[1]: Nothing to be done for 'shared'.
+make[1]: Leaving directory '/workspace/code/libfwht'
+Building GPU test suite...
+/usr/bin/g++ -O3 -Wall -Wextra -pedantic -pthread -Iinclude  -march=native -fopenmp -DUSE_CUDA -I/usr/local/cuda/include tests/test_gpu.c build/fwht_cuda.o build/fwht_cuda_lat.o build/ciphers/beanie/beanie_gpu.o build/ciphers/chilow/chilow32_gpu.o build/ciphers/katan/katan32_gpu.o build/ciphers/keeloq/keeloq_gpu.o build/ciphers/keeloq/keeloq_gpu_sweep.o build/ciphers/rc5/rc532_gpu.o build/ciphers/simon/simon32_gpu.o build/ciphers/simon/simon32_gpu_sweep.o build/ciphers/speck/speck32_gpu.o -Llib -lfwht -L/usr/local/cuda/lib64 -lcudart -lstdc++ -o build/test_gpu -lm -Wl,-rpath,/workspace/code/libfwht/lib
+Running GPU tests...
+FWHT GPU Tests
+==============
+
+GPU backend: AVAILABLE
+
+Correctness Tests:
+  Running test_gpu_vs_cpu_small...[libfwht] CPU backend: AVX2 vector path active
+[libfwht] GPU: NVIDIA GeForce RTX 4090 (SM 8.9, 32 SMEM banks, 128 SMs)
+ [32m✓[0m
+  Running test_gpu_vs_cpu_large... [32m✓[0m
+  Running test_gpu_stage_large_transform... [32m✓[0m
+  Running test_gpu_vs_cpu_f64... [32m✓[0m
+  Running test_auto_backend... [32m✓[0m
+  Running test_gpu_batch_large_transform... [32m✓[0m
+  Running test_gpu_batch_intensive... [32m✓[0m
+  Running test_tensor_core_fp16...
+╔═══════════════════════════════════════════════════════════════════════════╗
+║ FP16 Tensor Core Precision Warning                                        ║
+╠═══════════════════════════════════════════════════════════════════════════╣
+║ • FP16 provides 25-36× speedup but sacrifices integer exactness           ║
+║ • Expected behavior: ~12% of results differ by ±1 to ±4 from exact        ║
+║ • Maximum error: ±4 integers (typically ±1)                               ║
+║ • Relative error: < 0.1% for values in typical range                      ║
+║                                                                           ║
+║ Use cases:                                                                ║
+║   ✓ Machine learning (inference/training)                                 ║
+║   ✓ Signal processing (approximate transforms)                            ║
+║   ✗ Cryptanalysis (use fp32 or fp64 for bit-exact results)                ║
+║                                                                           ║
+║ To suppress: set FWHT_SILENCE_FP16_WARNING=1 environment variable         ║
+╚═══════════════════════════════════════════════════════════════════════════╝
+
+ [32m✓[0m
+  Running test_gpu_callback_api_declarations... [32m✓[0m
+  Running test_gpu_callback_null_context... [32m✓[0m
+  Running test_gpu_callback_configuration... [32m✓[0m
+  Running test_gpu_transform_with_null_callbacks... [32m✓[0m
+  Running test_gpu_boolean_packed_backend... [32m✓[0m
+
+Test Summary:
+  Total:  13
+  Passed: 13
+  Failed: 0
+
+[32m✓[0m ALL TESTS PASSED!
+
+Performance Comparison - Single Transform (CPU vs GPU):
+  Size      Iterations  CPU Time    GPU Time    Speedup
+  ----------------------------------------------------------
+  256       1000        0.0008s      0.0302s      0.03x
+  512       1000        0.0018s      0.0321s      0.05x
+  1024      1000        0.0033s      0.0234s      0.14x
+  33554432  10          2.6822s      0.2739s      9.79x
+  67108864  10          5.4898s      0.5522s      9.94x
+
+Performance Comparison - Batch Processing (n=1024):
+  Batch Size  CPU Time    GPU Time    Speedup
+  -----------------------------------------------
+  10          0.0000s      0.0000s      0.92x
+  50          0.0002s      0.0001s      1.83x
+  100         0.0003s      0.0001s      2.18x
+  200         0.0007s      0.0003s      2.56x
+  512         0.0017s      0.0008s      2.17x
+  1024        0.0035s      0.0011s      3.25x
+
+Sample CPU vs GPU Precision Comparison (n=256, first 10 entries):
+  idx  CPU(i32)    GPU(i32)   GPU(fp64)  GPU(fp32)  TC(fp16)   diff(TC)
+  -----------------------------------------------------------------------
+  0           -17         -17       -17.0       -17.0   -17.0000   +0.0
+  1             3           3         3.0         3.0     3.0000   +0.0
+  2           -25         -25       -25.0       -25.0   -25.0000   +0.0
+  3            31          31        31.0        31.0    31.0000   +0.0
+  4           -19         -19       -19.0       -19.0   -19.0000   +0.0
+  5           -31         -31       -31.0       -31.0   -31.0000   +0.0
+  6           -31         -31       -31.0       -31.0   -31.0000   +0.0
+  7           -31         -31       -31.0       -31.0   -31.0000   +0.0
+  8           117         117       117.0       117.0   117.0000   +0.0
+  9           -31         -31       -31.0       -31.0   -31.0000   +0.0
+
+Sample CPU vs GPU Precision Comparison (n=256, last 10 entries):
+  idx  CPU(i32)    GPU(i32)   GPU(fp64)  GPU(fp32)  TC(fp16)   diff(TC)
+  -----------------------------------------------------------------------
+  246        -155        -155      -155.0      -155.0  -155.0000   +0.0
+  247        -155        -155      -155.0      -155.0  -155.0000   +0.0
+  248         -31         -31       -31.0       -31.0   -31.0000   +0.0
+  249        -155        -155      -155.0      -155.0  -155.0000   +0.0
+  250        -155        -155      -155.0      -155.0  -155.0000   +0.0
+  251        -155        -155      -155.0      -155.0  -155.0000   +0.0
+  252         -93         -93       -93.0       -93.0   -93.0000   +0.0
+  253          31          31        31.0        31.0    31.0000   +0.0
+  254         -93         -93       -93.0       -93.0   -93.0000   +0.0
+  255         -93         -93       -93.0       -93.0   -93.0000   +0.0
+
+Performance Comparison - Batch Processing (n=256, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.06x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10             0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.57x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  100            0.0001s     0.0000s     0.0001s     0.0000s     0.0000s         3.64x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  1000           0.0008s     0.0002s     0.0003s     0.0002s     0.0001s         6.37x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10000          0.0086s     0.0009s     0.0022s     0.0009s     0.0006s        15.35x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+
+  Device-resident kernel only, microseconds (n=256):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               15.290us      16.671us      15.060us       6.656us
+  10              14.341us      16.251us      14.641us       6.595us
+  100             17.361us      19.870us      17.546us       8.291us
+  1000            79.334us      89.264us      79.313us      47.817us
+  10000           88.318us     117.655us      88.354us      98.664us
+
+Performance Comparison - Batch Processing (n=512, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.11x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10             0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.99x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  100            0.0002s     0.0001s     0.0001s     0.0001s     0.0000s         4.21x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  1000           0.0017s     0.0003s     0.0005s     0.0003s     0.0002s         7.07x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10000          0.0168s     0.0018s     0.0044s     0.0018s     0.0009s        17.75x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+
+  Device-resident kernel only, microseconds (n=512):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               18.321us      21.505us      18.036us       7.226us
+  10              17.876us      21.326us      17.925us       7.250us
+  100             21.531us      33.627us      20.756us      17.941us
+  1000            89.928us      87.128us      93.544us      85.783us
+  10000          124.725us     245.981us     125.100us      98.774us
+
+Performance Comparison - Batch Processing (n=1024, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.21x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10             0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         1.86x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  100            0.0003s     0.0001s     0.0002s     0.0001s     0.0001s         5.27x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  1000           0.0033s     0.0005s     0.0008s     0.0005s     0.0003s        10.13x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10000          0.0351s     0.0043s     0.0086s     0.0043s     0.0017s        20.20x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+
+  Device-resident kernel only, microseconds (n=1024):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               14.550us      16.965us      14.111us       7.245us
+  10              13.985us      17.891us      14.486us       7.200us
+  100             33.991us      64.128us      33.711us      26.631us
+  1000            89.244us      89.124us      92.258us     101.240us
+  10000          207.593us     430.378us     203.488us     100.275us
+
+Performance Comparison - Batch Processing (n=2048, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.44x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10             0.0001s     0.0000s     0.0001s     0.0000s     0.0000s         3.20x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  100            0.0007s     0.0002s     0.0003s     0.0002s     0.0001s         6.07x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  1000           0.0066s     0.0008s     0.0014s     0.0008s     0.0005s        13.78x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10000          0.0712s     0.0083s     0.0167s     0.0083s     0.0042s        16.80x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+
+  Device-resident kernel only, microseconds (n=2048):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               13.751us      19.460us      14.021us       7.306us
+  10              14.551us      22.871us      14.141us       7.746us
+  100             64.163us      85.113us      64.123us      43.341us
+  1000            88.284us      85.393us      88.779us     102.304us
+  10000          176.972us     520.291us     175.963us     103.094us
+
+Performance Comparison - Batch Processing (n=4096, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.86x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10             0.0001s     0.0000s     0.0001s     0.0000s     0.0000s         3.45x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  100            0.0013s     0.0003s     0.0004s     0.0003s     0.0002s         6.98x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  1000           0.0134s     0.0014s     0.0027s     0.0014s     0.0008s        16.99x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10000          0.1442s     0.0167s     0.0337s     0.0166s     0.0084s        17.24x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+
+  Device-resident kernel only, microseconds (n=4096):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               15.541us      29.622us      15.136us       7.740us
+  10              18.166us      32.556us      18.006us      18.721us
+  100             85.373us      80.148us      87.624us      69.177us
+  1000            85.923us     152.742us      86.354us      98.554us
+  10000          358.430us    1053.698us     357.650us     200.034us
+
+Performance Comparison - Batch Processing (n=8192, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         1.41x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10             0.0003s     0.0001s     0.0002s     0.0001s     0.0000s         5.46x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  100            0.0027s     0.0004s     0.0007s     0.0004s     0.0003s         9.41x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  1000           0.0272s     0.0027s     0.0069s     0.0027s     0.0014s        19.07x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10000          0.2955s     0.0332s     0.0684s     0.0332s     0.0167s        17.71x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+
+  Device-resident kernel only, microseconds (n=8192):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               16.986us      31.351us      16.650us       8.570us
+  10              28.066us      52.127us      27.821us      19.671us
+  100             80.168us      82.059us      80.314us      95.313us
+  1000            85.713us     312.118us      85.354us     105.805us
+  10000          719.479us    3430.021us     719.659us     381.945us
+
+Performance Comparison - Batch Processing (n=16384, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0001s     0.0000s     0.0001s     0.0000s     0.0000s         2.86x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10             0.0006s     0.0002s     0.0003s     0.0002s     0.0001s         6.66x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  100            0.0061s     0.0007s     0.0012s     0.0007s     0.0004s        14.88x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  1000           0.0614s     0.0068s     0.0138s     0.0068s     0.0027s        22.80x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10000          0.6139s     0.0677s     0.1362s     0.0674s     0.0334s        18.40x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+
+  Device-resident kernel only, microseconds (n=16384):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               18.991us      34.281us      18.050us       9.820us
+  10              52.187us      82.628us      52.097us      37.762us
+  100             81.573us      84.938us      81.904us      89.014us
+  1000           177.987us     738.090us     180.843us     106.495us
+  10000         2854.108us    6789.729us    2853.137us     746.976us
+
+Performance Comparison - Batch Processing (n=32768, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0001s     0.0000s     0.0001s     0.0000s     0.0000s         3.93x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10             0.0012s     0.0003s     0.0004s     0.0003s     0.0002s         7.31x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  100            0.0126s     0.0012s     0.0022s     0.0012s     0.0007s        18.91x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  1000           0.1249s     0.0136s     0.0276s     0.0137s     0.0067s        18.73x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+  10000          1.2514s     0.1347s     0.2715s     0.1346s     0.0661s        18.93x
+  [verify] max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000, max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+
+  Device-resident kernel only, microseconds (n=32768):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               22.536us      35.101us      21.225us      16.281us
+  10              83.228us      83.293us      82.509us      67.018us
+  100             84.543us     153.836us      84.278us      94.749us
+  1000           576.484us    1424.064us     573.749us     157.272us
+  10000         5706.370us   13570.520us    5704.446us    1479.321us

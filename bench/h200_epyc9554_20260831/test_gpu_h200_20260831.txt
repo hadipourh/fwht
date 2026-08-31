@@ -1,0 +1,191 @@
+Correctness Tests:
+  Running test_gpu_vs_cpu_small...[libfwht] CPU backend: AVX2 vector path active
+[libfwht] GPU: NVIDIA H200 (SM 9.0, 32 SMEM banks, 132 SMs)
+ OK
+  Running test_gpu_vs_cpu_large... OK
+  Running test_gpu_stage_large_transform... OK
+  Running test_gpu_vs_cpu_f64... OK
+  Running test_auto_backend... OK
+  Running test_gpu_batch_large_transform... OK
+  Running test_gpu_batch_intensive... OK
+  Running test_tensor_core_fp16... OK
+  Running test_gpu_callback_api_declarations... OK
+  Running test_gpu_callback_null_context... OK
+  Running test_gpu_callback_configuration... OK
+  Running test_gpu_transform_with_null_callbacks... OK
+  Running test_gpu_boolean_packed_backend... OK
+
+Test Summary:
+  Total:  13
+  Passed: 13
+  Failed: 0
+
+ALL TESTS PASSED
+
+Performance Comparison - Single Transform (CPU vs GPU):
+  Size      Iterations  CPU Time    GPU Time    Speedup
+  ----------------------------------------------------------
+  256       1000        0.0006s      0.0327s      0.02x
+  512       1000        0.0013s      0.0328s      0.04x
+  1024      1000        0.0027s      0.0331s      0.08x
+  33554432  10          1.7695s      0.1146s      15.45x
+  67108864  10          3.7236s      0.2241s      16.61x
+
+Performance Comparison - Batch Processing (n=1024):
+  Batch Size  CPU Time    GPU Time    Speedup
+  -----------------------------------------------
+  10          0.0000s      0.0000s      0.70x
+  50          0.0001s      0.0001s      1.94x
+  100         0.0003s      0.0001s      2.97x
+  200         0.0006s      0.0001s      3.88x
+  512         0.0014s      0.0004s      3.28x
+  1024        0.0029s      0.0006s      4.70x
+
+All [verify] lines in the run reported exact agreement at every size and
+batch size:
+  max|CPU-GPU(i32)|=0, max|CPU-GPU(fp64)|=0.0000,
+  max|CPU-GPU(fp32)|=0.0000, max|CPU-TC(fp16)|=0.0000
+
+Performance Comparison - Batch Processing (n=256, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.03x
+  10             0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.32x
+  100            0.0001s     0.0000s     0.0000s     0.0000s     0.0000s         2.53x
+  1000           0.0006s     0.0001s     0.0001s     0.0001s     0.0001s        10.65x
+  10000          0.0067s     0.0005s     0.0009s     0.0005s     0.0003s        23.44x
+
+  Device-resident kernel only, microseconds (n=256):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               20.555us      20.730us      18.865us       8.925us
+  10              19.550us      19.805us      19.530us       8.965us
+  100             19.505us      21.105us      20.065us      11.145us
+  1000            24.095us      25.610us      24.395us      20.230us
+  10000           49.019us      77.000us      48.980us      34.910us
+
+Performance Comparison - Batch Processing (n=512, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.07x
+  10             0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.63x
+  100            0.0001s     0.0000s     0.0001s     0.0000s     0.0000s         3.56x
+  1000           0.0013s     0.0001s     0.0002s     0.0001s     0.0001s        13.41x
+  10000          0.0130s     0.0008s     0.0018s     0.0009s     0.0005s        27.44x
+
+  Device-resident kernel only, microseconds (n=512):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               23.025us      23.475us      22.080us       9.090us
+  10              22.400us      23.835us      22.345us       9.285us
+  100             23.805us      26.390us      23.850us      19.240us
+  1000            28.094us      33.240us      27.490us      29.140us
+  10000           82.280us     137.330us      82.375us      35.620us
+
+Performance Comparison - Batch Processing (n=1024, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.14x
+  10             0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         1.21x
+  100            0.0003s     0.0001s     0.0001s     0.0001s     0.0000s         6.19x
+  1000           0.0026s     0.0002s     0.0004s     0.0002s     0.0001s        18.84x
+  10000          0.0282s     0.0016s     0.0034s     0.0018s     0.0009s        30.83x
+
+  Device-resident kernel only, microseconds (n=1024):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               17.070us      16.965us      16.710us       9.110us
+  10              16.945us      17.090us      16.855us       9.375us
+  100             19.405us      20.410us      19.345us      19.525us
+  1000            30.975us      32.390us      30.780us      29.705us
+  10000          124.870us     144.135us     126.160us      29.770us
+
+Performance Comparison - Batch Processing (n=2048, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.27x
+  10             0.0001s     0.0000s     0.0000s     0.0000s     0.0000s         2.19x
+  100            0.0005s     0.0001s     0.0001s     0.0001s     0.0001s         9.74x
+  1000           0.0054s     0.0004s     0.0008s     0.0004s     0.0002s        22.42x
+  10000          0.0578s     0.0029s     0.0066s     0.0034s     0.0017s        34.37x
+
+  Device-resident kernel only, microseconds (n=2048):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               19.855us      20.365us      19.945us       9.120us
+  10              20.450us      20.805us      20.160us      10.885us
+  100             23.500us      24.260us      23.550us      19.915us
+  1000            33.655us      42.515us      33.490us      30.310us
+  10000          142.275us     244.270us     145.734us      48.025us
+
+Performance Comparison - Batch Processing (n=4096, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.53x
+  10             0.0001s     0.0000s     0.0001s     0.0000s     0.0000s         3.08x
+  100            0.0011s     0.0001s     0.0002s     0.0001s     0.0001s        12.54x
+  1000           0.0109s     0.0007s     0.0015s     0.0008s     0.0004s        26.38x
+  10000          0.1185s     0.0057s     0.0131s     0.0067s     0.0033s        36.16x
+
+  Device-resident kernel only, microseconds (n=4096):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               24.230us      25.295us      23.650us       9.585us
+  10              24.195us      27.270us      24.050us      19.210us
+  100             28.165us      29.060us      27.605us      28.760us
+  1000            47.460us      67.795us      47.450us      32.940us
+  10000          273.229us     446.659us     279.155us      69.615us
+
+Performance Comparison - Batch Processing (n=8192, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         0.98x
+  10             0.0002s     0.0001s     0.0001s     0.0001s     0.0000s         5.27x
+  100            0.0022s     0.0002s     0.0003s     0.0002s     0.0001s        18.00x
+  1000           0.0221s     0.0013s     0.0027s     0.0015s     0.0007s        29.74x
+  10000          0.2432s     0.0113s     0.0265s     0.0134s     0.0065s        37.34x
+
+  Device-resident kernel only, microseconds (n=8192):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               26.350us      28.055us      25.885us      10.450us
+  10              28.485us      30.565us      28.490us      20.795us
+  100             33.125us      36.760us      33.015us      21.970us
+  1000            83.705us     151.500us      84.770us      33.145us
+  10000          649.895us    1133.383us     660.719us     140.265us
+
+Performance Comparison - Batch Processing (n=16384, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0000s     0.0000s     0.0000s     0.0000s     0.0000s         1.72x
+  10             0.0005s     0.0001s     0.0001s     0.0001s     0.0001s         8.31x
+  100            0.0045s     0.0003s     0.0006s     0.0004s     0.0002s        21.71x
+  1000           0.0502s     0.0024s     0.0054s     0.0027s     0.0015s        34.01x
+  10000          0.5024s     0.0225s     0.0528s     0.0265s     0.0130s        38.76x
+
+  Device-resident kernel only, microseconds (n=16384):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               26.570us      27.955us      27.145us      13.150us
+  10              29.525us      30.525us      29.445us      22.815us
+  100             39.170us      50.275us      38.915us      32.090us
+  1000           155.330us     288.879us     158.195us      46.825us
+  10000         1200.089us    2189.273us    1212.259us     266.655us
+
+Performance Comparison - Batch Processing (n=32768, kernel + device-to-host copy):
+  Batch        CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)   TC (fp16)  Speedup (TC)
+  ------------------------------------------------------------------------------------
+  1              0.0001s     0.0000s     0.0001s     0.0000s     0.0000s         2.59x
+  10             0.0009s     0.0001s     0.0002s     0.0001s     0.0001s        10.59x
+  100            0.0091s     0.0006s     0.0012s     0.0006s     0.0004s        25.79x
+  1000           0.1029s     0.0047s     0.0107s     0.0054s     0.0027s        38.51x
+  10000          1.0290s     0.0447s     0.1054s     0.0529s     0.0260s        39.59x
+
+  Device-resident kernel only, microseconds (n=32768):
+  Batch          GPU (i32)    GPU (fp64)    GPU (fp32)     TC (fp16)
+  ----------------------------------------------------------------------
+  1               27.535us      29.270us      26.445us      19.560us
+  10              29.480us      32.145us      29.685us      35.550us
+  100             51.210us      72.425us      50.505us      37.230us
+  1000           298.410us     500.269us     304.470us      91.865us
+  10000         2304.643us    4276.296us    2349.743us     676.989us

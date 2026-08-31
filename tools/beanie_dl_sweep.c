@@ -42,7 +42,12 @@ typedef struct {
     bool force;
     bool unsafe_memory;
     bool dry_run;
+    bool allow_equal_tweaks;
     bool key_T2_is_set;
+    /* --fixed-tweak: hold T1 (and T2 in U-shape mode) at the supplied values
+       while only K is redrawn per sample, so the spread over samples isolates
+       the master key from the tweak. */
+    bool fixed_tweak;
     bool rounds_r1_is_set;
     bool rounds_r2_is_set;
     bool ushape_mode;
@@ -141,12 +146,15 @@ static void beanie_dl_sweep_print_usage(const char* program) {
             "  --rounds <n>           Number of BEANIE rounds (2-9). Default R1/R2 in U-shape mode.\n"
             "  --key-K <hex128>       128-bit cipher key K in hexadecimal (32 hex chars).\n"
             "  --key-T <hex128>       128-bit tweak T1 in hexadecimal (32 hex chars).\n"
-            "  --key-T2 <hex128>      U-shape mode: second tweak T2 (defaults to --key-T).\n"
+            "  --key-T2 <hex128>      U-shape mode: second tweak T2 (must differ from --key-T).\n"
             "                         Only valid together with --key-K/--key-T.\n"
             "  --rounds-r1 <n>        U-shape mode: forward round count R1 (defaults to --rounds).\n"
             "  --rounds-r2 <n>        U-shape mode: backward round count R2 (defaults to --rounds).\n"
             "  --num-keys <n>         Use n uniformly random (K, T) pairs and report RMS over keys.\n"
             "                         In U-shape mode, T2 is independently sampled per key.\n"
+            "  --fixed-tweak          With --num-keys, hold T1 (and T2 in U-shape mode) at the supplied\n"
+            "                         values and redraw only K, so the spread over keys isolates the\n"
+            "                         master key. Requires --key-T (and --key-T2 in U-shape mode).\n"
             "  --seed <u64>           Seed for the random master-key generator in multi-key mode.\n"
             "  --csv-output <path>    Output CSV file path.\n"
             "  --zc-csv-output <path>  Write all-key exact-zero coefficients to this CSV.\n"
@@ -169,6 +177,7 @@ static void beanie_dl_sweep_print_usage(const char* program) {
             "  --gpu-device <n>       CUDA device index for --backend gpu (default: 0).\n"
             "  --discovery-mode <m>   Key aggregation: rms or stable (default: rms).\n"
             "  --codebook             Precompute one forward codebook per key and reuse it across the chunk.\n"
+            "  --allow-equal-tweaks  Permit T2 = T1 in U-shape mode (diagnostic only).\n"
             "  --dry-run              Print the planned analysis and memory estimate, then exit.\n"
             "  --force                Execute after the memory warning.\n"
             "  --unsafe-memory        Allow execution even when requested memory exceeds detected RAM.\n"
@@ -213,10 +222,10 @@ static void beanie_dl_sweep_print_plan_ushape(const beanie_dl_sweep_options_t* o
     printf("  U-shape mode: U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P))\n");
     printf("    R1 (forward/encrypt): %u\n", options->rounds_r1);
     printf("    R2 (backward/decrypt): %u\n", options->rounds_r2);
-    if (options->key_is_set) {
+    if (options->key_is_set || options->fixed_tweak) {
         beanie_sweep_format_u128_hex(options->key_T2_is_set ? options->key_T2 : options->key_T,
                                      t2_buf, sizeof(t2_buf));
-        printf("    key-T2: %s\n", t2_buf);
+        printf("    key-T2: %s (held fixed)\n", t2_buf);
     } else {
         printf("    key-T2: independently sampled per key\n");
     }
@@ -246,7 +255,14 @@ static void beanie_dl_sweep_print_plan(const beanie_dl_sweep_options_t* options,
         printf("  key-K: %s\n", k_buf);
         printf("  key-T1: %s\n", t_buf);
     } else {
-        printf("  master keys: %zu uniformly random (K, T) pairs\n", options->key_count);
+        if (options->fixed_tweak) {
+            char t1_buf[36];
+            beanie_sweep_format_u128_hex(options->key_T, t1_buf, sizeof(t1_buf));
+            printf("  master keys: %zu uniformly random K, tweak held fixed\n", options->key_count);
+            printf("  key-T1: %s (held fixed)\n", t1_buf);
+        } else {
+            printf("  master keys: %zu uniformly random (K, T) pairs\n", options->key_count);
+        }
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
         if (options->discovery_mode == BEANIE_SWEEP_DISCOVERY_STABLE) {
             printf("  aggregation: stable mean(abs(coefficient)) minus sample stddev\n");
@@ -470,14 +486,18 @@ static void beanie_dl_sweep_write_rows_from_top(FILE* output,
                                                  const uint32_t* input_differences,
                                                  const beanie_exact_top_entry_t* top_entries,
                                                  size_t chunk_size) {
-    const bool use_rms = options->key_count_is_set && options->key_count > 1u;
-    const char* metric_name = use_rms ? "rms" : "coefficient";
+    const bool use_stable = options->discovery_mode == BEANIE_SWEEP_DISCOVERY_STABLE;
+    const bool use_rms = !use_stable && options->key_count_is_set && options->key_count > 1u;
+    const char* metric_name = use_stable ? "mean_abs_minus_stddev" :
+        use_rms ? "rms" : "coefficient";
     char key_K_hex_buffer[36];
     char key_T_hex_buffer[36];
+    char key_T2_hex_buffer[36];
     char num_keys_buffer[32];
     char seed_hex_buffer[32];
     const char* key_K_hex = "";
     const char* key_T_hex = "";
+    const char* key_T2_hex = "";
     const char* num_keys_text = "";
     const char* seed_hex = "";
     size_t chunk_index;
@@ -488,6 +508,7 @@ static void beanie_dl_sweep_write_rows_from_top(FILE* output,
         key_K_hex = key_K_hex_buffer;
         key_T_hex = key_T_hex_buffer;
     }
+    beanie_dl_sweep_key_T2_hex(options, key_T2_hex_buffer, sizeof(key_T2_hex_buffer), &key_T2_hex);
     if (options->key_count_is_set) {
         snprintf(num_keys_buffer, sizeof(num_keys_buffer), "%zu", options->key_count);
         snprintf(seed_hex_buffer, sizeof(seed_hex_buffer), "0x%016" PRIx64, options->seed);
@@ -503,6 +524,8 @@ static void beanie_dl_sweep_write_rows_from_top(FILE* output,
         for (rank = 0u; rank < options->top_k; ++rank) {
             char metric_buffer[64];
             char abs_buffer[64];
+            char mean_abs_buffer[64] = "";
+            char stddev_abs_buffer[64] = "";
 
             if (entries[rank].score < 0.0) break;
 
@@ -514,27 +537,56 @@ static void beanie_dl_sweep_write_rows_from_top(FILE* output,
                 beanie_sweep_format_signed_power_of_two(entries[rank].value,
                                                          metric_buffer, sizeof(metric_buffer));
             }
+            if (use_stable) {
+                beanie_sweep_format_abs_power_of_two(entries[rank].mean_abs,
+                                                     mean_abs_buffer, sizeof(mean_abs_buffer));
+                beanie_sweep_format_abs_power_of_two(entries[rank].stddev_abs,
+                                                     stddev_abs_buffer, sizeof(stddev_abs_buffer));
+            }
 
-            fprintf(output,
-                    "%u,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%u,%u,%s\n",
-                    options->rounds,
-                    beanie_dl_sweep_key_mode_name(options),
-                    key_K_hex,
-                    key_T_hex,
-                    num_keys_text,
-                    seed_hex,
-                    input_difference,
-                    beanie_exact_hamming_weight(input_difference),
-                    rank + 1u,
-                    entries[rank].mask,
-                    metric_name,
-                    metric_buffer,
-                    abs_buffer,
-                    /* GPU path is never reached in U-shape mode (validated at
-                       parse time), so rounds_r1/r2 always equal rounds here. */
-                    options->rounds,
-                    options->rounds,
-                    "");
+            if (use_stable) {
+                fprintf(output,
+                        "%u,%s,%s,%s,%s,%s,%s,%zu,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%s,%s,%u,%u,%s\n",
+                        options->rounds,
+                        beanie_dl_sweep_key_mode_name(options),
+                        key_K_hex,
+                        key_T_hex,
+                        num_keys_text,
+                        seed_hex,
+                        beanie_sweep_discovery_mode_name(options->discovery_mode),
+                        options->key_count,
+                        input_difference,
+                        beanie_exact_hamming_weight(input_difference),
+                        rank + 1u,
+                        entries[rank].mask,
+                        metric_name,
+                        metric_buffer,
+                        abs_buffer,
+                        mean_abs_buffer,
+                        stddev_abs_buffer,
+                        options->rounds_r1,
+                        options->rounds_r2,
+                        key_T2_hex);
+            } else {
+                fprintf(output,
+                        "%u,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%u,%u,%s\n",
+                        options->rounds,
+                        beanie_dl_sweep_key_mode_name(options),
+                        key_K_hex,
+                        key_T_hex,
+                        num_keys_text,
+                        seed_hex,
+                        input_difference,
+                        beanie_exact_hamming_weight(input_difference),
+                        rank + 1u,
+                        entries[rank].mask,
+                        metric_name,
+                        metric_buffer,
+                        abs_buffer,
+                        options->rounds_r1,
+                        options->rounds_r2,
+                        key_T2_hex);
+            }
         }
     }
 }
@@ -1009,6 +1061,14 @@ static int beanie_dl_sweep_parse_options(int argc,
             continue;
         }
         if (strcmp(arg, "--codebook") == 0)     { options->use_codebook = true; continue; }
+        if (strcmp(arg, "--fixed-tweak") == 0) {
+            options->fixed_tweak = true;
+            continue;
+        }
+        if (strcmp(arg, "--allow-equal-tweaks") == 0) {
+            options->allow_equal_tweaks = true;
+            continue;
+        }
         if (strcmp(arg, "--zc-count-only") == 0) { options->zc_count_only = true; continue; }
         if (strcmp(arg, "--force") == 0)         { options->force = true; continue; }
         if (strcmp(arg, "--unsafe-memory") == 0) { options->unsafe_memory = true; continue; }
@@ -1019,11 +1079,26 @@ static int beanie_dl_sweep_parse_options(int argc,
     }
 
     options->key_is_set = key_K_is_set && key_T_is_set;
-    if (key_K_is_set != key_T_is_set) {
+    if (options->fixed_tweak) {
+        /* --fixed-tweak pins the tweaks and varies K, so it needs the multi-key
+           sampler, an explicit T1, and no pinned K. */
+        if (!options->key_count_is_set) {
+            fprintf(stderr, "Error: --fixed-tweak requires --num-keys.\n");
+            return -1;
+        }
+        if (key_K_is_set) {
+            fprintf(stderr, "Error: --fixed-tweak varies K across samples, so --key-K cannot be combined with it.\n");
+            return -1;
+        }
+        if (!key_T_is_set) {
+            fprintf(stderr, "Error: --fixed-tweak requires --key-T to name the tweak to hold fixed.\n");
+            return -1;
+        }
+    } else if (key_K_is_set != key_T_is_set) {
         fprintf(stderr, "Error: --key-K and --key-T must both be provided together.\n");
         return -1;
     }
-    if (options->key_is_set == options->key_count_is_set) {
+    if (!options->fixed_tweak && options->key_is_set == options->key_count_is_set) {
         fprintf(stderr, "Error: choose exactly one of (--key-K + --key-T) or --num-keys.\n");
         return -1;
     }
@@ -1031,8 +1106,8 @@ static int beanie_dl_sweep_parse_options(int argc,
         fprintf(stderr, "Error: --seed is only valid together with --num-keys.\n");
         return -1;
     }
-    if (options->key_T2_is_set && !options->key_is_set) {
-        fprintf(stderr, "Error: --key-T2 is only valid together with --key-K and --key-T.\n");
+    if (options->key_T2_is_set && !options->key_is_set && !options->fixed_tweak) {
+        fprintf(stderr, "Error: --key-T2 is only valid together with --key-K and --key-T, or with --fixed-tweak.\n");
         return -1;
     }
     if (options->csv_output_path == NULL && options->zc_csv_output_path == NULL &&
@@ -1087,6 +1162,15 @@ static int beanie_dl_sweep_parse_options(int argc,
         }
         options->rounds_r1 = options->rounds;
         options->rounds_r2 = options->rounds;
+    }
+    if (options->ushape_mode && (options->key_is_set || options->fixed_tweak) &&
+        (!options->key_T2_is_set ||
+         memcmp(options->key_T, options->key_T2, BEANIE_EXACT_TWEAKEY_HALF_BYTES) == 0) &&
+        !options->allow_equal_tweaks) {
+        fprintf(stderr,
+                "Error: U-shape analysis requires --key-T2 different from --key-T; "
+                "use --allow-equal-tweaks only for an identity diagnostic.\n");
+        return -1;
     }
 
     if (options->backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) {
@@ -1406,10 +1490,21 @@ int main(int argc, char** argv) {
         size_t key_index;
         uint64_t random_state = options.seed;
         for (key_index = 0u; key_index < effective_key_count; ++key_index) {
-            beanie_sweep_generate_random_key(&random_state,
-                                             master_keys + key_index * BEANIE_EXACT_KEY_BYTES);
-            beanie_dl_sweep_resolve_tweak_T2(&options, &random_state,
-                                             tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+            uint8_t* master_key = master_keys + key_index * BEANIE_EXACT_KEY_BYTES;
+            uint8_t* tweak_T2 = tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES;
+
+            beanie_sweep_generate_random_key(&random_state, master_key);
+            do {
+                beanie_dl_sweep_resolve_tweak_T2(&options, &random_state, tweak_T2);
+            } while (memcmp(tweak_T2, master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                            BEANIE_EXACT_TWEAKEY_HALF_BYTES) == 0);
+            /* The draws above run unconditionally so a --fixed-tweak run and a
+               plain run under the same --seed walk the identical K sequence. */
+            if (options.fixed_tweak) {
+                memcpy(master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES, options.key_T,
+                       BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+                memcpy(tweak_T2, options.key_T2, BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+            }
         }
     } else {
         memcpy(master_keys,      options.key_K, 16u);

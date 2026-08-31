@@ -10,6 +10,8 @@
 #include "../include/fwht.h"
 #include "../otherlibs/FFHT/fht.h"
 
+static FILE *g_csv = NULL;
+
 static double timestamp_seconds(void) {
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -160,13 +162,36 @@ static void benchmark_size(size_t n, size_t iters, unsigned int seed) {
                avg_fwht_cpu, avg_ffht,
                gops_fwht_cpu, gops_ffht,
                speedup);
+        if (g_csv) {
+            fprintf(g_csv, "%zu,%.0f,%zu,%.9f,%.9f,%.6f,%.6f,%.6f\n",
+                    n, log2n, iters,
+                    avg_fwht_cpu, avg_ffht,
+                    gops_fwht_cpu, gops_ffht,
+                    speedup);
+        }
     }
 
     free(buf_i32);
     free(buf_f);
 }
 
-int main(void) {
+static void open_csv(int argc, char **argv) {
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "--csv") == 0) {
+            g_csv = fopen(argv[i + 1], "w");
+            if (!g_csv) {
+                fprintf(stderr, "cannot open %s for writing\n", argv[i + 1]);
+                exit(EXIT_FAILURE);
+            }
+            fprintf(g_csv, "n,log2_n,iterations,libfwht_mean_s,ffht_mean_s,"
+                           "libfwht_gops,ffht_gops,libfwht_over_ffht\n");
+            return;
+        }
+    }
+}
+
+int main(int argc, char **argv) {
+    open_csv(argc, argv);
     if (!verify_small_sizes()) {
         fprintf(stderr, "[compare_ffht_fwht] correctness check failed; aborting.\n");
         return EXIT_FAILURE;
@@ -194,5 +219,8 @@ int main(void) {
         benchmark_size(sizes[i], iters, seed);
     }
 
+    if (g_csv) {
+        fclose(g_csv);
+    }
     return EXIT_SUCCESS;
 }

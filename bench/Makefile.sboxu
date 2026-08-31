@@ -39,7 +39,7 @@ endif
 endif
 
 CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra -pedantic
-CPPFLAGS := -I$(ROOT_DIR)/include -isystem $(SBOXU_CPP_DIR) -DSBOXU_GIT_COMMIT=\"$(SBOXU_COMMIT)\"
+CPPFLAGS := -I$(ROOT_DIR)/include -isystem $(SBOXU_CPP_DIR) -DWITH_SBOXU -DSBOXU_GIT_COMMIT=\"$(SBOXU_COMMIT)\"
 SBOXU_CMAKE_WARNING_FLAGS := -Wno-parentheses -Wno-reorder-ctor -Wno-sign-compare
 
 ifeq ($(UNAME_S),Darwin)

@@ -345,6 +345,20 @@ fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
     size_t top_k,
     beanie_exact_top_entry_t* out_top_entries);
 
+/* GPU RMS discovery for U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)). */
+fwht_status_t beanie_exact_gpu_ushape_linear_sweep_chunk_topk(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* master_keys,
+    const uint8_t* tweak_T2s,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries);
+
 fwht_status_t beanie_exact_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds_r1,
@@ -470,6 +484,28 @@ fwht_status_t beanie_exact_gpu_dl_pinned_coefficients(beanie_exact_gpu_context_t
                                                        double* out_values,
                                                        double* out_rms,
                                                        int gpu_device);
+fwht_status_t beanie_exact_gpu_ushape_linear_pinned_correlations(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* key_tweak_samples,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device);
+fwht_status_t beanie_exact_gpu_ushape_dl_pinned_coefficients(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* key_tweak_samples,
+    size_t key_count,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device);
 
 #ifdef __cplusplus
 }

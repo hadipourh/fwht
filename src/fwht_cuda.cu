@@ -125,6 +125,9 @@ static void fwht_fp16_precision_warning(void) {
 static bool g_fwht_multi_shuffle_enabled = true;
 /* Opt-in toggle for chunked large-kernel path (default: DISABLED until tuned) */
 static bool g_fwht_chunked_enabled = false;
+/* Set FWHT_LEGACY_TILE=1 to force the older all-shared-memory tile kernel,
+ * for A/B comparison against the register-tile path. */
+static bool g_fwht_legacy_tile = false;
 /* Optional fixed threads-per-block for chunked path (0 => auto heuristics) */
 static unsigned int g_fwHT_chunked_threads = 0;
 /* Optional logging of dispatch decisions */
@@ -186,6 +189,13 @@ static fwht_status_t fwht_cuda_ensure_device_state(void) {
         if (!(strcmp(env_ms, "0") == 0 || strcmp(env_ms, "false") == 0 || strcmp(env_ms, "FALSE") == 0 ||
               strcmp(env_ms, "off") == 0 || strcmp(env_ms, "OFF") == 0)) {
             g_fwht_multi_shuffle_enabled = true;
+        }
+    }
+    const char* env_lt = getenv("FWHT_LEGACY_TILE");
+    if (env_lt && env_lt[0] != '\0') {
+        if (!(strcmp(env_lt, "0") == 0 || strcmp(env_lt, "false") == 0 ||
+              strcmp(env_lt, "off") == 0)) {
+            g_fwht_legacy_tile = true;
         }
     }
     const char* env_ck = getenv("FWHT_ENABLE_CHUNKED");
@@ -858,6 +868,186 @@ __global__ void fwht_low_stages_shared_kernel(T* __restrict__ data,
     }
 }
 
+/* Register-tile FWHT over one contiguous tile.
+ *
+ * The shared-memory kernel above keeps the whole tile in shared memory and
+ * spends a block-wide barrier on every stage, which costs log2(tile) barriers
+ * and 2 shared accesses per element per stage. This variant does the same
+ * arithmetic with far less of that traffic.
+ *
+ * Thread t owns elements t, t+B, t+2B, ..., so global loads and stores stay
+ * coalesced. The stages of the transform commute, because each acts on a
+ * distinct tensor slot, so they are reordered by the partner distance:
+ *
+ *   - a stride that is a multiple of B pairs two of a thread's own registers,
+ *     needing no communication at all,
+ *   - a stride below the warp width pairs lanes inside one warp, served by
+ *     __shfl_xor_sync,
+ *   - only a stride between the warp width and B crosses warps and needs
+ *     shared memory.
+ *
+ * That leaves log2(B / 32) barriers instead of log2(tile). For a 4096-element
+ * tile over 256 threads it is 3 rather than 12, and 9 of the 12 stages never
+ * touch shared memory.
+ *
+ * ELEMS must be a compile-time constant so that reg[] lives in registers
+ * rather than spilling to local memory.
+ */
+template <typename T, int ELEMS>
+__global__ void fwht_register_tile_kernel(T* __restrict__ data,
+                                          size_t n,
+                                          unsigned int tile_size,
+                                          size_t batch_size) {
+    extern __shared__ unsigned char fwht_register_tile_shared[];
+    T* smem = reinterpret_cast<T*>(fwht_register_tile_shared);
+
+    const size_t transform_idx = blockIdx.y;
+    if (transform_idx >= batch_size) return;
+
+    const unsigned int threads = blockDim.x;
+    const unsigned int tid = threadIdx.x;
+    const size_t tile_base = transform_idx * n +
+                             static_cast<size_t>(blockIdx.x) * tile_size;
+
+    T reg[ELEMS];
+#pragma unroll
+    for (int k = 0; k < ELEMS; ++k) {
+        reg[k] = data[tile_base + tid + static_cast<size_t>(k) * threads];
+    }
+
+    /* Strides that are multiples of the block width: purely intra-thread. */
+#pragma unroll
+    for (int d = 1; d < ELEMS; d <<= 1) {
+#pragma unroll
+        for (int k = 0; k < ELEMS; ++k) {
+            if ((k & d) == 0) {
+                const T u = reg[k];
+                const T v = reg[k + d];
+                reg[k] = u + v;
+                reg[k + d] = u - v;
+            }
+        }
+    }
+
+    /* Strides inside one warp: exchange through registers, no barrier. */
+    for (unsigned int h = 1u; h < 32u && h < threads; h <<= 1) {
+        const bool low = ((tid & h) == 0u);
+#pragma unroll
+        for (int k = 0; k < ELEMS; ++k) {
+            const T other = __shfl_xor_sync(0xffffffffu, reg[k], h, 32);
+            reg[k] = low ? (reg[k] + other) : (other - reg[k]);
+        }
+    }
+
+    /* Strides that cross warps: the only ones that need shared memory. */
+    for (unsigned int h = 32u; h < threads; h <<= 1) {
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < ELEMS; ++k) {
+            smem[tid + static_cast<unsigned int>(k) * threads] = reg[k];
+        }
+        __syncthreads();
+        const unsigned int partner = tid ^ h;
+        const bool low = ((tid & h) == 0u);
+#pragma unroll
+        for (int k = 0; k < ELEMS; ++k) {
+            const T other = smem[partner + static_cast<unsigned int>(k) * threads];
+            reg[k] = low ? (reg[k] + other) : (other - reg[k]);
+        }
+    }
+
+#pragma unroll
+    for (int k = 0; k < ELEMS; ++k) {
+        data[tile_base + tid + static_cast<size_t>(k) * threads] = reg[k];
+    }
+}
+
+/* Size the register tile against the three limits that actually bind:
+ * at most 64 bytes of registers per thread before nvcc spills, at most
+ * max_threads per block, and a shared tile inside the 48 KB a block gets
+ * without opting in. A bigger tile means fewer kernel launches, and each
+ * launch costs a full pass over global memory. Returns 0 when nothing fits. */
+static size_t fwht_register_tile_size(size_t n,
+                                      size_t elem_bytes,
+                                      unsigned int max_threads,
+                                      unsigned int* out_threads) {
+    const size_t max_smem_bytes = 49152u;
+    const size_t max_reg_bytes = 64u;
+
+    /* 4-byte elements only. Measured on an RTX 4090 at n=8192, against the
+     * shared-memory kernel's 0.274 ms: doubles lose at 16 elements per thread
+     * (0.395 ms) and again at 8 (0.411 ms), while floats win in both shapes.
+     * Whatever the register path buys, fp64 does not get it. */
+    if (elem_bytes != 4u) return 0u;
+
+    size_t elems = max_reg_bytes / elem_bytes;
+    while (elems > 1u && (elems & (elems - 1u)) != 0u) elems &= elems - 1u;
+    if (elems == 0u) return 0u;
+
+    size_t tile = n;
+    if (tile > max_smem_bytes / elem_bytes) tile = max_smem_bytes / elem_bytes;
+    if (tile > elems * max_threads) tile = elems * max_threads;
+    while (tile > 1u && (tile & (tile - 1u)) != 0u) tile &= tile - 1u;
+    if (tile == 0u) return 0u;
+
+    size_t threads = tile / elems;
+    if (threads < 32u) {
+        threads = 32u;
+        if (tile < threads) return 0u;
+    }
+    if (threads > max_threads || tile % threads != 0u) return 0u;
+
+    *out_threads = static_cast<unsigned int>(threads);
+    return tile;
+}
+
+/* Launch the register-tile kernel when the tile divides evenly into a
+ * supported power-of-two register count. Returns false when it does not, so
+ * the caller can fall back to the shared-memory kernel. */
+template <typename T>
+static bool fwht_launch_register_tile(T* d_data,
+                                      size_t n,
+                                      size_t tile_size,
+                                      unsigned int threads,
+                                      unsigned int tile_blocks,
+                                      unsigned int batch,
+                                      cudaStream_t stream) {
+    if (threads == 0u || threads % 32u != 0u) return false;
+    if (tile_size % threads != 0u) return false;
+    const size_t elems = tile_size / threads;
+    if ((elems & (elems - 1u)) != 0u) return false;
+
+    /* Each thread holds elems values in registers. Past about 64 bytes per
+     * thread nvcc spills them to local memory, which is global memory, and the
+     * register path then loses to the shared-memory kernel. Measured on an
+     * RTX 4090 at n=8192: 16 floats per thread is 1.38x faster than shared,
+     * while 16 doubles is 1.44x slower. Hand those shapes back to the caller. */
+    if (elems * sizeof(T) > 64u) return false;
+
+    const dim3 grid(tile_blocks, batch);
+    const size_t smem = tile_size * sizeof(T);
+    switch (elems) {
+        case 4:
+            fwht_register_tile_kernel<T, 4><<<grid, threads, smem, stream>>>(
+                d_data, n, static_cast<unsigned int>(tile_size), batch);
+            return true;
+        case 8:
+            fwht_register_tile_kernel<T, 8><<<grid, threads, smem, stream>>>(
+                d_data, n, static_cast<unsigned int>(tile_size), batch);
+            return true;
+        case 16:
+            fwht_register_tile_kernel<T, 16><<<grid, threads, smem, stream>>>(
+                d_data, n, static_cast<unsigned int>(tile_size), batch);
+            return true;
+        case 32:
+            fwht_register_tile_kernel<T, 32><<<grid, threads, smem, stream>>>(
+                d_data, n, static_cast<unsigned int>(tile_size), batch);
+            return true;
+        default:
+            return false;
+    }
+}
+
 /* Fuse LOG_STAGES consecutive high stages. Each thread owns one offset in a
  * 2^LOG_STAGES by h slab and keeps the slab in registers for its tiny FWHT. */
 template <typename T, unsigned int LOG_STAGES>
@@ -1176,7 +1366,17 @@ static fwht_status_t fwht_launch_large(T* d_data, size_t n, size_t batch_size, c
         ? std::min(g_fwht_block_override, fwht_cuda_max_threads_per_block())
         : std::min(256u, fwht_cuda_max_threads_per_block());
     unsigned int max_grid_x = fwht_cuda_max_grid_x();
-    const size_t tile_size = std::min<size_t>(n, 4096u);
+
+    unsigned int reg_threads = 0u;
+    const size_t reg_tile = g_fwht_legacy_tile
+        ? 0u
+        : fwht_register_tile_size(n, sizeof(T),
+                                  fwht_cuda_max_threads_per_block(), &reg_threads);
+    const bool use_register_tile = (reg_tile >= 32u);
+
+    const size_t tile_size = use_register_tile ? reg_tile
+                                               : std::min<size_t>(n, 4096u);
+    const unsigned int tile_threads = use_register_tile ? reg_threads : threads;
     const unsigned int tile_blocks = static_cast<unsigned int>(n / tile_size);
 
     size_t processed = 0;
@@ -1184,9 +1384,17 @@ static fwht_status_t fwht_launch_large(T* d_data, size_t n, size_t batch_size, c
         const unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
                                    ? CUDA_BATCH_LIMIT
                                    : static_cast<unsigned int>(batch_size - processed);
-        fwht_low_stages_shared_kernel<T><<<dim3(tile_blocks, current), threads,
-                                           tile_size * sizeof(T), stream>>>(
-            d_data + processed * n, n, tile_size, current);
+        bool launched = false;
+        if (use_register_tile) {
+            launched = fwht_launch_register_tile<T>(d_data + processed * n, n,
+                                                    tile_size, tile_threads,
+                                                    tile_blocks, current, stream);
+        }
+        if (!launched) {
+            fwht_low_stages_shared_kernel<T><<<dim3(tile_blocks, current), threads,
+                                               tile_size * sizeof(T), stream>>>(
+                d_data + processed * n, n, tile_size, current);
+        }
         CUDA_CHECK(cudaGetLastError());
         processed += current;
     }
@@ -3025,24 +3233,35 @@ __device__ __forceinline__ uint16_t float_to_fp16(float f) {
 }
 
 /*
- * FP16 Tensor Core Path - Native __half Implementation
- * 
- * Current Status: Working correctly with scalar operations (__hadd/__hsub)
- * Performance: 4.12× speedup for batch_size=1024, 6.5× for large single transforms
- * 
- * TODO for Tensor Core MMA optimization (Meta's approach):
- * - Requires mma.sync.aligned.m16n8k16 PTX instructions
- * - Need proper Hadamard 16×16 matrix generation (Meta's had_16 bit patterns)
- * - Column-major data layout (256 elements/warp, not row-major)
- * - Warp shuffle operations for coalescing (__shfl_xor_sync)
- * - Register fragment management (4 regs × 32 threads = 128 fp16 pairs)
- * - Multi-iteration MMA for sizes >256 with proper transpose operations
- * - Meta achieves 12.81 GOps/s with this approach vs our current ~4× speedup
- * 
- * Complexity: Meta's implementation is 749 lines with careful bit manipulation.
- * Attempting direct port caused "illegal instruction" errors on SM 12.0 (RTX 5090).
- * Would need SM-specific tuning and extensive testing.
+ * FP16 path.
+ *
+ * Two kernels serve fp16 batches, and launch_fp16_butterfly_kernel() below
+ * chooses between them:
+ *
+ *  - Tensor Core MMA, implemented in fwht_cuda_fp16.cuh. It issues
+ *    mma.sync.aligned.m16n8k16 PTX over the had_16 bit patterns, with
+ *    __shfl_xor_sync for coalescing, and covers n = 256 to 32768. The device
+ *    code needs SM 8.0 or newer, so fwht_cuda_fp16.cuh compiles stubs below
+ *    that (FWHT_TENSOR_CORE_DISABLED_FOR_ARCH).
+ *
+ *  - The scalar half-precision butterfly defined below, which handles
+ *    n <= 1024 whenever the MMA path is not used.
+ *
+ * The two ranges overlap but do not cover each other: no kernel here handles
+ * n > 1024 without Tensor Cores. launch_fp16_butterfly_kernel() reports which
+ * kernel it launched, or that it launched none, so that case cannot pass for
+ * a completed transform.
+ *
+ * fwht_batch_f16_cuda_device() gates this path on SM 8.0 to 9.x and on the
+ * supported sizes, and falls back to the fp32 conversion wrapper otherwise.
  */
+
+/* Which kernel, if any, launch_fp16_butterfly_kernel() launched. */
+typedef enum {
+    FWHT_FP16_LAUNCH_NONE = 0,         /* nothing launched; the caller must fall back */
+    FWHT_FP16_LAUNCH_TENSOR_CORE,      /* Tensor Core MMA path */
+    FWHT_FP16_LAUNCH_SCALAR_BUTTERFLY  /* scalar half-precision butterfly */
+} fwht_fp16_launch_t;
 
 /* FP16 butterfly kernel - native half precision, works for all sizes ≤1024 */
 __global__ void hadamard_transform_fp16_butterfly(
@@ -3076,15 +3295,17 @@ __global__ void hadamard_transform_fp16_butterfly(
     reinterpret_cast<__half*>(data)[tid] = shared[tid];
 }
 
-bool launch_fp16_butterfly_kernel(b16* data, size_t n, size_t batch_size, cudaStream_t stream) {
+fwht_fp16_launch_t launch_fp16_butterfly_kernel(b16* data, size_t n, size_t batch_size, cudaStream_t stream) {
     if (n >= 256) {
         if (launch_meta_hadamard_fp16(data, n, batch_size, stream)) {
-            return true;
+            return FWHT_FP16_LAUNCH_TENSOR_CORE;
         }
     }
 
     if (n > 1024) {
-        return false;
+        /* The Tensor Core path declined and the scalar butterfly cannot reach
+         * this size, so the data is left untransformed. */
+        return FWHT_FP16_LAUNCH_NONE;
     }
 
     // Fallback to scalar butterfly for smaller sizes or when tensor cores unavailable
@@ -3092,7 +3313,7 @@ bool launch_fp16_butterfly_kernel(b16* data, size_t n, size_t batch_size, cudaSt
     for (size_t i = 0; i < batch_size; ++i) {
         hadamard_transform_fp16_butterfly<<<1, n, smem, stream>>>(data + i * n, n);
     }
-    return false;
+    return FWHT_FP16_LAUNCH_SCALAR_BUTTERFLY;
 }
 
 int fwht_batch_f16_cuda_device_tensorcore(const uint16_t* d_in, uint16_t* d_out, size_t n, size_t batch_size) {
@@ -3111,7 +3332,13 @@ int fwht_batch_f16_cuda_device_tensorcore(const uint16_t* d_in, uint16_t* d_out,
     }
     
     cudaStream_t stream = 0;
-    bool used_tensor_core = launch_fp16_butterfly_kernel(d_out, n, batch_size, stream);
+    fwht_fp16_launch_t launched = launch_fp16_butterfly_kernel(d_out, n, batch_size, stream);
+    if (launched == FWHT_FP16_LAUNCH_NONE) {
+        /* No kernel ran, so d_out still holds the untransformed input. Report
+         * this instead of returning success, so that the caller falls back to
+         * the conversion path. */
+        return FWHT_ERROR_INVALID_SIZE;
+    }
     err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "Tensor Core launch failed for n=%zu, batch=%zu: %s\n", n, batch_size, cudaGetErrorString(err));

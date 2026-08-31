@@ -101,7 +101,12 @@ typedef struct {
     bool dry_run;
     bool allow_any_difference;
     bool verbose;
+    bool allow_equal_tweaks;
     bool key_T2_is_set;
+    /* --fixed-tweak: hold T1 (and T2 in U-shape mode) at the supplied values
+       while only K is redrawn per sample, so the spread over samples isolates
+       the master key from the tweak. */
+    bool fixed_tweak;
     bool rounds_r1_is_set;
     bool rounds_r2_is_set;
     bool ushape_mode;
@@ -133,11 +138,15 @@ static void print_usage(const char* program) {
             "  --rounds <n>                 Number of BEANIE rounds (2-9). Default R1/R2 in U-shape mode.\n"
             "  --key-K <hex128>             128-bit cipher key K in hexadecimal (32 hex chars).\n"
             "  --key-T <hex128>             128-bit tweak T1 in hexadecimal (32 hex chars).\n"
-            "  --key-T2 <hex128>            U-shape mode: second tweak T2 (defaults to --key-T).\n"
+            "  --key-T2 <hex128>            U-shape mode: second tweak T2 (must differ from --key-T).\n"
             "                               Only valid together with --key-K/--key-T.\n"
             "  --rounds-r1 <n>              U-shape mode: forward round count R1 (defaults to --rounds).\n"
             "  --rounds-r2 <n>              U-shape mode: backward round count R2 (defaults to --rounds).\n"
             "  --num-keys <n>               Use n uniformly random (K, T) pairs and report RMS.\n"
+            "  --fixed-tweak                With --num-keys, hold T1 (and T2 in U-shape mode) at the\n"
+            "                               supplied values and redraw only K, so the spread over keys\n"
+            "                               isolates the master key. Requires --key-T (and --key-T2 in\n"
+            "                               U-shape mode) and is incompatible with --key-K.\n"
             "                               In U-shape mode, T2 is independently sampled per key.\n"
             "  --seed <u64>                 Seed for the random master-key generator.\n"
             "  --input-difference <hex32>   Fix one input difference and compute all output-mask coefficients.\n"
@@ -150,6 +159,7 @@ static void print_usage(const char* program) {
             "  --top <n>                    Print the strongest n masks by absolute value (default: 16).\n"
             "  --codebook                   Precompute the needed codebook instead of streaming.\n"
             "  --allow-any-difference       Bypass the Hamming-weight 1 or 2 guideline check.\n"
+            "  --allow-equal-tweaks         Permit T2 = T1 in U-shape mode (diagnostic only).\n"
             "  --verbose                    In pinned-pair RMS mode, also print each per-key coefficient.\n"
             "  --csv-out <path>             Save per-key values to a CSV file for plotting.\n"
             "  --dry-run                    Print the planned analysis and memory estimate, then exit.\n"
@@ -164,7 +174,6 @@ static void print_usage(const char* program) {
             "  Pinned-pair mode (--input-difference + --output-mask) skips the spectrum but iterates 2^32 values.\n"
             "  U-shape mode (beanie_cipher.pdf): giving --key-T2 and/or --rounds-r1/--rounds-r2 analyzes\n"
             "  U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)) instead of a plain R-round encryption/decryption.\n"
-            "  U-shape pinned-pair mode (--input-difference + --output-mask) does not support --backend gpu.\n"
             "\n"
             "Examples:\n"
             "  %s --rounds 5 --key-K 0x0000...0000 --key-T 0x0000...0000 --input-difference 0x00000001 --dry-run\n"
@@ -301,8 +310,8 @@ static void generate_random_tweak(uint64_t* state, uint8_t out_tweak[BEANIE_EXAC
     }
 }
 
-/* Resolves T2 for one key sample: fixed-key mode uses --key-T2 (or T1 if not
-   given), random mode draws an independent tweak from the RNG stream. */
+/* Resolves T2 for one key sample. Random U-shape samples reject the degenerate
+    T2 = T1 case required to be absent in the attacker model. */
 static void resolve_tweak_T2(const beanie_dl_options_t* options,
                              const uint8_t master_key[BEANIE_EXACT_KEY_BYTES],
                              uint64_t* random_state,
@@ -312,8 +321,36 @@ static void resolve_tweak_T2(const beanie_dl_options_t* options,
                options->key_T2_is_set ? options->key_T2 : options->key_T,
                BEANIE_EXACT_TWEAKEY_HALF_BYTES);
     } else {
-        (void)master_key;
-        generate_random_tweak(random_state, out_tweak_T2);
+        do {
+            generate_random_tweak(random_state, out_tweak_T2);
+        } while (memcmp(out_tweak_T2,
+                        master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                        BEANIE_EXACT_TWEAKEY_HALF_BYTES) == 0);
+    }
+}
+
+/* Draws one multi-key sample. The random draws happen unconditionally so that a
+   --fixed-tweak run and a plain run under the same --seed walk the identical K
+   sequence; --fixed-tweak then overwrites the tweak halves with the pinned
+   values, leaving K as the only quantity that varies across samples. */
+static void sample_key_and_tweaks(const beanie_dl_options_t* options,
+                                  uint64_t* random_state,
+                                  uint8_t out_master_key[BEANIE_EXACT_KEY_BYTES],
+                                  uint8_t out_tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES]) {
+    if (options->key_is_set) {
+        memcpy(out_master_key,      options->key_K, BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+        memcpy(out_master_key + 16, options->key_T, BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+    } else {
+        generate_random_key(random_state, out_master_key);
+    }
+    if (options->ushape_mode) {
+        resolve_tweak_T2(options, out_master_key, random_state, out_tweak_T2);
+    }
+    if (options->fixed_tweak) {
+        memcpy(out_master_key + 16, options->key_T, BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+        if (options->ushape_mode) {
+            memcpy(out_tweak_T2, options->key_T2, BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+        }
     }
 }
 
@@ -440,9 +477,9 @@ static void print_plan_ushape(const beanie_dl_options_t* options) {
     printf("  U-shape mode: U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P))\n");
     printf("    R1 (forward/encrypt): %u\n", options->rounds_r1);
     printf("    R2 (backward/decrypt): %u\n", options->rounds_r2);
-    if (options->key_is_set) {
+    if (options->key_is_set || options->fixed_tweak) {
         format_u128_hex(options->key_T2_is_set ? options->key_T2 : options->key_T, t2_buf, sizeof(t2_buf));
-        printf("    key-T2: %s\n", t2_buf);
+        printf("    key-T2: %s (held fixed)\n", t2_buf);
     } else {
         printf("    key-T2: independently sampled per key\n");
     }
@@ -460,7 +497,13 @@ static void print_plan_pinned(const beanie_dl_options_t* options) {
         printf("  key-K: %s\n", k_buf);
         printf("  key-T1: %s\n", t_buf);
     } else {
-        printf("  master keys: %zu uniformly random (K, T) pairs\n", options->key_count);
+        if (options->fixed_tweak) {
+            format_u128_hex(options->key_T, t_buf, sizeof(t_buf));
+            printf("  master keys: %zu uniformly random K, tweak held fixed\n", options->key_count);
+            printf("  key-T1: %s (held fixed)\n", t_buf);
+        } else {
+            printf("  master keys: %zu uniformly random (K, T) pairs\n", options->key_count);
+        }
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
         if (options->key_count > 1u) printf("  aggregation: RMS over keys\n");
     }
@@ -486,7 +529,13 @@ static void print_plan(const beanie_dl_options_t* options,
         printf("  key-K: %s\n", k_buf);
         printf("  key-T1: %s\n", t_buf);
     } else {
-        printf("  master keys: %zu uniformly random (K, T) pairs\n", options->key_count);
+        if (options->fixed_tweak) {
+            format_u128_hex(options->key_T, t_buf, sizeof(t_buf));
+            printf("  master keys: %zu uniformly random K, tweak held fixed\n", options->key_count);
+            printf("  key-T1: %s (held fixed)\n", t_buf);
+        } else {
+            printf("  master keys: %zu uniformly random (K, T) pairs\n", options->key_count);
+        }
         printf("  seed: 0x%016" PRIx64 "\n", options->seed);
         if (options->key_count > 1u) printf("  aggregation: RMS over keys\n");
     }
@@ -742,6 +791,10 @@ static int parse_options(int argc, char** argv, beanie_dl_options_t* options) {
             options->key_T2_is_set = true;
             continue;
         }
+        if (strcmp(arg, "--fixed-tweak") == 0) {
+            options->fixed_tweak = true;
+            continue;
+        }
         if (strcmp(arg, "--rounds-r1") == 0) {
             if (++index >= argc || !parse_rounds(argv[index], &options->rounds_r1)) {
                 fprintf(stderr, "Error: --rounds-r1 expects an integer in [2, 9].\n");
@@ -853,6 +906,10 @@ static int parse_options(int argc, char** argv, beanie_dl_options_t* options) {
             options->allow_any_difference = true;
             continue;
         }
+        if (strcmp(arg, "--allow-equal-tweaks") == 0) {
+            options->allow_equal_tweaks = true;
+            continue;
+        }
         if (strcmp(arg, "--verbose") == 0)           { options->verbose = true; continue; }
         if (strcmp(arg, "--csv-out") == 0) {
             if (++index >= argc) {
@@ -869,11 +926,26 @@ static int parse_options(int argc, char** argv, beanie_dl_options_t* options) {
     }
 
     options->key_is_set = key_K_is_set && key_T_is_set;
-    if (key_K_is_set != key_T_is_set) {
+    if (options->fixed_tweak) {
+        /* --fixed-tweak pins the tweaks and varies K, so it needs the multi-key
+           sampler, an explicit T1, and no pinned K. */
+        if (!options->key_count_is_set) {
+            fprintf(stderr, "Error: --fixed-tweak requires --num-keys.\n");
+            return -1;
+        }
+        if (key_K_is_set) {
+            fprintf(stderr, "Error: --fixed-tweak varies K across samples, so --key-K cannot be combined with it.\n");
+            return -1;
+        }
+        if (!key_T_is_set) {
+            fprintf(stderr, "Error: --fixed-tweak requires --key-T to name the tweak to hold fixed.\n");
+            return -1;
+        }
+    } else if (key_K_is_set != key_T_is_set) {
         fprintf(stderr, "Error: --key-K and --key-T must both be provided together.\n");
         return -1;
     }
-    if (options->key_is_set == options->key_count_is_set) {
+    if (!options->fixed_tweak && options->key_is_set == options->key_count_is_set) {
         fprintf(stderr, "Error: choose exactly one of (--key-K + --key-T) or --num-keys.\n");
         return -1;
     }
@@ -881,8 +953,8 @@ static int parse_options(int argc, char** argv, beanie_dl_options_t* options) {
         fprintf(stderr, "Error: --seed is only valid together with --num-keys.\n");
         return -1;
     }
-    if (options->key_T2_is_set && !options->key_is_set) {
-        fprintf(stderr, "Error: --key-T2 is only valid together with --key-K and --key-T.\n");
+    if (options->key_T2_is_set && !options->key_is_set && !options->fixed_tweak) {
+        fprintf(stderr, "Error: --key-T2 is only valid together with --key-K and --key-T, or with --fixed-tweak.\n");
         return -1;
     }
     if (!options->mode_is_set) {
@@ -912,6 +984,15 @@ static int parse_options(int argc, char** argv, beanie_dl_options_t* options) {
         options->rounds_r1 = options->rounds;
         options->rounds_r2 = options->rounds;
     }
+    if (options->ushape_mode && (options->key_is_set || options->fixed_tweak) &&
+        (!options->key_T2_is_set ||
+         memcmp(options->key_T, options->key_T2, BEANIE_EXACT_TWEAKEY_HALF_BYTES) == 0) &&
+        !options->allow_equal_tweaks) {
+        fprintf(stderr,
+                "Error: U-shape analysis requires --key-T2 different from --key-T; "
+                "use --allow-equal-tweaks only for an identity diagnostic.\n");
+        return -1;
+    }
 
     if (options->backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) {
         fprintf(stderr, "Error: --backend openmp requested but the OpenMP backend is unavailable.\n");
@@ -919,17 +1000,6 @@ static int parse_options(int argc, char** argv, beanie_dl_options_t* options) {
     }
     if (options->backend == FWHT_BACKEND_GPU && !fwht_has_gpu()) {
         fprintf(stderr, "Error: --backend gpu requested but the GPU backend is unavailable.\n");
-        return -1;
-    }
-    if (options->ushape_mode && options->output_mask_is_set &&
-        (options->backend == FWHT_BACKEND_GPU ||
-         (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
-        /* Only the pinned-pair path dispatches to the beanie-specific GPU
-           kernel (single-schedule only); the main spectrum path only uses
-           the backend for the generic WHT transform, which is ushape-agnostic. */
-        fprintf(stderr,
-                "Error: U-shape pinned-pair mode does not support the GPU backend; "
-                "pass --backend cpu or --backend openmp.\n");
         return -1;
     }
     if (!options->allow_any_difference &&
@@ -972,11 +1042,17 @@ static void print_pinned_dl_distribution(const double* values, size_t count, dou
 
     format_abs_power_of_two(rms, rms_buf, sizeof(rms_buf));
     printf("\nStatistics over %zu keys:\n", count);
-    printf("  min  = %+.4e\n", vmin);
-    printf("  max  = %+.4e\n", vmax);
-    printf("  mean = %+.4e\n", vmean);
-    printf("  std  =  %.4e\n", vstd);
-    printf("  rms  =  %s\n",   rms_buf);
+    printf("  min          = %+.4e\n", vmin);
+    printf("  max          = %+.4e\n", vmax);
+    printf("  signed mean  = %+.4e\n", vmean);
+    printf("  std          =  %.4e\n", vstd);
+    printf("  rms          =  %s\n",   rms_buf);
+    if (rms > 0.0) {
+        printf("  mean^2/rms^2 =  %.4f\n", (vmean * vmean) / (rms * rms));
+    }
+    printf("  note: rms is the strength metric; the signed mean is E[c] and\n");
+    printf("        measures sign consistency across keys, not strength.\n");
+    printf("        Figures plot mean|c|, a third and different quantity.\n");
 
     if (vmax - vmin < 1e-300) {
         printf("  (all values identical, no histogram)\n");
@@ -1029,8 +1105,7 @@ static void write_pinned_dl_csv(const char* path,
             options->difference, options->output_mask, options->seed, count);
     fprintf(f, "key_index,key_K_hex,key_T_hex,value,key_T2_hex\n");
     for (i = 0u; i < count; ++i) {
-        /* GPU path stores plain BEANIE_EXACT_KEY_BYTES-stride keys (ushape mode never
-           reaches the GPU path); the CPU path uses PINNED_DL_KEY_STRIDE. */
+          /* U-shape samples append independently sampled T2 after K || T1. */
         const size_t stride = options->ushape_mode ? PINNED_DL_KEY_STRIDE : BEANIE_EXACT_KEY_BYTES;
         const uint8_t* k = keys ? (keys + i * stride) : NULL;
         if (k) {
@@ -1093,7 +1168,9 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
         double* value_output = (values != NULL) ? values : &gpu_single_value;
         double* rms_output   = use_rms ? &gpu_rms : NULL;
 
-        master_keys_buf = (uint8_t*)malloc(effective_key_count * BEANIE_EXACT_KEY_BYTES);
+        const size_t key_stride = options->ushape_mode ? PINNED_DL_KEY_STRIDE : BEANIE_EXACT_KEY_BYTES;
+
+        master_keys_buf = (uint8_t*)malloc(effective_key_count * key_stride);
         if (master_keys_buf == NULL) {
             fprintf(stderr, "Error: unable to allocate master-key workspace for GPU mode.\n");
             free(values);
@@ -1101,28 +1178,27 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
         }
 
         for (key_index = 0u; key_index < effective_key_count; ++key_index) {
-            if (options->key_is_set) {
-                memcpy(master_keys_buf + key_index * BEANIE_EXACT_KEY_BYTES,      options->key_K, 16u);
-                memcpy(master_keys_buf + key_index * BEANIE_EXACT_KEY_BYTES + 16, options->key_T, 16u);
-            } else {
-                generate_random_key(&random_state,
-                                    master_keys_buf + key_index * BEANIE_EXACT_KEY_BYTES);
-            }
+            uint8_t* key_tweak_sample = master_keys_buf + key_index * key_stride;
+
+            sample_key_and_tweaks(options, &random_state, key_tweak_sample,
+                                  options->ushape_mode
+                                      ? key_tweak_sample + BEANIE_EXACT_KEY_BYTES
+                                      : NULL);
         }
 
         fprintf(stderr,
                 "  [gpu] launching fixed-pair differential-linear kernel over %zu key(s)\n",
                 effective_key_count);
 
-        if (beanie_exact_gpu_dl_pinned_coefficients(NULL,
-                                                     options->rounds,
-                                                     master_keys_buf,
-                                                     effective_key_count,
-                                                     options->difference,
-                                                     options->output_mask,
-                                                     value_output,
-                                                     rms_output,
-                                                     options->gpu_device) != FWHT_SUCCESS) {
+          if ((options->ushape_mode
+                 ? beanie_exact_gpu_ushape_dl_pinned_coefficients(
+                     NULL, options->rounds_r1, options->rounds_r2, master_keys_buf,
+                     effective_key_count, options->difference, options->output_mask,
+                     value_output, rms_output, options->gpu_device)
+                 : beanie_exact_gpu_dl_pinned_coefficients(
+                     NULL, options->rounds, master_keys_buf, effective_key_count,
+                     options->difference, options->output_mask, value_output, rms_output,
+                     options->gpu_device)) != FWHT_SUCCESS) {
             fprintf(stderr, "Error: GPU pinned differential-linear computation failed.\n");
             free(master_keys_buf);
             free(values);
@@ -1132,9 +1208,11 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
         if (use_rms) {
             if (options->verbose && values != NULL) {
                 for (key_index = 0u; key_index < effective_key_count; ++key_index) {
-                    format_u128_hex(master_keys_buf + key_index * BEANIE_EXACT_KEY_BYTES,
+                    const uint8_t* key_tweak_sample = master_keys_buf + key_index * key_stride;
+
+                    format_u128_hex(key_tweak_sample,
                                     k_buf, sizeof(k_buf));
-                    format_u128_hex(master_keys_buf + key_index * BEANIE_EXACT_KEY_BYTES + 16,
+                    format_u128_hex(key_tweak_sample + 16,
                                     t_buf, sizeof(t_buf));
                     format_signed_power_of_two(values[key_index], signed_buf, sizeof(signed_buf));
                     format_abs_power_of_two(values[key_index], abs_buf, sizeof(abs_buf));
@@ -1192,15 +1270,7 @@ static int run_pinned_dl(const beanie_dl_options_t* options) {
                 beanie_cipher_ctx_t ctx;
                 double coeff;
 
-                if (options->key_is_set) {
-                    memcpy(master_key,      options->key_K, 16u);
-                    memcpy(master_key + 16, options->key_T, 16u);
-                } else {
-                    generate_random_key(&random_state, master_key);
-                }
-                if (options->ushape_mode) {
-                    resolve_tweak_T2(options, master_key, &random_state, tweak_T2);
-                }
+                sample_key_and_tweaks(options, &random_state, master_key, tweak_T2);
 
                 if (effective_key_count > 1u) {
                     fprintf(stderr, "  [key %zu/%zu]  %.0f%%\r",

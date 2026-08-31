@@ -2294,6 +2294,79 @@ static fwht_status_t beanie_gpu_ushape_discovery_chunk_stable(
     return status;
 }
 
+static fwht_status_t beanie_gpu_ushape_linear_sweep_chunk_rms(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* master_keys,
+    const uint8_t* tweak_T2s,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* selectors,
+    size_t selector_count,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries) {
+    const bool inverse_direction = fixed_input_side != 0;
+    fwht_status_t status;
+    cudaError_t error;
+
+    if (ctx == NULL || master_keys == NULL || tweak_T2s == NULL || selectors == NULL ||
+        out_top_entries == NULL || key_count == 0u || selector_count == 0u ||
+        selector_count > ctx->max_chunk_size || top_k == 0u || top_k > ctx->max_top_k ||
+        top_k > kBeanieTopKMax || (fixed_input_side != 0 && fixed_input_side != 1) ||
+        !beanie_exact_rounds_supported(rounds_r1) ||
+        !beanie_exact_rounds_supported(rounds_r2)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+
+    status = beanie_gpu_ensure_rms_buffer(ctx);
+    if (status != FWHT_SUCCESS) return status;
+    error = cudaMemsetAsync(ctx->d_rms_accum, 0,
+                            selector_count * static_cast<size_t>(kBeanieDomainSize) *
+                                sizeof(*ctx->d_rms_accum),
+                            ctx->stream);
+    if (error != cudaSuccess) return beanie_gpu_error(error, __FILE__, __LINE__);
+
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        beanie_exact_ushape_key_t schedule;
+        const uint8_t* master_key = master_keys + key_index * BEANIE_EXACT_KEY_BYTES;
+
+        if (!beanie_exact_ushape_init_key(
+                &schedule, master_key,
+                master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                rounds_r1, rounds_r2)) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+        status = beanie_gpu_build_ushape_codebook(ctx, &schedule, inverse_direction);
+        if (status != FWHT_SUCCESS) return status;
+
+        for (size_t selector_index = 0u; selector_index < selector_count; ++selector_index) {
+            int64_t* spectrum = ctx->d_spectra +
+                selector_index * static_cast<size_t>(kBeanieDomainSize);
+
+            status = beanie_gpu_fill_selector_spectrum(ctx, rounds_r1,
+                                                        selectors[selector_index],
+                                                        fixed_input_side, 1, false, spectrum);
+            if (status != FWHT_SUCCESS) return status;
+            beanie_gpu_accumulate_rms_kernel<<<beanie_gpu_grid_size(ctx, kBeanieDomainSize),
+                                               kBeanieFwhtThreads, 0u, ctx->stream>>>(
+                ctx->d_rms_accum + selector_index * static_cast<size_t>(kBeanieDomainSize),
+                spectrum, kBeanieDomainSize);
+            error = cudaGetLastError();
+            if (error != cudaSuccess) return beanie_gpu_error(error, __FILE__, __LINE__);
+        }
+    }
+
+    for (size_t selector_index = 0u; selector_index < selector_count; ++selector_index) {
+        status = beanie_gpu_find_rms_topk(
+            ctx, ctx->d_rms_accum + selector_index * static_cast<size_t>(kBeanieDomainSize),
+            key_count, top_k, false, out_top_entries + selector_index * top_k);
+        if (status != FWHT_SUCCESS) return status;
+    }
+    return FWHT_SUCCESS;
+}
+
 static unsigned int beanie_gpu_host_lowest_set_bit(uint32_t value) {
     unsigned int index = 0u;
 
@@ -2368,6 +2441,82 @@ __device__ __forceinline__ uint32_t beanie_gpu_ushape_apply_device(
         backward_round_keys,
         backward_rounds,
         beanie_gpu_encrypt_device(forward_round_keys, forward_rounds, plaintext));
+}
+
+__global__ void beanie_gpu_ushape_pinned_linear_reduce_kernel(
+    const uint32_t* forward_round_keys,
+    unsigned int rounds_r1,
+    const uint32_t* backward_round_keys,
+    unsigned int rounds_r2,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    long long* block_sums) {
+    __shared__ long long tile[kBeanieFwhtThreads];
+    long long local_sum = 0;
+    uint64_t value = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (value < kBeanieDomainSize) {
+        const uint32_t output = beanie_gpu_ushape_apply_device(
+            forward_round_keys, rounds_r1, backward_round_keys, rounds_r2,
+            static_cast<uint32_t>(value));
+        const unsigned int bit = (__popc(static_cast<uint32_t>(value) & input_mask) ^
+                                  __popc(output & output_mask)) & 1u;
+
+        local_sum += bit ? -1LL : 1LL;
+        value += stride;
+    }
+
+    tile[threadIdx.x] = local_sum;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset) tile[threadIdx.x] += tile[threadIdx.x + offset];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) block_sums[blockIdx.x] = tile[0];
+}
+
+__global__ void beanie_gpu_ushape_pinned_dl_reduce_kernel(
+    const uint32_t* forward_round_keys,
+    unsigned int rounds_r1,
+    const uint32_t* backward_round_keys,
+    unsigned int rounds_r2,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    unsigned int split_bit,
+    uint64_t pair_count,
+    long long* block_sums) {
+    __shared__ long long tile[kBeanieFwhtThreads];
+    long long local_sum = 0;
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (pair_index < pair_count) {
+        const uint64_t value = beanie_gpu_expand_zero_bit(pair_index, split_bit);
+        const uint64_t paired = value ^ static_cast<uint64_t>(input_difference);
+        const uint32_t ct0 = beanie_gpu_ushape_apply_device(
+            forward_round_keys, rounds_r1, backward_round_keys, rounds_r2,
+            static_cast<uint32_t>(value));
+        const uint32_t ct1 = beanie_gpu_ushape_apply_device(
+            forward_round_keys, rounds_r1, backward_round_keys, rounds_r2,
+            static_cast<uint32_t>(paired));
+        const unsigned int bit = __popc((ct0 ^ ct1) & output_mask) & 1u;
+
+        local_sum += bit ? -2LL : 2LL;
+        pair_index += stride;
+    }
+
+    tile[threadIdx.x] = local_sum;
+    __syncthreads();
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset) {
+            tile[threadIdx.x] += tile[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0u) {
+        block_sums[blockIdx.x] = tile[0];
+    }
 }
 
 __global__ void beanie_gpu_ushape_cube_output_xor_kernel(
@@ -3408,6 +3557,23 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable(
         NULL, 0u, 0u, NULL, NULL);
 }
 
+fwht_status_t fwht_beanie_gpu_ushape_linear_sweep_chunk_topk(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* master_keys,
+    const uint8_t* tweak_T2s,
+    size_t key_count,
+    int fixed_input_side,
+    const uint32_t* fixed_masks,
+    size_t mask_count,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries) {
+    return beanie_gpu_ushape_linear_sweep_chunk_rms(
+        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
+        fixed_masks, mask_count, top_k, out_top_entries);
+}
+
 fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds_r1,
@@ -3655,6 +3821,248 @@ cleanup:
     if (d_round_keys != NULL) {
         cudaFree(d_round_keys);
     }
+    return status;
+}
+
+fwht_status_t fwht_beanie_gpu_ushape_linear_pinned_correlations(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* key_tweak_samples,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device) {
+    fwht_status_t status;
+    cudaDeviceProp properties;
+    cudaError_t error;
+    uint32_t* d_forward_round_keys = NULL;
+    uint32_t* d_backward_round_keys = NULL;
+    long long* d_block_sums = NULL;
+    long long* h_block_sums = NULL;
+    unsigned int grid_size;
+    double sum_squared = 0.0;
+    size_t key_index;
+
+    (void)ctx;
+    if (key_tweak_samples == NULL || out_values == NULL || key_count == 0u ||
+        !beanie_exact_rounds_supported(rounds_r1) ||
+        !beanie_exact_rounds_supported(rounds_r2)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) return status;
+    error = cudaGetDeviceProperties(&properties, gpu_device);
+    if (error != cudaSuccess) return beanie_gpu_error(error, __FILE__, __LINE__);
+
+    {
+        const uint64_t needed_blocks =
+            (kBeanieDomainSize + kBeanieFwhtThreads - 1u) / kBeanieFwhtThreads;
+        uint64_t block_limit = static_cast<uint64_t>(properties.maxGridSize[0]);
+
+        if (block_limit > kBeanieTopStageBlockCap) block_limit = kBeanieTopStageBlockCap;
+        if (block_limit == 0u) block_limit = 1u;
+        if (needed_blocks < block_limit) block_limit = needed_blocks;
+        grid_size = static_cast<unsigned int>(block_limit == 0u ? 1u : block_limit);
+    }
+    error = cudaMalloc(reinterpret_cast<void**>(&d_forward_round_keys),
+                       BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*d_forward_round_keys));
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_backward_round_keys),
+                           BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*d_backward_round_keys));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_block_sums),
+                           grid_size * sizeof(*d_block_sums));
+    }
+    if (error != cudaSuccess) {
+        status = beanie_gpu_error(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    h_block_sums = static_cast<long long*>(malloc(grid_size * sizeof(*h_block_sums)));
+    if (h_block_sums == NULL) {
+        status = FWHT_ERROR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+
+    for (key_index = 0u; key_index < key_count; ++key_index) {
+        const uint8_t* sample = key_tweak_samples + key_index *
+            (BEANIE_EXACT_KEY_BYTES + BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+        beanie_exact_ushape_key_t schedule;
+        long long accumulation = 0;
+        unsigned int block_index;
+
+        if (!beanie_exact_ushape_init_key(&schedule, sample, sample + 16u, sample + 32u,
+                                           rounds_r1, rounds_r2)) {
+            status = FWHT_ERROR_INVALID_ARGUMENT;
+            goto cleanup;
+        }
+        error = cudaMemcpy(d_forward_round_keys, schedule.forward.round_keys,
+                           BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*d_forward_round_keys),
+                           cudaMemcpyHostToDevice);
+        if (error == cudaSuccess) {
+            error = cudaMemcpy(d_backward_round_keys, schedule.backward.round_keys,
+                               BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*d_backward_round_keys),
+                               cudaMemcpyHostToDevice);
+        }
+        if (error != cudaSuccess) {
+            status = beanie_gpu_error(error, __FILE__, __LINE__);
+            goto cleanup;
+        }
+        beanie_gpu_ushape_pinned_linear_reduce_kernel<<<grid_size, kBeanieFwhtThreads>>>(
+            d_forward_round_keys, rounds_r1, d_backward_round_keys, rounds_r2,
+            input_mask, output_mask, d_block_sums);
+        error = cudaGetLastError();
+        if (error == cudaSuccess) {
+            error = cudaMemcpy(h_block_sums, d_block_sums,
+                               grid_size * sizeof(*h_block_sums), cudaMemcpyDeviceToHost);
+        }
+        if (error != cudaSuccess) {
+            status = beanie_gpu_error(error, __FILE__, __LINE__);
+            goto cleanup;
+        }
+        for (block_index = 0u; block_index < grid_size; ++block_index) {
+            accumulation += h_block_sums[block_index];
+        }
+        out_values[key_index] = static_cast<double>(accumulation) / 4294967296.0;
+        sum_squared += out_values[key_index] * out_values[key_index];
+    }
+    if (out_rms != NULL) *out_rms = sqrt(sum_squared / static_cast<double>(key_count));
+    status = FWHT_SUCCESS;
+
+cleanup:
+    free(h_block_sums);
+    if (d_block_sums != NULL) cudaFree(d_block_sums);
+    if (d_backward_round_keys != NULL) cudaFree(d_backward_round_keys);
+    if (d_forward_round_keys != NULL) cudaFree(d_forward_round_keys);
+    return status;
+}
+
+fwht_status_t fwht_beanie_gpu_ushape_dl_pinned_coefficients(
+    beanie_exact_gpu_context_t* ctx,
+    unsigned int rounds_r1,
+    unsigned int rounds_r2,
+    const uint8_t* key_tweak_samples,
+    size_t key_count,
+    uint32_t input_difference,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device) {
+    fwht_status_t status;
+    cudaDeviceProp properties;
+    cudaError_t error;
+    uint32_t* d_forward_round_keys = NULL;
+    uint32_t* d_backward_round_keys = NULL;
+    long long* d_block_sums = NULL;
+    long long* h_block_sums = NULL;
+    unsigned int grid_size;
+    double sum_squared = 0.0;
+    size_t key_index;
+
+    (void)ctx;
+    if (key_tweak_samples == NULL || out_values == NULL || key_count == 0u ||
+        !beanie_exact_rounds_supported(rounds_r1) ||
+        !beanie_exact_rounds_supported(rounds_r2)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (input_difference == 0u) {
+        for (key_index = 0u; key_index < key_count; ++key_index) out_values[key_index] = 1.0;
+        if (out_rms != NULL) *out_rms = 1.0;
+        return FWHT_SUCCESS;
+    }
+    status = fwht_cuda_select_device(gpu_device);
+    if (status != FWHT_SUCCESS) return status;
+    error = cudaGetDeviceProperties(&properties, gpu_device);
+    if (error != cudaSuccess) return beanie_gpu_error(error, __FILE__, __LINE__);
+
+    {
+        const uint64_t pair_count = kBeanieDomainSize >> 1u;
+        const uint64_t needed_blocks = (pair_count + kBeanieFwhtThreads - 1u) / kBeanieFwhtThreads;
+        uint64_t block_limit = static_cast<uint64_t>(properties.maxGridSize[0]);
+
+        if (block_limit > kBeanieTopStageBlockCap) block_limit = kBeanieTopStageBlockCap;
+        if (block_limit == 0u) block_limit = 1u;
+        if (needed_blocks < block_limit) block_limit = needed_blocks;
+        grid_size = static_cast<unsigned int>(block_limit == 0u ? 1u : block_limit);
+    }
+    error = cudaMalloc(reinterpret_cast<void**>(&d_forward_round_keys),
+                       BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*d_forward_round_keys));
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_backward_round_keys),
+                           BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*d_backward_round_keys));
+    }
+    if (error == cudaSuccess) {
+        error = cudaMalloc(reinterpret_cast<void**>(&d_block_sums),
+                           grid_size * sizeof(*d_block_sums));
+    }
+    if (error != cudaSuccess) {
+        status = beanie_gpu_error(error, __FILE__, __LINE__);
+        goto cleanup;
+    }
+    h_block_sums = static_cast<long long*>(malloc(grid_size * sizeof(*h_block_sums)));
+    if (h_block_sums == NULL) {
+        status = FWHT_ERROR_OUT_OF_MEMORY;
+        goto cleanup;
+    }
+
+    {
+        const unsigned int split_bit = beanie_gpu_host_lowest_set_bit(input_difference);
+        const uint64_t pair_count = kBeanieDomainSize >> 1u;
+
+        for (key_index = 0u; key_index < key_count; ++key_index) {
+            const uint8_t* sample = key_tweak_samples +
+                key_index * (BEANIE_EXACT_KEY_BYTES + BEANIE_EXACT_TWEAKEY_HALF_BYTES);
+            beanie_exact_ushape_key_t schedule;
+            long long accumulation = 0;
+            unsigned int block_index;
+
+            if (!beanie_exact_ushape_init_key(&schedule, sample, sample + 16u, sample + 32u,
+                                               rounds_r1, rounds_r2)) {
+                status = FWHT_ERROR_INVALID_ARGUMENT;
+                goto cleanup;
+            }
+            error = cudaMemcpy(d_forward_round_keys, schedule.forward.round_keys,
+                               BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*d_forward_round_keys),
+                               cudaMemcpyHostToDevice);
+            if (error == cudaSuccess) {
+                error = cudaMemcpy(d_backward_round_keys, schedule.backward.round_keys,
+                                   BEANIE_EXACT_MAX_ROUND_KEYS * sizeof(*d_backward_round_keys),
+                                   cudaMemcpyHostToDevice);
+            }
+            if (error != cudaSuccess) {
+                status = beanie_gpu_error(error, __FILE__, __LINE__);
+                goto cleanup;
+            }
+            beanie_gpu_ushape_pinned_dl_reduce_kernel<<<grid_size, kBeanieFwhtThreads>>>(
+                d_forward_round_keys, rounds_r1, d_backward_round_keys, rounds_r2,
+                input_difference, output_mask, split_bit, pair_count, d_block_sums);
+            error = cudaGetLastError();
+            if (error == cudaSuccess) {
+                error = cudaMemcpy(h_block_sums, d_block_sums,
+                                   grid_size * sizeof(*h_block_sums), cudaMemcpyDeviceToHost);
+            }
+            if (error != cudaSuccess) {
+                status = beanie_gpu_error(error, __FILE__, __LINE__);
+                goto cleanup;
+            }
+            for (block_index = 0u; block_index < grid_size; ++block_index) {
+                accumulation += h_block_sums[block_index];
+            }
+            out_values[key_index] = static_cast<double>(accumulation) / 4294967296.0;
+            sum_squared += out_values[key_index] * out_values[key_index];
+        }
+    }
+    if (out_rms != NULL) *out_rms = sqrt(sum_squared / static_cast<double>(key_count));
+    status = FWHT_SUCCESS;
+
+cleanup:
+    free(h_block_sums);
+    if (d_block_sums != NULL) cudaFree(d_block_sums);
+    if (d_backward_round_keys != NULL) cudaFree(d_backward_round_keys);
+    if (d_forward_round_keys != NULL) cudaFree(d_forward_round_keys);
     return status;
 }
 

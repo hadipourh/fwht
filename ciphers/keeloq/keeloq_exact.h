@@ -247,6 +247,16 @@ fwht_status_t keeloq_exact_gpu_dl_discovery_chunk_stable(
     size_t top_k,
     keeloq_exact_top_entry_t* out_top_entries);
 
+fwht_status_t keeloq_exact_gpu_linear_pinned_correlations(keeloq_exact_gpu_context_t* ctx,
+                                                            unsigned int rounds,
+                                                            const uint64_t* master_keys,
+                                                            size_t key_count,
+                                                            uint32_t input_mask,
+                                                            uint32_t output_mask,
+                                                            double* out_values,
+                                                            double* out_rms,
+                                                            int gpu_device);
+
 fwht_status_t keeloq_exact_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t* ctx,
                                                         unsigned int rounds,
                                                         const uint64_t* master_keys,

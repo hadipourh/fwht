@@ -148,7 +148,7 @@ Interpret GPU measurements by scope: end-to-end timings include transfers, while
 
 The vendored sboxU dependency is pinned to upstream revision `7066b825c979ceefa901e7be3b2afcc63f587bcf`. LibFWHT compares its native Boolean `cpp_walsh_transform` with forced `FWHT_BACKEND_CPU`, using the same $0 \mapsto +1$, $1 \mapsto -1$ convention and exact spectrum checks.
 
-The macOS scalar run uses 20 balanced paired samples per size, with 10 measurements in each library order and a 250 ms minimum sample target. It covers $2^{10}$ through $2^{29}$; the full data are in [bench/sboxu_macos_scalar_paired_20260717.csv](bench/sboxu_macos_scalar_paired_20260717.csv).
+The macOS scalar run uses 20 balanced paired samples per size, with 10 measurements in each library order and a 250 ms minimum sample target. It covers $2^{10}$ through $2^{29}$; the full data are in [bench/m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv](bench/m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv).
 
 | n | sboxU median (us/transform) | LibFWHT median (us/transform) | Paired throughput |
 | --: | --: | --: | --: |
@@ -188,3 +188,10 @@ libfwht/
 ## License and Support
 
 LibFWHT is distributed under the [GNU GPL v3.0](LICENSE). Report bugs or propose changes through this repository.
+
+The fp16 Tensor Core kernels are adapted from Meta's HadaCore implementation in
+the public `meta-pytorch/applied-ai` repository, which is BSD 3-Clause licensed
+and therefore GPL-3.0 compatible. A reference copy of the upstream
+implementation is kept under `meta/` for benchmarking. See
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for the notice this requires
+and for exactly which files derive from it.

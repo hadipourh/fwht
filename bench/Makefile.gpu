@@ -1,0 +1,38 @@
+# Standalone GPU benchmark for LibFWHT.
+#
+# Figure 3 of the paper is a LibFWHT-only CUDA characterization: GPU mode
+# validates each size against LibFWHT's own forced-CPU result and never calls
+# sboxU. This build therefore needs no sboxU checkout.
+#
+#   make -C bench -f Makefile.gpu
+#   ./build/fwht_gpu_bench --mode gpu --min-exp 10 --max-exp 30 \
+#       --samples 20 --min-sample-ms 100 --csv <path>
+
+ROOT_DIR := ..
+BUILD_DIR := $(ROOT_DIR)/build
+TARGET := $(BUILD_DIR)/fwht_gpu_bench
+SRC := $(ROOT_DIR)/bench/compare_sboxu_fwht_parallel.cpp
+FWHT_STATIC := $(ROOT_DIR)/lib/libfwht.a
+
+CUDA_PATH ?= $(patsubst %/bin/nvcc,%,$(shell command -v nvcc))
+CXX ?= c++
+CXXFLAGS ?= -O3 -std=c++20 -Wall -Wextra
+CPPFLAGS := -I$(ROOT_DIR)/include -DUSE_CUDA -I$(CUDA_PATH)/include
+LDFLAGS := -L$(CUDA_PATH)/lib64 -lcudart
+
+ifneq ($(shell uname -s),Darwin)
+CXXFLAGS += -fopenmp
+LDFLAGS += -fopenmp
+endif
+
+all: $(TARGET)
+
+$(TARGET): $(SRC) $(FWHT_STATIC)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $(SRC) $(FWHT_STATIC) $(LDFLAGS) -o $@
+	@echo "Built $@ (GPU-only, no sboxU)"
+
+clean:
+	rm -f $(TARGET)
+
+.PHONY: all clean

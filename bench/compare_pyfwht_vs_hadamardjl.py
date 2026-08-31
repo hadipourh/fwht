@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import csv
 import os
 import subprocess
 import sys
@@ -67,6 +68,12 @@ def parse_args() -> argparse.Namespace:
         help="Set JULIA_NUM_THREADS (defaults to detected CPU cores)",
     )
     parser.add_argument(
+        "--csv",
+        type=Path,
+        default=None,
+        help="Write the per-size results to this CSV file",
+    )
+    parser.add_argument(
         "--py-backend",
         default="auto",
         help="pyfwht backend to use (one of: {}), defaults to AUTO".format(
@@ -114,7 +121,7 @@ def run_pyfwht(
         if ctx is not None:
             ctx.transform(buf)
         else:
-            fwht.transform(buf, backend=backend)
+            fwht.fwht_f64_backend(buf, backend)
     elapsed = (time.perf_counter() - start) / repeat
     return {"output": buf.copy(), "time": elapsed}
 
@@ -301,6 +308,22 @@ def main() -> None:
         print("Hadamard.jl was never faster in this sweep.")
 
     print(f"Max |diff|: {worst_err:.3e}")
+
+    if args.csv:
+        args.csv.parent.mkdir(parents=True, exist_ok=True)
+        with args.csv.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["n", "log2_n", "repeat", "julia_threads", "py_backend",
+                             "pyfwht_mean_s", "hadamardjl_mean_s",
+                             "pyfwht_over_hadamardjl", "max_abs_diff", "correctness"])
+            for res in results:
+                ratio = res["jl_time"] / res["py_time"] if res["py_time"] > 0 else float("inf")
+                writer.writerow([res["n"], res["power"], args.repeat, args.julia_threads,
+                                 py_backend.name,
+                                 f"{res['py_time']:.9f}", f"{res['jl_time']:.9f}",
+                                 f"{ratio:.6f}", f"{res['max_err']:.3e}",
+                                 "PASS" if res["passed"] else "FAIL"])
+        print(f"Wrote {args.csv}")
 
 
 if __name__ == "__main__":

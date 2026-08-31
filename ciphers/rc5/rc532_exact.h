@@ -89,6 +89,11 @@ fwht_status_t rc532_exact_linear_output_spectrum_from_input_mask(
     fwht_context_t* ctx,
     double* spectrum,
     size_t spectrum_length);
+fwht_status_t rc532_exact_linear_pinned_correlation(
+    const rc532_exact_key_t* schedule,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_correlation);
 fwht_status_t rc532_exact_fill_dl_output_histogram(
     const rc532_exact_key_t* schedule,
     uint32_t input_difference,
@@ -129,6 +134,12 @@ fwht_status_t rc532_exact_gpu_linear_output_spectrum_from_input_mask(
     uint32_t input_mask,
     double* spectrum,
     size_t spectrum_length,
+    int gpu_device);
+fwht_status_t rc532_exact_gpu_linear_pinned_correlation(
+    const rc532_exact_key_t* schedule,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_correlation,
     int gpu_device);
 fwht_status_t rc532_exact_gpu_dl_output_spectrum_from_input_difference(
     const rc532_exact_key_t* schedule,
@@ -230,6 +241,41 @@ fwht_status_t rc532_exact_gpu_cube_output_walsh(
     uint32_t cube_mask,
     double* out_walsh,
     size_t walsh_length,
+    int gpu_device);
+
+/* Device-resident multi-key DL top-k discovery, mirroring speck32_exact's
+ * gpu_dl_window_topk: computes the exact DL output spectrum for each of
+ * key_count schedules (all sharing the same offset/rounds window), keeping
+ * every intermediate buffer on device and aggregating RMS or STABLE scores
+ * across keys without ever transferring a full 2^32-entry spectrum to host.
+ * Only the top_k highest-scoring output masks (top_k <= 64) are copied back. */
+typedef enum {
+    RC532_EXACT_CORRELATION_SIGN_POSITIVE = 0,
+    RC532_EXACT_CORRELATION_SIGN_NEGATIVE = 1,
+    RC532_EXACT_CORRELATION_SIGN_MIXED = 2
+} rc532_exact_correlation_sign_t;
+
+typedef struct {
+    uint32_t mask;
+    double value;
+    double score;
+    double mean_abs;
+    double stddev_abs;
+    uint8_t sign;
+} rc532_exact_top_entry_t;
+
+typedef enum {
+    RC532_EXACT_DISCOVERY_RMS = 0,
+    RC532_EXACT_DISCOVERY_STABLE = 1
+} rc532_exact_discovery_mode_t;
+
+fwht_status_t rc532_exact_gpu_dl_window_topk(
+    const rc532_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    rc532_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    rc532_exact_top_entry_t* out_top_entries,
     int gpu_device);
 
 #ifdef __cplusplus

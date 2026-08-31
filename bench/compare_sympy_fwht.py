@@ -6,8 +6,11 @@ sizes 2^6 through 2^19.
 """
 from __future__ import annotations
 
+import argparse
+import csv
 import sys
 import time
+from pathlib import Path
 from typing import Callable, List, Sequence
 
 import numpy as np
@@ -42,7 +45,7 @@ def run_case(n: int, rng: np.random.Generator) -> dict:
     sympy_out = sympy_transform(values_list)
 
     lib_out = values.copy()
-    fwht.transform(lib_out, backend=fwht.Backend.CPU)
+    fwht.fwht_f64_backend(lib_out, fwht.Backend.CPU)
 
     max_err = float(np.max(np.abs(lib_out - sympy_out)))
     if max_err > 1e-9:
@@ -53,7 +56,7 @@ def run_case(n: int, rng: np.random.Generator) -> dict:
     lib_repeat = 10 if n <= 4096 else 5
 
     sympy_time = benchmark(lambda: sympy_fwht(values_list), repeat=sympy_repeat)
-    lib_time = benchmark(lambda: fwht.transform(values.copy(), backend=fwht.Backend.CPU), repeat=lib_repeat)
+    lib_time = benchmark(lambda: fwht.fwht_f64_backend(values.copy(), fwht.Backend.CPU), repeat=lib_repeat)
 
     speedup = sympy_time / lib_time if lib_time > 0 else float("inf")
     return {
@@ -65,13 +68,24 @@ def run_case(n: int, rng: np.random.Generator) -> dict:
     }
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--min-power", type=int, default=6)
+    parser.add_argument("--max-power", type=int, default=19)
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--csv", type=Path, default=None,
+                        help="write the per-size results to this file")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
+    args = parse_args()
     print("pyfwht vs SymPy FWHT (CPU)")
     print("-" * 50)
-    rng = np.random.default_rng(seed=0)
+    rng = np.random.default_rng(seed=args.seed)
 
     results = []
-    for power in range(6, 20):
+    for power in range(args.min_power, args.max_power + 1):
         n = 1 << power
         print(f"Running n={n} ...", end=" ")
         res = run_case(n, rng)
@@ -92,4 +106,17 @@ if __name__ == "__main__":
         )
 
     best_speedup = max(r["speedup"] for r in results)
-    print("\nLargest observed speedup: {:.2f}×".format(best_speedup))
+    print("\nLargest observed speedup: {:.2f}x".format(best_speedup))
+
+    if args.csv:
+        args.csv.parent.mkdir(parents=True, exist_ok=True)
+        with args.csv.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["n", "log2_n", "sympy_mean_s", "pyfwht_mean_s",
+                             "speedup", "max_abs_diff", "correctness"])
+            for res in results:
+                writer.writerow([res["n"], res["power"],
+                                 f"{res['sympy_time']:.9f}", f"{res['lib_time']:.9f}",
+                                 f"{res['speedup']:.6f}", f"{res['max_err']:.3e}",
+                                 "PASS"])
+        print(f"Wrote {args.csv}")

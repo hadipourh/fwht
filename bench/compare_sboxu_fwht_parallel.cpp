@@ -1,5 +1,16 @@
 #include "fwht.h"
+
+// This benchmark has two independent halves: a host comparison against sboxU and
+// a LibFWHT-only CUDA characterization. Building with neither leaves nothing to
+// measure, so say so rather than emitting a wall of unused-function warnings.
+#if !defined(WITH_SBOXU) && !defined(USE_CUDA)
+#error "define WITH_SBOXU (host comparison) and/or USE_CUDA (GPU benchmark)"
+#endif
+// sboxU is needed only by host mode. GPU mode validates against LibFWHT's
+// own forced-CPU result, so a GPU-only build does not require sboxU.
+#ifdef WITH_SBOXU
 #include "statistics/linear.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -79,7 +90,12 @@ struct GpuResult {
     TimingSummary end_to_end;
 };
 
+#ifdef WITH_SBOXU
+// Keeps the host comparison's return values observable so neither library's
+// batch call can be optimized away. The GPU path validates its own output and
+// needs no sink.
 static volatile int64_t g_result_sink = 0;
+#endif
 
 [[noreturn]] static void die(const char* message) {
     std::fprintf(stderr, "%s\n", message);
@@ -91,10 +107,12 @@ static volatile int64_t g_result_sink = 0;
     std::exit(EXIT_FAILURE);
 }
 
+#ifdef WITH_SBOXU
 static double seconds_between(std::chrono::steady_clock::time_point start,
                               std::chrono::steady_clock::time_point end) {
     return std::chrono::duration<double>(end - start).count();
 }
+#endif  // WITH_SBOXU
 
 static TimingSummary summarize_samples(std::vector<double> values) {
     if (values.empty()) {
@@ -125,6 +143,7 @@ static std::vector<uint8_t> random_bool_table(size_t n, std::mt19937_64& rng) {
     return table;
 }
 
+#ifdef WITH_SBOXU
 static cpp_S_box truth_table_to_sbox(const std::vector<uint8_t>& table,
                                      unsigned int input_bits) {
     std::vector<BinWord> lookup_table(table.size());
@@ -134,6 +153,7 @@ static cpp_S_box truth_table_to_sbox(const std::vector<uint8_t>& table,
     return cpp_S_box(lookup_table, input_bits, 1);
 }
 
+#endif  // WITH_SBOXU
 static std::vector<int32_t> libfwht_walsh_transform(const std::vector<uint8_t>& table) {
     std::vector<int32_t> spectrum(table.size(), 1);
     for (size_t index = 0; index < table.size(); ++index) {
@@ -150,6 +170,7 @@ static std::vector<int32_t> libfwht_walsh_transform(const std::vector<uint8_t>& 
     return spectrum;
 }
 
+#ifdef WITH_SBOXU
 static void require_matching_spectra(const std::vector<Integer>& sboxu_spectrum,
                                      const std::vector<int32_t>& libfwht_spectrum,
                                      size_t n,
@@ -192,6 +213,8 @@ static void check_correctness(const Options& options, std::mt19937_64& rng) {
     std::printf("[ok] all scalar spectra match exactly.\n");
 }
 
+#endif  // WITH_SBOXU
+#ifdef WITH_SBOXU
 static unsigned int available_threads(void) {
 #ifdef _OPENMP
     const int threads = omp_get_max_threads();
@@ -200,11 +223,13 @@ static unsigned int available_threads(void) {
     return 1u;
 #endif
 }
+#endif  // WITH_SBOXU
 
 static bool openmp_available(void) {
     return fwht_has_openmp();
 }
 
+#ifdef WITH_SBOXU
 static const char* strategy_name(HostStrategy strategy) {
     switch (strategy) {
         case HostStrategy::Cpu:
@@ -217,7 +242,9 @@ static const char* strategy_name(HostStrategy strategy) {
             return "unknown";
     }
 }
+#endif  // WITH_SBOXU
 
+#ifdef WITH_SBOXU
 static HostStrategy select_host_strategy(const Options& options, size_t n) {
     if (options.host_strategy == HostStrategy::Cpu) {
         return HostStrategy::Cpu;
@@ -238,6 +265,7 @@ static HostStrategy select_host_strategy(const Options& options, size_t n) {
                ? HostStrategy::Cpu
                : HostStrategy::Openmp;
 }
+#endif  // WITH_SBOXU
 
 static size_t calibrate_iterations(double first_pilot_s,
                                    double second_pilot_s,
@@ -255,6 +283,7 @@ static size_t calibrate_iterations(double first_pilot_s,
     return std::max<size_t>(1u, static_cast<size_t>(iterations));
 }
 
+#ifdef WITH_SBOXU
 static uint64_t saturating_multiply(uint64_t left, uint64_t right) {
     if (left == 0u || right == 0u) {
         return 0u;
@@ -281,7 +310,9 @@ static void print_host_memory_estimate(size_t n, size_t batch_size) {
                 bytes_to_gib(sboxu_bytes),
                 bytes_to_gib(libfwht_bytes));
 }
+#endif  // WITH_SBOXU
 
+#ifdef WITH_SBOXU
 static int64_t run_sboxu_batch(const cpp_S_box& sbox,
                                 size_t n,
                                 size_t iterations,
@@ -497,7 +528,8 @@ static void write_host_csv(const std::vector<HostResult>& results, const std::st
             "libfwht_batch_median_s,libfwht_batch_min_s,libfwht_batch_max_s,"
             "sboxu_median_us_per_transform,libfwht_median_us_per_transform,"
             "libfwht_speed_ratio_median,libfwht_speed_ratio_min,libfwht_speed_ratio_max,"
-            "sboxu_commit,correctness\n";
+            "sboxu_commit,correctness,"
+            "gpu_name,gpu_compute_capability,gpu_memory_mib,cuda_driver_version,cuda_runtime_version\n";
     for (const HostResult& result : results) {
         const double transform_count = static_cast<double>(result.iterations * result.batch_size);
         file << result.n << ','
@@ -523,6 +555,8 @@ static void write_host_csv(const std::vector<HostResult>& results, const std::st
              << SBOXU_GIT_COMMIT << ",PASS\n";
     }
 }
+
+#endif  // WITH_SBOXU
 
 #ifdef USE_CUDA
 struct GpuTimingTotals {
@@ -720,7 +754,49 @@ static void display_gpu_result(const GpuResult& result) {
                 end_to_end_max_us);
 }
 
+
+#ifdef USE_CUDA
+#include <cuda_runtime.h>
+#endif
+
+struct DeviceIdentity {
+    std::string name = "unknown";
+    std::string compute_capability = "unknown";
+    std::string memory_mib = "unknown";
+    std::string driver_version = "unknown";
+    std::string runtime_version = "unknown";
+};
+
+// Recorded into every CSV row so a result can always be traced to the machine
+// that produced it.
+static DeviceIdentity probe_device_identity() {
+    DeviceIdentity identity;
+#ifdef USE_CUDA
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess) {
+        return identity;
+    }
+    cudaDeviceProp properties;
+    if (cudaGetDeviceProperties(&properties, device) == cudaSuccess) {
+        identity.name = properties.name;
+        identity.compute_capability =
+            std::to_string(properties.major) + "." + std::to_string(properties.minor);
+        identity.memory_mib = std::to_string(properties.totalGlobalMem / (1024ull * 1024ull));
+    }
+    int driver = 0;
+    if (cudaDriverGetVersion(&driver) == cudaSuccess) {
+        identity.driver_version = std::to_string(driver);
+    }
+    int runtime = 0;
+    if (cudaRuntimeGetVersion(&runtime) == cudaSuccess) {
+        identity.runtime_version = std::to_string(runtime);
+    }
+#endif
+    return identity;
+}
+
 static void write_gpu_csv(const std::vector<GpuResult>& results, const std::string& path) {
+    const DeviceIdentity identity = probe_device_identity();
     std::ofstream file(path);
     if (!file) {
         std::fprintf(stderr, "failed to open %s for writing\n", path.c_str());
@@ -738,7 +814,8 @@ static void write_gpu_csv(const std::vector<GpuResult>& results, const std::stri
             "libfwht_gpu_kernel_median_us_per_transform,"
             "libfwht_gpu_d2h_median_us_per_transform,"
             "libfwht_gpu_end_to_end_median_us_per_transform,"
-            "sboxu_commit,correctness\n";
+            "sboxu_commit,correctness,"
+            "gpu_name,gpu_compute_capability,gpu_memory_mib,cuda_driver_version,cuda_runtime_version\n";
     for (const GpuResult& result : results) {
         file << result.n << ','
              << __builtin_ctzl(result.n) << ','
@@ -761,7 +838,12 @@ static void write_gpu_csv(const std::vector<GpuResult>& results, const std::stri
              << (1e6 * result.kernel.median_s / result.iterations) << ','
              << (1e6 * result.d2h.median_s / result.iterations) << ','
              << (1e6 * result.end_to_end.median_s / result.iterations) << ','
-             << SBOXU_GIT_COMMIT << ",PASS\n";
+             << SBOXU_GIT_COMMIT << ",PASS,"
+             << identity.name << ','
+             << identity.compute_capability << ','
+             << identity.memory_mib << ','
+             << identity.driver_version << ','
+             << identity.runtime_version << "\n";
     }
 }
 
@@ -908,6 +990,7 @@ int main(int argc, char** argv) {
     std::printf("sboxU commit: %s\n", SBOXU_GIT_COMMIT);
     std::printf("LibFWHT version: %s\n", FWHT_VERSION);
 
+#ifdef WITH_SBOXU
     if (options.mode == BenchmarkMode::Host) {
         std::printf("[info] Host mode measures the same batch of native Boolean WHT calls. "
                     "OpenMP, when selected, distributes independent calls across workers.\n");
@@ -927,6 +1010,11 @@ int main(int argc, char** argv) {
         std::printf("[info] wrote %s\n", options.csv_path.c_str());
         return EXIT_SUCCESS;
     }
+#else
+    if (options.mode == BenchmarkMode::Host) {
+        die("host mode needs sboxU; rebuild with WITH_SBOXU defined");
+    }
+#endif  // WITH_SBOXU
 
     if (!fwht_has_gpu()) {
         die("LibFWHT GPU backend is unavailable; current upstream sboxU has no GPU backend");

@@ -21,7 +21,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  *
- * Version: 2.0.1
+ * Version: 3.0.0
  */
 
 #ifndef FWHT_H
@@ -39,10 +39,10 @@ extern "C" {
  * VERSION INFORMATION
  * ============================================================================ */
 
-#define FWHT_VERSION_MAJOR 2
+#define FWHT_VERSION_MAJOR 3
 #define FWHT_VERSION_MINOR 0
-#define FWHT_VERSION_PATCH 1
-#define FWHT_VERSION "2.0.1"
+#define FWHT_VERSION_PATCH 0
+#define FWHT_VERSION "3.0.0"
 
 /* ============================================================================
  * BACKEND SELECTION
@@ -230,8 +230,17 @@ fwht_status_t fwht_f64_backend(double* data, size_t n, fwht_backend_t backend);
  * FP16 Tensor Core kernels use true FP16 (mma.f16.f16.f16.f16) for optimal
  * performance and accuracy with Walsh-Hadamard transforms.
  * 
- * For Boolean inputs {-1, +1}, WHT produces integer results that FP16 can
- * represent exactly (up to n=32768), achieving zero numerical error.
+ * For Boolean inputs {-1, +1} every intermediate and final value is an integer
+ * of the same parity as n, bounded by n in absolute value. FP16 has an 11-bit
+ * significand, so it represents every integer exactly up to 2048 and every even
+ * integer up to 4096. Exactness is therefore guaranteed only for n <= 4096.
+ *
+ * Above that the kernels still agree with the exact result on most inputs,
+ * because a random Boolean function has coefficients near sqrt(n), far inside
+ * the representable range. They are not guaranteed to: at n=32768 the spacing
+ * between representable values reaches 16, so a large coefficient that is not a
+ * multiple of 16 is rounded, with no error reported. Do not use this path where
+ * an exact spectrum is required; use int32, fp32, or fp64.
  * 
  * Supported sizes: 256, 512, 1024, 2048, 4096, 8192, 16384, 32768
  * ============================================================================ */

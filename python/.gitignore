@@ -77,6 +77,11 @@ dmypy.json
 # Copied C sources for package distribution (generated from parent ../src and ../include)
 /c_src/
 /include/
+# ...except the bundled DLPack header, which is a real dependency rather than a
+# generated copy. Without it the zero-copy GPU entry points are silently left
+# out of the build, because recent PyTorch no longer ships dlpack.h either.
+!/include/dlpack/
+!/include/dlpack/dlpack.h
 
 # Benchmark scripts (development only, not for distribution)
 gpu_benchmark.py

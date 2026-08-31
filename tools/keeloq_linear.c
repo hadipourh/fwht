@@ -734,11 +734,17 @@ static void print_pinned_linear_distribution(const double* values,
 
     format_abs_power_of_two(rms, rms_buf, sizeof(rms_buf));
     printf("\nStatistics over %zu keys:\n", count);
-    printf("  min  = %+.4e\n", vmin);
-    printf("  max  = %+.4e\n", vmax);
-    printf("  mean = %+.4e\n", vmean);
-    printf("  std  =  %.4e\n", vstd);
-    printf("  rms  =  %s\n",   rms_buf);
+    printf("  min          = %+.4e\n", vmin);
+    printf("  max          = %+.4e\n", vmax);
+    printf("  signed mean  = %+.4e\n", vmean);
+    printf("  std          =  %.4e\n", vstd);
+    printf("  rms          =  %s\n",   rms_buf);
+    if (rms > 0.0) {
+        printf("  mean^2/rms^2 =  %.4f\n", (vmean * vmean) / (rms * rms));
+    }
+    printf("  note: rms is the strength metric; the signed mean is E[c] and\n");
+    printf("        measures sign consistency across keys, not strength.\n");
+    printf("        Figures plot mean|c|, a third and different quantity.\n");
 
     if (vmax - vmin < 1e-300) {
         printf("  (all values identical, no histogram)\n");
@@ -808,6 +814,7 @@ static int run_pinned_linear(const keeloq_linear_options_t* options) {
     const size_t effective_key_count = options->key_count_is_set ? options->key_count : 1u;
     const bool use_rms = options->key_count_is_set && options->key_count > 1u;
     const bool save_csv = options->csv_out_is_set && use_rms;
+    const bool use_gpu = fwht_has_gpu();
     uint64_t random_state = 0u;
     double sum_sq = 0.0;
     double* values = NULL;
@@ -823,69 +830,81 @@ static int run_pinned_linear(const keeloq_linear_options_t* options) {
         return 0;
     }
 
-    if (use_rms) {
-        values = (double*)malloc(effective_key_count * sizeof(*values));
-        if (values == NULL) {
-            fprintf(stderr, "Error: unable to allocate per-key values buffer.\n");
-            return 1;
-        }
+    values = (double*)malloc(effective_key_count * sizeof(*values));
+    if (values == NULL) {
+        fprintf(stderr, "Error: unable to allocate per-key values buffer.\n");
+        return 1;
     }
-    if (save_csv) {
-        keys = (uint64_t*)malloc(effective_key_count * sizeof(*keys));
-        if (keys == NULL) {
-            fprintf(stderr, "Error: unable to allocate per-key keys buffer.\n");
-            free(values);
-            return 1;
-        }
+    keys = (uint64_t*)malloc(effective_key_count * sizeof(*keys));
+    if (keys == NULL) {
+        fprintf(stderr, "Error: unable to allocate per-key keys buffer.\n");
+        free(values);
+        return 1;
     }
 
     if (options->key_count_is_set) {
         random_state = options->seed;
     }
 
-    t_start = time(NULL);
-
     for (key_index = 0u; key_index < effective_key_count; ++key_index) {
-        const uint64_t master_key = options->key_is_set
+        keys[key_index] = options->key_is_set
             ? options->key
             : splitmix64_next(&random_state);
-        keeloq_exact_key_t schedule;
-        double corr;
+    }
 
-        if (effective_key_count > 1u) {
-            fprintf(stderr, "  [key %zu/%zu]  %.0f%%\r",
-                    key_index + 1u,
-                    effective_key_count,
-                    100.0 * (double)key_index / (double)effective_key_count);
-            fflush(stderr);
-        }
+    t_start = time(NULL);
+    if (use_gpu) {
+        const fwht_status_t status = keeloq_exact_gpu_linear_pinned_correlations(
+            NULL, options->rounds, keys, effective_key_count, options->mask,
+            options->pinned_mask, values, NULL, options->gpu_device);
 
-        if (!keeloq_exact_init_key_le64(&schedule, master_key, options->rounds)) {
-            fprintf(stderr, "\nError: unable to initialize the KeeLoq key schedule.\n");
+        if (status != FWHT_SUCCESS) {
+            fprintf(stderr, "Error: GPU pinned linear analysis failed: %s.\n",
+                    fwht_error_string(status));
             free(keys);
             free(values);
             return 1;
         }
+    } else {
+        for (key_index = 0u; key_index < effective_key_count; ++key_index) {
+            keeloq_exact_key_t schedule;
 
-        corr = compute_pinned_linear_correlation(&schedule,
-                                                 options->mask,
-                                                 options->pinned_mask);
-        if (keys != NULL)   keys[key_index]   = master_key;
-        if (values != NULL) values[key_index] = corr;
+            if (effective_key_count > 1u) {
+                fprintf(stderr, "  [key %zu/%zu]  %.0f%%\r",
+                        key_index + 1u,
+                        effective_key_count,
+                        100.0 * (double)key_index / (double)effective_key_count);
+                fflush(stderr);
+            }
 
+            if (!keeloq_exact_init_key_le64(&schedule, keys[key_index], options->rounds)) {
+                fprintf(stderr, "\nError: unable to initialize the KeeLoq key schedule.\n");
+                free(keys);
+                free(values);
+                return 1;
+            }
+
+            values[key_index] = compute_pinned_linear_correlation(&schedule,
+                                                                    options->mask,
+                                                                    options->pinned_mask);
+        }
+    }
+
+    for (key_index = 0u; key_index < effective_key_count; ++key_index) {
+        const double corr = values[key_index];
         if (use_rms) {
             sum_sq += corr * corr;
             if (options->verbose) {
                 format_signed_power_of_two(corr, signed_buf, sizeof(signed_buf));
                 format_abs_power_of_two(corr, abs_buf, sizeof(abs_buf));
                 printf("  key[%zu]=0x%016" PRIx64 "  correlation=%s  abs=%s\n",
-                       key_index, master_key, signed_buf, abs_buf);
+                       key_index, keys[key_index], signed_buf, abs_buf);
             }
         } else {
             format_signed_power_of_two(corr, signed_buf, sizeof(signed_buf));
             format_abs_power_of_two(corr, abs_buf, sizeof(abs_buf));
             printf("  key[0]=0x%016" PRIx64 "  correlation=%s  abs=%s\n",
-                   master_key, signed_buf, abs_buf);
+                   keys[key_index], signed_buf, abs_buf);
         }
     }
 

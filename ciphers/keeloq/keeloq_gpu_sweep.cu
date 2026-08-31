@@ -1202,6 +1202,43 @@ __global__ void keeloq_dl_pinned_sum_kernel(const uint16_t* round_keys,
     }
 }
 
+__global__ void keeloq_linear_pinned_sum_kernel(const uint16_t* round_keys,
+                                                 unsigned int rounds,
+                                                 uint32_t input_mask,
+                                                 uint32_t output_mask,
+                                                 uint64_t domain_size,
+                                                 long long* out_sum) {
+    __shared__ long long partial[kThreadsPerBlock];
+    long long local_sum = 0;
+    uint64_t point = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    while (point < domain_size) {
+        const uint32_t plaintext = static_cast<uint32_t>(point);
+        const uint32_t ciphertext = keeloq_encrypt_device(round_keys, rounds, plaintext);
+        const unsigned int bit = (__popc(plaintext & input_mask) ^
+                                  __popc(ciphertext & output_mask)) & 1u;
+
+        local_sum += bit ? -1LL : 1LL;
+        point += stride;
+    }
+
+    partial[threadIdx.x] = local_sum;
+    __syncthreads();
+
+    for (unsigned int offset = blockDim.x >> 1u; offset > 0u; offset >>= 1u) {
+        if (threadIdx.x < offset) {
+            partial[threadIdx.x] += partial[threadIdx.x + offset];
+        }
+        __syncthreads();
+    }
+
+    if (threadIdx.x == 0u) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(out_sum),
+                  static_cast<unsigned long long>(partial[0]));
+    }
+}
+
 static unsigned int keeloq_choose_grid_x(const keeloq_exact_gpu_context_t* ctx,
                                           uint64_t work_items,
                                           unsigned int multiplier,
@@ -2462,6 +2499,119 @@ size_t fwht_keeloq_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v
         return SIZE_MAX;
     }
     return (candidate_count + v2_top_k) * sizeof(KeeLoqGpuV2Candidate);
+}
+
+fwht_status_t fwht_keeloq_gpu_linear_pinned_correlations(
+    keeloq_exact_gpu_context_t* ctx,
+    unsigned int rounds,
+    const uint64_t* master_keys,
+    size_t key_count,
+    uint32_t input_mask,
+    uint32_t output_mask,
+    double* out_values,
+    double* out_rms,
+    int gpu_device) {
+    fwht_status_t status = FWHT_SUCCESS;
+    cudaStream_t stream = NULL;
+    bool stream_created = false;
+    uint16_t* d_round_keys = NULL;
+    long long* d_scalar_sum = NULL;
+    double sum_squared = 0.0;
+
+    if (master_keys == NULL || key_count == 0u || !keeloq_rounds_supported(rounds)) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    if (ctx != NULL) {
+        status = fwht_cuda_select_device(ctx->gpu_device);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        stream = ctx->stream_created ? ctx->stream : 0;
+        status = keeloq_reserve_device_buffer(&ctx->d_round_keys,
+                                               &ctx->d_round_keys_capacity,
+                                               KEELOQ_EXACT_MAX_ROUNDS);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        status = keeloq_reserve_device_buffer(&ctx->d_scalar_sum,
+                                               &ctx->d_scalar_sum_capacity,
+                                               1u);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        d_round_keys = ctx->d_round_keys;
+        d_scalar_sum = ctx->d_scalar_sum;
+    } else {
+        status = fwht_cuda_select_device(gpu_device);
+        if (status != FWHT_SUCCESS) {
+            return status;
+        }
+        KEELOQ_GPU_CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+        stream_created = true;
+        KEELOQ_GPU_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_round_keys),
+                                          KEELOQ_EXACT_MAX_ROUNDS * sizeof(uint16_t)));
+        KEELOQ_GPU_CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&d_scalar_sum),
+                                          sizeof(long long)));
+    }
+
+    for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+        uint16_t host_round_keys[KEELOQ_EXACT_MAX_ROUNDS] = {0};
+        long long host_sum = 0;
+        const unsigned int grid_x = (ctx != NULL)
+            ? keeloq_choose_grid_x(ctx, kKeeLoqBlockDomainSize, 32u, 512u)
+            : 2048u;
+
+        if (!keeloq_init_round_keys_from_le64(master_keys[key_index], rounds, host_round_keys)) {
+            status = FWHT_ERROR_INVALID_ARGUMENT;
+            goto cleanup;
+        }
+        KEELOQ_GPU_CUDA_CHECK_STATUS(cudaMemcpyAsync(d_round_keys,
+                                                      host_round_keys,
+                                                      sizeof(master_keys[key_index]),
+                                                      cudaMemcpyHostToDevice,
+                                                      stream),
+                                      status);
+        KEELOQ_GPU_CUDA_CHECK_STATUS(cudaMemsetAsync(d_scalar_sum,
+                                                      0,
+                                                      sizeof(long long),
+                                                      stream),
+                                      status);
+        keeloq_linear_pinned_sum_kernel<<<grid_x, kThreadsPerBlock, 0, stream>>>(
+            d_round_keys, rounds, input_mask, output_mask, kKeeLoqBlockDomainSize, d_scalar_sum);
+        KEELOQ_GPU_CUDA_CHECK_STATUS(cudaGetLastError(), status);
+        KEELOQ_GPU_CUDA_CHECK_STATUS(cudaMemcpyAsync(&host_sum,
+                                                      d_scalar_sum,
+                                                      sizeof(host_sum),
+                                                      cudaMemcpyDeviceToHost,
+                                                      stream),
+                                      status);
+        KEELOQ_GPU_CUDA_CHECK_STATUS(cudaStreamSynchronize(stream), status);
+
+        const double value = static_cast<double>(host_sum) * kNormalization;
+        if (out_values != NULL) {
+            out_values[key_index] = value;
+        }
+        sum_squared += value * value;
+    }
+
+    if (out_rms != NULL) {
+        *out_rms = sqrt(sum_squared / static_cast<double>(key_count));
+    }
+
+cleanup:
+    if (ctx == NULL) {
+        if (d_scalar_sum != NULL) {
+            cudaFree(d_scalar_sum);
+        }
+        if (d_round_keys != NULL) {
+            cudaFree(d_round_keys);
+        }
+        if (stream_created && stream != NULL) {
+            cudaStreamDestroy(stream);
+        }
+    }
+
+    return status;
 }
 
 fwht_status_t fwht_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t* ctx,

@@ -25,6 +25,27 @@ typedef struct {
     bool correctness_ok;
 } bench_result_t;
 
+/* Optional CSV artifact. The console table stays unchanged; --csv <path> adds a
+   machine-readable copy so the sweep behind the reported speedups is archivable. */
+static FILE *g_csv = NULL;
+static const char *g_csv_mode = "single-thread";
+
+static void open_csv(int argc, char **argv) {
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "--csv") == 0) {
+            g_csv = fopen(argv[i + 1], "w");
+            if (!g_csv) {
+                fprintf(stderr, "cannot open %s for writing\n", argv[i + 1]);
+                exit(EXIT_FAILURE);
+            }
+            fprintf(g_csv, "mode,n,log2_n,threads,iterations,libfwht_backend,"
+                           "libfwht_exec_s,fftw_exec_s,fftw_plan_s,"
+                           "libfwht_over_fftw,max_abs_diff,correctness\n");
+            return;
+        }
+    }
+}
+
 static double monotonic_seconds(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -472,9 +493,27 @@ static void print_result(const bench_result_t* result) {
            winner,
            result->max_diff,
            result->correctness_ok ? "" : "  FAIL");
+
+    if (g_csv) {
+        double log2n = log2((double)result->n);
+        double ratio = result->fftw_exec_s / result->libfwht_exec_s;
+        fprintf(g_csv, "%s,%zu,%.0f,%d,%zu,%s,%.9f,%.9f,%.9f,%.6f,%.3e,%s\n",
+                g_csv_mode,
+                result->n, log2n,
+                result->threads,
+                result->iterations,
+                fwht_backend_name(result->libfwht_backend),
+                result->libfwht_exec_s,
+                result->fftw_exec_s,
+                result->fftw_plan_s,
+                ratio,
+                result->max_diff,
+                result->correctness_ok ? "PASS" : "FAIL");
+    }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    open_csv(argc, argv);
     const size_t sizes[] = {
         ((size_t)1 << 8),  ((size_t)1 << 9),  ((size_t)1 << 10), ((size_t)1 << 11),
         ((size_t)1 << 12), ((size_t)1 << 13), ((size_t)1 << 14), ((size_t)1 << 15),
@@ -513,6 +552,7 @@ int main(void) {
         return EXIT_FAILURE;
     }
 
+    g_csv_mode = "single-thread";
     print_header("Mode: single-thread execution");
     for (size_t i = 0; i < num_sizes; ++i) {
         bench_result_t result;
@@ -536,6 +576,7 @@ int main(void) {
     }
 
     if (max_threads > 1 && fwht_has_openmp() && fftw_threads_available) {
+        g_csv_mode = "forced-openmp";
         print_header("Mode: forced OpenMP threading with max-thread request (apple-to-apple)");
         for (size_t i = 0; i < num_sizes; ++i) {
             bench_result_t result;
@@ -564,5 +605,8 @@ int main(void) {
         fftw_cleanup_threads();
     }
 #endif
+    if (g_csv) {
+        fclose(g_csv);
+    }
     return EXIT_SUCCESS;
 }

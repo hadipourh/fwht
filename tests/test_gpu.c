@@ -716,17 +716,85 @@ static int test_tensor_core_fp16() {
 
 #endif  /* USE_CUDA */
 
+
+/* Benchmark timing.
+ *
+ * Every benchmark below reports the median of BENCH_SAMPLES timed runs on a
+ * monotonic wall clock, after BENCH_WARMUPS untimed runs. An earlier version
+ * used clock(), which measures processor time and understates a GPU run that
+ * blocks in the driver, and it took a single sample per cell.
+ *
+ * The GPU batch benchmarks all time the same region: the transform, the
+ * device-to-host copy, and the synchronisation. The host-to-device copy is
+ * excluded, and it also restores the input before each run so that repeated
+ * transforms do not grow the values out of range.
+ */
+#define BENCH_WARMUPS 2
+#define BENCH_SAMPLES 20
+
+static double bench_now_seconds(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
+
+static int bench_compare_double(const void* a, const void* b) {
+    double x = *(const double*)a;
+    double y = *(const double*)b;
+    return (x > y) - (x < y);
+}
+
+/* Two timings taken from one run: the device-resident transform on its own,
+ * and that transform plus the device-to-host copy. The first measures the
+ * kernel, the second measures what a caller pays when the result has to come
+ * back to the host. Reporting only the second makes every precision look like
+ * a copy, because the copy dominates it.
+ */
+typedef struct {
+    double kernel;
+    double total;
+} bench_gpu_times_t;
+
+static void print_bench_time_cell(double seconds) {
+    char buf[32];
+    if (seconds < 0.0) {
+        snprintf(buf, sizeof(buf), "N/A");
+    } else {
+        snprintf(buf, sizeof(buf), "%.4fs", seconds);
+    }
+    printf("%12s", buf);
+}
+
+/* Kernel times run from under a microsecond to a few milliseconds, so seconds
+ * with four decimals throws away every significant digit at the small sizes. */
+static void print_bench_us_cell(double seconds) {
+    char buf[32];
+    if (seconds < 0.0) {
+        snprintf(buf, sizeof(buf), "N/A");
+    } else {
+        snprintf(buf, sizeof(buf), "%.3fus", seconds * 1e6);
+    }
+    printf("%14s", buf);
+}
+
+static double bench_median(double* samples, int count) {
+    if (count <= 0) return -1.0;
+    qsort(samples, (size_t)count, sizeof(double), bench_compare_double);
+    if (count % 2) return samples[count / 2];
+    return 0.5 * (samples[count / 2 - 1] + samples[count / 2]);
+}
+
 static double benchmark_backend(size_t n, fwht_backend_t backend, int iterations) {
     int32_t* data = (int32_t*)malloc(n * sizeof(int32_t));
     if (!data) return -1.0;
-    
+
     /* Random data */
     for (size_t i = 0; i < n; i++) {
         data[i] = (int32_t)(rand() % 100 - 50);
     }
-    
-    clock_t start = clock();
-    
+
+    double start = bench_now_seconds();
+
     for (int iter = 0; iter < iterations; iter++) {
         fwht_status_t status = fwht_i32_backend(data, n, backend);
         if (status != FWHT_SUCCESS && backend == FWHT_BACKEND_GPU) {
@@ -734,129 +802,286 @@ static double benchmark_backend(size_t n, fwht_backend_t backend, int iterations
             return -1.0; /* GPU not available */
         }
     }
-    
-    clock_t end = clock();
+
+    double elapsed = bench_now_seconds() - start;
     free(data);
-    
-    return (double)(end - start) / CLOCKS_PER_SEC;
+
+    return elapsed;
 }
 
 static double benchmark_batch(size_t n, size_t batch_size, fwht_backend_t backend) {
-    int32_t* data = (int32_t*)malloc(n * batch_size * sizeof(int32_t));
-    if (!data) return -1.0;
-    
-    /* Random data */
-    for (size_t i = 0; i < n * batch_size; i++) {
-        data[i] = (int32_t)(rand() % 100 - 50);
-    }
-    
-    clock_t start = clock();
-    
-    fwht_status_t status;
-    if (backend == FWHT_BACKEND_GPU) {
-        status = fwht_batch_i32_cuda(data, n, batch_size);
-    } else {
-        /* CPU: process sequentially */
-        for (size_t b = 0; b < batch_size; b++) {
-            status = fwht_i32_backend(data + b * n, n, FWHT_BACKEND_CPU);
-            if (status != FWHT_SUCCESS) break;
-        }
-    }
-    
-    clock_t end = clock();
-    free(data);
-    
-    if (status != FWHT_SUCCESS && backend == FWHT_BACKEND_GPU) {
+    size_t total = n * batch_size;
+    int32_t* data = (int32_t*)malloc(total * sizeof(int32_t));
+    int32_t* seed = (int32_t*)malloc(total * sizeof(int32_t));
+    if (!data || !seed) {
+        free(data);
+        free(seed);
         return -1.0;
     }
-    
-    return (double)(end - start) / CLOCKS_PER_SEC;
+
+    /* Random data */
+    for (size_t i = 0; i < total; i++) {
+        seed[i] = (int32_t)(rand() % 100 - 50);
+    }
+
+    double samples[BENCH_SAMPLES];
+    int collected = 0;
+    int failed = 0;
+
+    for (int rep = 0; rep < BENCH_WARMUPS + BENCH_SAMPLES; rep++) {
+        memcpy(data, seed, total * sizeof(int32_t));
+
+        double start = bench_now_seconds();
+        fwht_status_t status = FWHT_SUCCESS;
+        if (backend == FWHT_BACKEND_GPU) {
+            status = fwht_batch_i32_cuda(data, n, batch_size);
+        } else {
+            /* CPU: process sequentially */
+            for (size_t b = 0; b < batch_size; b++) {
+                status = fwht_i32_backend(data + b * n, n, FWHT_BACKEND_CPU);
+                if (status != FWHT_SUCCESS) break;
+            }
+        }
+        double elapsed = bench_now_seconds() - start;
+
+        if (status != FWHT_SUCCESS) {
+            failed = 1;
+            break;
+        }
+        if (rep >= BENCH_WARMUPS) {
+            samples[collected++] = elapsed;
+        }
+    }
+
+    free(data);
+    free(seed);
+
+    if (failed) return -1.0;
+    return bench_median(samples, collected);
 }
 
 #if defined(USE_CUDA)
-static double benchmark_fp32_batch(size_t n, size_t batch_size) {
-    if (!fwht_has_gpu()) return -1.0;
-    if (batch_size == 0 || n == 0 || (n & (n - 1))) return -1.0;
+static bench_gpu_times_t benchmark_i32_gpu_batch(size_t n, size_t batch_size) {
+    bench_gpu_times_t out;
+    out.kernel = -1.0;
+    out.total = -1.0;
+
+    if (!fwht_has_gpu()) return out;
+    if (batch_size == 0 || n == 0 || (n & (n - 1))) return out;
+
+    size_t total = n * batch_size;
+    size_t bytes = total * sizeof(int32_t);
+    int32_t* h_data = (int32_t*)malloc(bytes);
+    if (!h_data) return out;
+
+    for (size_t i = 0; i < total; i++) {
+        h_data[i] = (int32_t)(rand() % 100 - 50);
+    }
+
+    int32_t* d_data = NULL;
+    if (cudaMalloc((void**)&d_data, bytes) != cudaSuccess) {
+        free(h_data);
+        return out;
+    }
+
+    double kernel_samples[BENCH_SAMPLES];
+    double total_samples[BENCH_SAMPLES];
+    int collected = 0;
+    int failed = 0;
+
+    for (int rep = 0; rep < BENCH_WARMUPS + BENCH_SAMPLES; rep++) {
+        /* Untimed: restore the input so repeated transforms stay in range. */
+        if (cudaMemcpy(d_data, h_data, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            failed = 1;
+            break;
+        }
+
+        double start = bench_now_seconds();
+        if (fwht_batch_i32_cuda_device(d_data, n, batch_size) != FWHT_SUCCESS) {
+            failed = 1;
+            break;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            failed = 1;
+            break;
+        }
+        double mid = bench_now_seconds();
+
+        if (cudaMemcpy(h_data, d_data, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            failed = 1;
+            break;
+        }
+        double end = bench_now_seconds();
+
+        if (rep >= BENCH_WARMUPS) {
+            kernel_samples[collected] = mid - start;
+            total_samples[collected] = end - start;
+            collected++;
+        }
+    }
+
+    cudaFree(d_data);
+    free(h_data);
+
+    if (failed || collected == 0) return out;
+    out.kernel = bench_median(kernel_samples, collected);
+    out.total = bench_median(total_samples, collected);
+    return out;
+}
+
+static bench_gpu_times_t benchmark_fp32_batch(size_t n, size_t batch_size) {
+    bench_gpu_times_t out;
+    out.kernel = -1.0;
+    out.total = -1.0;
+
+    if (!fwht_has_gpu()) return out;
+    if (batch_size == 0 || n == 0 || (n & (n - 1))) return out;
 
     size_t total = n * batch_size;
     size_t bytes = total * sizeof(float);
     float* h_data = (float*)malloc(bytes);
-    if (!h_data) return -1.0;
+    if (!h_data) return out;
 
     for (size_t i = 0; i < total; i++) {
         h_data[i] = ((float)rand() / (float)RAND_MAX) * 2.0f - 1.0f;
     }
 
     float* d_data = NULL;
-    cudaError_t err = cudaMalloc((void**)&d_data, bytes);
-    if (err != cudaSuccess) {
+    if (cudaMalloc((void**)&d_data, bytes) != cudaSuccess) {
         free(h_data);
-        return -1.0;
+        return out;
     }
 
-    double elapsed = -1.0;
-    clock_t start = 0;
-    clock_t end = 0;
-    fwht_status_t status;
+    double kernel_samples[BENCH_SAMPLES];
+    double total_samples[BENCH_SAMPLES];
+    int collected = 0;
+    int failed = 0;
 
-    err = cudaMemcpy(d_data, h_data, bytes, cudaMemcpyHostToDevice);
-    if (err != cudaSuccess) goto cleanup;
+    for (int rep = 0; rep < BENCH_WARMUPS + BENCH_SAMPLES; rep++) {
+        /* Untimed: restore the input so repeated transforms stay in range. */
+        if (cudaMemcpy(d_data, h_data, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            failed = 1;
+            break;
+        }
 
-    start = clock();
-    status = fwht_batch_f32_cuda_device(d_data, n, batch_size);
-    if (status != FWHT_SUCCESS) goto cleanup;
+        double start = bench_now_seconds();
+        if (fwht_batch_f32_cuda_device(d_data, n, batch_size) != FWHT_SUCCESS) {
+            failed = 1;
+            break;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            failed = 1;
+            break;
+        }
+        double mid = bench_now_seconds();
 
-    err = cudaMemcpy(h_data, d_data, bytes, cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) goto cleanup;
+        if (cudaMemcpy(h_data, d_data, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            failed = 1;
+            break;
+        }
+        double end = bench_now_seconds();
 
-    err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) goto cleanup;
+        if (rep >= BENCH_WARMUPS) {
+            kernel_samples[collected] = mid - start;
+            total_samples[collected] = end - start;
+            collected++;
+        }
+    }
 
-    end = clock();
-    elapsed = (double)(end - start) / CLOCKS_PER_SEC;
-
-cleanup:
     cudaFree(d_data);
     free(h_data);
-    return elapsed;
+
+    if (failed || collected == 0) return out;
+    out.kernel = bench_median(kernel_samples, collected);
+    out.total = bench_median(total_samples, collected);
+    return out;
 }
 
-static double benchmark_fp64_batch(size_t n, size_t batch_size) {
-    if (!fwht_has_gpu()) return -1.0;
-    if (batch_size == 0 || n == 0 || (n & (n - 1))) return -1.0;
+static bench_gpu_times_t benchmark_fp64_batch(size_t n, size_t batch_size) {
+    bench_gpu_times_t out;
+    out.kernel = -1.0;
+    out.total = -1.0;
+
+    if (!fwht_has_gpu()) return out;
+    if (batch_size == 0 || n == 0 || (n & (n - 1))) return out;
 
     size_t total = n * batch_size;
     size_t bytes = total * sizeof(double);
     double* h_data = (double*)malloc(bytes);
-    if (!h_data) return -1.0;
+    if (!h_data) return out;
 
     for (size_t i = 0; i < total; i++) {
         h_data[i] = ((double)rand() / (double)RAND_MAX) * 2.0 - 1.0;
     }
 
-    clock_t start = clock();
-    fwht_status_t status = fwht_batch_f64_cuda(h_data, n, batch_size);
-    clock_t end = clock();
-    
-    double elapsed = -1.0;
-    if (status == FWHT_SUCCESS) {
-        elapsed = (double)(end - start) / CLOCKS_PER_SEC;
+    double* d_data = NULL;
+    if (cudaMalloc((void**)&d_data, bytes) != cudaSuccess) {
+        free(h_data);
+        return out;
     }
 
+    double kernel_samples[BENCH_SAMPLES];
+    double total_samples[BENCH_SAMPLES];
+    int collected = 0;
+    int failed = 0;
+
+    for (int rep = 0; rep < BENCH_WARMUPS + BENCH_SAMPLES; rep++) {
+        /* Untimed: restore the input so repeated transforms stay in range. */
+        if (cudaMemcpy(d_data, h_data, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            failed = 1;
+            break;
+        }
+
+        double start = bench_now_seconds();
+        if (fwht_batch_f64_cuda_device(d_data, n, batch_size) != FWHT_SUCCESS) {
+            failed = 1;
+            break;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            failed = 1;
+            break;
+        }
+        double mid = bench_now_seconds();
+
+        if (cudaMemcpy(h_data, d_data, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            failed = 1;
+            break;
+        }
+        double end = bench_now_seconds();
+
+        if (rep >= BENCH_WARMUPS) {
+            kernel_samples[collected] = mid - start;
+            total_samples[collected] = end - start;
+            collected++;
+        }
+    }
+
+    cudaFree(d_data);
     free(h_data);
-    return elapsed;
+
+    if (failed || collected == 0) return out;
+    out.kernel = bench_median(kernel_samples, collected);
+    out.total = bench_median(total_samples, collected);
+    return out;
 }
 
-static double benchmark_tensorcore_batch(size_t n, size_t batch_size) {
-    if (!fwht_has_gpu()) return -1.0;
-    if (batch_size == 0 || n == 0 || (n & (n - 1))) return -1.0;
-    if (n > 32768 || (n % 256) != 0) return -1.0;
-    if (fwht_gpu_get_compute_capability() < 70) return -1.0;
+static bench_gpu_times_t benchmark_tensorcore_batch(size_t n, size_t batch_size) {
+    bench_gpu_times_t out;
+    out.kernel = -1.0;
+    out.total = -1.0;
+
+    if (!fwht_has_gpu()) return out;
+    if (batch_size == 0 || n == 0 || (n & (n - 1))) return out;
+    if (n > 32768 || (n % 256) != 0) return out;
+    if (fwht_gpu_get_compute_capability() < 70) return out;
 
     size_t total = n * batch_size;
     size_t bytes = total * sizeof(uint16_t);
     uint16_t* h_data = (uint16_t*)malloc(bytes);
-    if (!h_data) return -1.0;
+    if (!h_data) return out;
 
     /* Cryptanalysis: Use Boolean function representation {-1, +1} */
     for (size_t i = 0; i < total; i++) {
@@ -865,44 +1090,64 @@ static double benchmark_tensorcore_batch(size_t n, size_t batch_size) {
     }
 
     uint16_t* d_data = NULL;
-    cudaError_t err = cudaMalloc((void**)&d_data, bytes);
-    if (err != cudaSuccess) {
+    if (cudaMalloc((void**)&d_data, bytes) != cudaSuccess) {
         free(h_data);
-        return -1.0;
+        return out;
     }
 
-    double elapsed = -1.0;
-    clock_t start = 0;
-    clock_t end = 0;
-    int status = 0;
+    double kernel_samples[BENCH_SAMPLES];
+    double total_samples[BENCH_SAMPLES];
+    int collected = 0;
+    int failed = 0;
 
-    err = cudaMemcpy(d_data, h_data, bytes, cudaMemcpyHostToDevice);
-    if (err != cudaSuccess) goto cleanup;
+    for (int rep = 0; rep < BENCH_WARMUPS + BENCH_SAMPLES; rep++) {
+        /* Untimed: restore the input so repeated transforms stay in range. */
+        if (cudaMemcpy(d_data, h_data, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            failed = 1;
+            break;
+        }
 
-    start = clock();
+        double start = bench_now_seconds();
+        if (fwht_batch_f16_cuda_device(d_data, d_data, (unsigned int)n, (unsigned int)batch_size) != 0) {
+            failed = 1;
+            break;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            failed = 1;
+            break;
+        }
+        double mid = bench_now_seconds();
 
-    status = fwht_batch_f16_cuda_device(d_data, d_data, (unsigned int)n, (unsigned int)batch_size);
-    if (status != 0) goto cleanup;
+        if (cudaMemcpy(h_data, d_data, bytes, cudaMemcpyDeviceToHost) != cudaSuccess ||
+            cudaDeviceSynchronize() != cudaSuccess) {
+            failed = 1;
+            break;
+        }
+        double end = bench_now_seconds();
 
-    err = cudaMemcpy(h_data, d_data, bytes, cudaMemcpyDeviceToHost);
-    if (err != cudaSuccess) goto cleanup;
+        if (rep >= BENCH_WARMUPS) {
+            kernel_samples[collected] = mid - start;
+            total_samples[collected] = end - start;
+            collected++;
+        }
+    }
 
-    err = cudaDeviceSynchronize();
-    if (err != cudaSuccess) goto cleanup;
-
-    end = clock();
-    elapsed = (double)(end - start) / CLOCKS_PER_SEC;
-
-cleanup:
     cudaFree(d_data);
     free(h_data);
-    return elapsed;
+
+    if (failed || collected == 0) return out;
+    out.kernel = bench_median(kernel_samples, collected);
+    out.total = bench_median(total_samples, collected);
+    return out;
 }
 #else
-static double benchmark_tensorcore_batch(size_t n, size_t batch_size) {
+static bench_gpu_times_t benchmark_tensorcore_batch(size_t n, size_t batch_size) {
+    bench_gpu_times_t out;
+    out.kernel = -1.0;
+    out.total = -1.0;
     (void)n;
     (void)batch_size;
-    return -1.0;
+    return out;
 }
 #endif
 
@@ -1314,53 +1559,61 @@ static void benchmark_tensorcore_comparison() {
     
     for (size_t s = 0; s < sizeof(test_sizes)/sizeof(test_sizes[0]); s++) {
         size_t n = test_sizes[s];
+        const size_t batch_count = sizeof(batch_sizes)/sizeof(batch_sizes[0]);
 
-        printf("\nPerformance Comparison - Batch Processing (n=%zu, All GPU Precisions):\n", n);
-        printf("  Batch Size  CPU (i32)   GPU (i32)  GPU (fp64)  GPU (fp32)  TC (fp16)  Speedup (TC)\n");
-        printf("  -------------------------------------------------------------------------------------\n");
+        double cpu_time[sizeof(batch_sizes)/sizeof(batch_sizes[0])];
+        bench_gpu_times_t gpu_i32[sizeof(batch_sizes)/sizeof(batch_sizes[0])];
+        bench_gpu_times_t gpu_f64[sizeof(batch_sizes)/sizeof(batch_sizes[0])];
+        bench_gpu_times_t gpu_f32[sizeof(batch_sizes)/sizeof(batch_sizes[0])];
+        bench_gpu_times_t gpu_tc[sizeof(batch_sizes)/sizeof(batch_sizes[0])];
 
-        for (size_t i = 0; i < sizeof(batch_sizes)/sizeof(batch_sizes[0]); i++) {
+        /* Transform plus the device-to-host copy: what a caller pays when the
+         * result must reach the host. The copy dominates this at every size. */
+        printf("\nPerformance Comparison - Batch Processing (n=%zu, kernel + device-to-host copy):\n", n);
+        printf("  %-10s%12s%12s%12s%12s%12s%14s\n", "Batch", "CPU (i32)", "GPU (i32)",
+               "GPU (fp64)", "GPU (fp32)", "TC (fp16)", "Speedup (TC)");
+        printf("  ------------------------------------------------------------------------------------\n");
+
+        for (size_t i = 0; i < batch_count; i++) {
             size_t batch = batch_sizes[i];
-            double cpu_time = benchmark_batch(n, batch, FWHT_BACKEND_CPU);
-            double gpu_time = benchmark_batch(n, batch, FWHT_BACKEND_GPU);
-            double gpu_fp64_time = benchmark_fp64_batch(n, batch);
-            double gpu_fp32_time = benchmark_fp32_batch(n, batch);
-            double tc_time = benchmark_tensorcore_batch(n, batch);
+            cpu_time[i] = benchmark_batch(n, batch, FWHT_BACKEND_CPU);
+            gpu_i32[i] = benchmark_i32_gpu_batch(n, batch);
+            gpu_f64[i] = benchmark_fp64_batch(n, batch);
+            gpu_f32[i] = benchmark_fp32_batch(n, batch);
+            gpu_tc[i] = benchmark_tensorcore_batch(n, batch);
 
-            printf("  %-10zu  %0.4fs", batch, cpu_time);
+            printf("  %-10zu", batch);
+            print_bench_time_cell(cpu_time[i]);
+            print_bench_time_cell(gpu_i32[i].total);
+            print_bench_time_cell(gpu_f64[i].total);
+            print_bench_time_cell(gpu_f32[i].total);
+            print_bench_time_cell(gpu_tc[i].total);
 
-            if (gpu_time < 0) {
-                printf("      N/A      ");
+            char speedup[32];
+            if (gpu_tc[i].total > 0.0 && cpu_time[i] > 0.0) {
+                snprintf(speedup, sizeof(speedup), "%.2fx", cpu_time[i] / gpu_tc[i].total);
             } else {
-                printf("      %0.4fs", gpu_time);
+                snprintf(speedup, sizeof(speedup), "N/A");
             }
-
-            if (gpu_fp64_time < 0) {
-                printf("     N/A      ");
-            } else {
-                printf("     %0.4fs", gpu_fp64_time);
-            }
-
-            if (gpu_fp32_time < 0) {
-                printf("     N/A      ");
-            } else {
-                printf("     %0.4fs", gpu_fp32_time);
-            }
-
-            if (tc_time < 0) {
-                printf("      N/A           ");
-            } else {
-                printf("      %0.4fs", tc_time);
-            }
-
-            if (tc_time > 0) {
-                double speedup_tc = cpu_time / tc_time;
-                printf("      %0.2fx\n", speedup_tc);
-            } else {
-                printf("      N/A\n");
-            }
+            printf("%14s\n", speedup);
 
             verify_batch_outputs(n, batch);
+        }
+
+        /* The transform on its own, with the input already on the device. This
+         * is the figure to compare against a kernel-only number from another
+         * library, and the only one of the two that measures the kernels. */
+        printf("\n  Device-resident kernel only, microseconds (n=%zu):\n", n);
+        printf("  %-10s%14s%14s%14s%14s\n", "Batch", "GPU (i32)", "GPU (fp64)",
+               "GPU (fp32)", "TC (fp16)");
+        printf("  ----------------------------------------------------------------------\n");
+        for (size_t i = 0; i < batch_count; i++) {
+            printf("  %-10zu", batch_sizes[i]);
+            print_bench_us_cell(gpu_i32[i].kernel);
+            print_bench_us_cell(gpu_f64[i].kernel);
+            print_bench_us_cell(gpu_f32[i].kernel);
+            print_bench_us_cell(gpu_tc[i].kernel);
+            printf("\n");
         }
     }  /* end for each test size */
 #else
