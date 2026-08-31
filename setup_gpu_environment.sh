@@ -58,7 +58,11 @@ if [ "$CUDA_MAJOR" -ge 13 ]; then
     TORCH_INDEX="cu121"  # PyTorch doesn't have cu130 yet, use cu121
     echo "Installing PyTorch for CUDA 12.1+ (compatible with CUDA 13.x)..."
 elif [ "$CUDA_MAJOR" -eq 12 ]; then
-    if [ "$CUDA_MINOR" -ge 4 ]; then
+    if [ "$CUDA_MINOR" -ge 8 ]; then
+        TORCH_INDEX="cu128"
+    elif [ "$CUDA_MINOR" -ge 6 ]; then
+        TORCH_INDEX="cu126"
+    elif [ "$CUDA_MINOR" -ge 4 ]; then
         TORCH_INDEX="cu124"
     else
         TORCH_INDEX="cu121"
@@ -198,18 +202,27 @@ import numpy as np
 
 # Test CPU
 data_cpu = np.array([1, -1, -1, 1, -1, 1, 1, -1], dtype=np.int32)
-pyfwht.transform(data_cpu)
+pyfwht.fwht_i32(data_cpu)
 print(f"✓ CPU transform: {data_cpu}")
 
-# Test GPU if available
+# Test GPU if available. The DLPack bindings are one entry point per element
+# type, and each consumes the capsule it is given, so a fresh one is built for
+# every call.
 if pyfwht.has_gpu() and torch.cuda.is_available():
+    from torch.utils.dlpack import to_dlpack
+
+    if not hasattr(pyfwht.gpu, "batch_f32_dlpack"):
+        raise SystemExit(
+            "pyfwht was built without the DLPack entry points. "
+            "Check the 'DLPack headers' line in the build output above."
+        )
+
     data_gpu = torch.randn(10, 1024, dtype=torch.float32, device='cuda')
-    pyfwht.gpu.batch_transform_dlpack(data_gpu)
+    pyfwht.gpu.batch_f32_dlpack(to_dlpack(data_gpu), 1024, 10)
     print(f"✓ GPU fp32 transform: shape={data_gpu.shape}, device={data_gpu.device}")
-    
-    # Test fp16 for speed
+
     data_fp16 = torch.randn(100, 4096, dtype=torch.float16, device='cuda')
-    pyfwht.gpu.batch_transform_dlpack(data_fp16)
+    pyfwht.gpu.batch_f16_dlpack(to_dlpack(data_fp16), 4096, 100)
     print(f"✓ GPU fp16 transform: shape={data_fp16.shape}, device={data_fp16.device}")
 else:
     print("⚠ GPU tests skipped (no CUDA)")
