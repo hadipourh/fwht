@@ -193,7 +193,7 @@ LibFWHT is distributed under the [GNU GPL v3.0](LICENSE). Report bugs or propose
 
 The fp16 Tensor Core kernels are adapted from Meta's HadaCore implementation in
 the public `meta-pytorch/applied-ai` repository, which is BSD 3-Clause licensed
-and therefore GPL-3.0 compatible. The libraries under `otherlibs/` are upstream
-copies kept for benchmarking and are not built into LibFWHT. See
-[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for the notices these require
-and for exactly which files derive from them.
+and therefore GPL-3.0 compatible. A reference copy of the upstream
+implementation is kept under `meta/` for benchmarking. See
+[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for the notice this requires
+and for exactly which files derive from it.

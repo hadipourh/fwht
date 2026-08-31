@@ -19,7 +19,7 @@ with every binary LibFWHT produces.
 |---|---|
 | Upstream | `meta-pytorch/applied-ai`, `hadamard_transform_cuda.cu` |
 | Used in | `src/fwht_cuda_fp16.cuh` (adapted), `src/fwht_cuda.cu` (small-N warp-shuffle kernels) |
-| Reference copy | `meta/hadamard_transform_cuda.cu` |
+| Verbatim copies | `meta/hadamard_transform_cuda.cu`, `meta/hadamard_transform.cpp`, `meta/setup.py`, `meta/test.py` |
 | License | BSD 3-Clause |
 
 `src/fwht_cuda_fp16.cuh` is derived from Meta's implementation. The Hadamard
@@ -28,25 +28,28 @@ with every binary LibFWHT produces.
 coalescing strategy all come from that source. The chunked launchers for sizes
 256 through 32768 follow its structure.
 
+`meta/` additionally carries near-verbatim copies of the upstream files, kept as
+a reference implementation for benchmarking. Those are tracked and published
+with this repository, so they are redistributed too, and the upstream files
+carry no copyright header of their own.
+
 The BSD 3-Clause license requires that redistributions in source form retain the
-copyright notice, the list of conditions, and the disclaimer below.
+copyright notice, the list of conditions, and the disclaimer below. That
+requirement covers both the adapted code in `src/` and the copies in `meta/`.
 
 <!--
-  ATTENTION: the copyright line and license text below must be replaced with the
-  verbatim contents of the upstream LICENSE file before any public release. The
-  BSD 3-Clause attribution is asserted by the header comment in
-  src/fwht_cuda_fp16.cuh and has not been checked against the upstream
-  repository from this machine. If upstream turns out to use different terms,
-  this section must be rewritten to match them. Apache-2.0 would also be
-  GPL-3.0-compatible; a copyleft license would not be, and would require
-  removing the adapted code.
+  Verified against https://github.com/meta-pytorch/applied-ai (LICENSE) on
+  2026-08-31: the license is BSD 3-Clause, the copyright line reads exactly
+  "Copyright 2024 Meta" with no "(c)" and no "All rights reserved.", and the
+  third condition uses the standard "Neither the name of the copyright holder
+  nor the names of its contributors" wording rather than naming Meta. The body
+  reproduced below is the canonical BSD 3-Clause template that this matches.
 -->
 
 ```
 BSD 3-Clause License
 
-Copyright (c) Meta Platforms, Inc. and affiliates.
-All rights reserved.
+Copyright 2024 Meta
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are met:
@@ -80,26 +83,12 @@ GPL-3.0, and LibFWHT's own license does not change. The terms above continue to
 apply to Meta's contribution.
 
 
-## 2. Unmodified libraries kept for benchmarking
+## 2. Local benchmarking copies, not distributed
 
-`otherlibs/` holds upstream copies of libraries used only as comparison
-baselines. They are not compiled into LibFWHT and are not part of its build.
-Each keeps its own license file, which is where its terms live.
-
-| Directory | License | File |
-|---|---|---|
-| `FFHT/` | MIT | `LICENSE.md` |
-| `Hadamard.jl/` | MIT, Steven G. Johnson | `LICENSE.md` |
-| `daoslab/` | BSD 3-Clause | `LICENSE` |
-| `fftw-3.3.10/` | GPL-2.0-or-later | `COPYING` |
-| `hadamard-transform/` | MIT | `LICENSE` |
-| `sboxU/` | Leo Perrin, see file | `LICENSE.md` |
-| `SparseFHT/` | **no license file present** | — |
-
-`meta/` holds a reference copy of Meta's original CUDA implementation, used for
-comparison, alongside standalone reference scripts. It carries no license file
-of its own; its terms are those recorded in section 1.
-
-Two items need attention before a public release: `SparseFHT/` carries no
-license file, so its redistribution terms are unknown, and `meta/` should carry
-a copy of the upstream license rather than relying on this file.
+`otherlibs/` holds upstream copies of FFHT, FFTW, Hadamard.jl, SparseFHT,
+sboxU, Dao-AILab's `fast-hadamard-transform`, and `hadamard-transform`. They are
+used only as comparison baselines, are not compiled into LibFWHT, and are
+excluded from version control by `.gitignore`, so this repository does not
+redistribute them and they place no notice obligation on it. Each directory
+keeps whatever license file it shipped with; consult those before copying any of
+them elsewhere.

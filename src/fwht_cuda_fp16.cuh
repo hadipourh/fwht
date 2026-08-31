@@ -3,7 +3,7 @@
  * implementation in the public meta-pytorch/applied-ai repository, file
  * hadamard_transform_cuda.cu.
  *
- * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Copyright 2024 Meta
  * Licensed under the BSD 3-Clause License. The copyright notice, conditions and
  * disclaimer that license requires are reproduced in THIRD_PARTY_LICENSES.md at
  * the root of this repository, which also records exactly which parts of this

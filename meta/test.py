@@ -1,3 +1,11 @@
+# From Meta's HadaCore implementation in the public meta-pytorch/applied-ai
+# repository, kept here as a reference implementation for benchmarking.
+#
+# Copyright 2024 Meta
+# Licensed under the BSD 3-Clause License. The copyright notice, conditions
+# and disclaimer that license requires are reproduced in
+# THIRD_PARTY_LICENSES.md at the root of this repository.
+
 import torch
 import faster_hadamard_transform
 import scipy.linalg
