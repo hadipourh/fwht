@@ -83,6 +83,25 @@ GPL-3.0, and LibFWHT's own license does not change. The terms above continue to
 apply to Meta's contribution.
 
 
+### DLPack — zero-copy tensor exchange header
+
+| | |
+|---|---|
+| Upstream | `dmlc/dlpack`, `include/dlpack/dlpack.h` |
+| Used in | `python/include/dlpack/dlpack.h` (bundled verbatim), included by `python/src/bindings.cpp` |
+| License | Apache License 2.0 |
+
+The header declares the `DLManagedTensor` structures that `pyfwht` uses to
+accept GPU tensors from PyTorch, CuPy and JAX without copying. It is bundled
+because recent PyTorch releases no longer ship `dlpack.h`, and the entry points
+that depend on it are otherwise dropped from the build without any error.
+
+The file carries its own copyright notice, `Copyright (c) 2017 by
+Contributors`. Apache 2.0 is compatible with GPL-3.0 and, like the BSD 3-Clause
+material above, it applies to that file while the combined work stays under
+GPL-3.0.
+
+
 ## 2. Local benchmarking copies, not distributed
 
 `otherlibs/` holds upstream copies of FFHT, FFTW, Hadamard.jl, SparseFHT,
