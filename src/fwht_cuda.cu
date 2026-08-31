@@ -3025,24 +3025,35 @@ __device__ __forceinline__ uint16_t float_to_fp16(float f) {
 }
 
 /*
- * FP16 Tensor Core Path - Native __half Implementation
- * 
- * Current Status: Working correctly with scalar operations (__hadd/__hsub)
- * Performance: 4.12× speedup for batch_size=1024, 6.5× for large single transforms
- * 
- * TODO for Tensor Core MMA optimization (Meta's approach):
- * - Requires mma.sync.aligned.m16n8k16 PTX instructions
- * - Need proper Hadamard 16×16 matrix generation (Meta's had_16 bit patterns)
- * - Column-major data layout (256 elements/warp, not row-major)
- * - Warp shuffle operations for coalescing (__shfl_xor_sync)
- * - Register fragment management (4 regs × 32 threads = 128 fp16 pairs)
- * - Multi-iteration MMA for sizes >256 with proper transpose operations
- * - Meta achieves 12.81 GOps/s with this approach vs our current ~4× speedup
- * 
- * Complexity: Meta's implementation is 749 lines with careful bit manipulation.
- * Attempting direct port caused "illegal instruction" errors on SM 12.0 (RTX 5090).
- * Would need SM-specific tuning and extensive testing.
+ * FP16 path.
+ *
+ * Two kernels serve fp16 batches, and launch_fp16_butterfly_kernel() below
+ * chooses between them:
+ *
+ *  - Tensor Core MMA, implemented in fwht_cuda_fp16.cuh. It issues
+ *    mma.sync.aligned.m16n8k16 PTX over the had_16 bit patterns, with
+ *    __shfl_xor_sync for coalescing, and covers n = 256 to 32768. The device
+ *    code needs SM 8.0 or newer, so fwht_cuda_fp16.cuh compiles stubs below
+ *    that (FWHT_TENSOR_CORE_DISABLED_FOR_ARCH).
+ *
+ *  - The scalar half-precision butterfly defined below, which handles
+ *    n <= 1024 whenever the MMA path is not used.
+ *
+ * The two ranges overlap but do not cover each other: no kernel here handles
+ * n > 1024 without Tensor Cores. launch_fp16_butterfly_kernel() reports which
+ * kernel it launched, or that it launched none, so that case cannot pass for
+ * a completed transform.
+ *
+ * fwht_batch_f16_cuda_device() gates this path on SM 8.0 to 9.x and on the
+ * supported sizes, and falls back to the fp32 conversion wrapper otherwise.
  */
+
+/* Which kernel, if any, launch_fp16_butterfly_kernel() launched. */
+typedef enum {
+    FWHT_FP16_LAUNCH_NONE = 0,         /* nothing launched; the caller must fall back */
+    FWHT_FP16_LAUNCH_TENSOR_CORE,      /* Tensor Core MMA path */
+    FWHT_FP16_LAUNCH_SCALAR_BUTTERFLY  /* scalar half-precision butterfly */
+} fwht_fp16_launch_t;
 
 /* FP16 butterfly kernel - native half precision, works for all sizes ≤1024 */
 __global__ void hadamard_transform_fp16_butterfly(
@@ -3076,15 +3087,17 @@ __global__ void hadamard_transform_fp16_butterfly(
     reinterpret_cast<__half*>(data)[tid] = shared[tid];
 }
 
-bool launch_fp16_butterfly_kernel(b16* data, size_t n, size_t batch_size, cudaStream_t stream) {
+fwht_fp16_launch_t launch_fp16_butterfly_kernel(b16* data, size_t n, size_t batch_size, cudaStream_t stream) {
     if (n >= 256) {
         if (launch_meta_hadamard_fp16(data, n, batch_size, stream)) {
-            return true;
+            return FWHT_FP16_LAUNCH_TENSOR_CORE;
         }
     }
 
     if (n > 1024) {
-        return false;
+        /* The Tensor Core path declined and the scalar butterfly cannot reach
+         * this size, so the data is left untransformed. */
+        return FWHT_FP16_LAUNCH_NONE;
     }
 
     // Fallback to scalar butterfly for smaller sizes or when tensor cores unavailable
@@ -3092,7 +3105,7 @@ bool launch_fp16_butterfly_kernel(b16* data, size_t n, size_t batch_size, cudaSt
     for (size_t i = 0; i < batch_size; ++i) {
         hadamard_transform_fp16_butterfly<<<1, n, smem, stream>>>(data + i * n, n);
     }
-    return false;
+    return FWHT_FP16_LAUNCH_SCALAR_BUTTERFLY;
 }
 
 int fwht_batch_f16_cuda_device_tensorcore(const uint16_t* d_in, uint16_t* d_out, size_t n, size_t batch_size) {
@@ -3111,7 +3124,13 @@ int fwht_batch_f16_cuda_device_tensorcore(const uint16_t* d_in, uint16_t* d_out,
     }
     
     cudaStream_t stream = 0;
-    bool used_tensor_core = launch_fp16_butterfly_kernel(d_out, n, batch_size, stream);
+    fwht_fp16_launch_t launched = launch_fp16_butterfly_kernel(d_out, n, batch_size, stream);
+    if (launched == FWHT_FP16_LAUNCH_NONE) {
+        /* No kernel ran, so d_out still holds the untransformed input. Report
+         * this instead of returning success, so that the caller falls back to
+         * the conversion path. */
+        return FWHT_ERROR_INVALID_SIZE;
+    }
     err = cudaGetLastError();
     if (err != cudaSuccess) {
         fprintf(stderr, "Tensor Core launch failed for n=%zu, batch=%zu: %s\n", n, batch_size, cudaGetErrorString(err));
