@@ -285,6 +285,50 @@ Re-measuring both hosts with the 20-sample paired sweep used elsewhere in this
 log would give the table an artifact and align it with the latency figure.
 
 
+## 2026-08-31 — GPU Data-Type Comparison, Kernel vs Transfer (NVIDIA H200)
+
+**Description:** The first run that separates the transform from the cost of
+returning the result, and the first measurement of the fp16 Tensor Core path on
+a datacenter GPU. Fixes one batched shape and compares all four GPU data types
+against each other, rather than sweeping sizes for one type.
+
+**System configuration:** `h200gpu001`, NVIDIA H200 (compute capability 9.0,
+132 SMs), 2 x AMD EPYC 9554, CUDA 12.6.1. Same machine as the 2026-08-29 run
+below.
+
+**Command:** `make CXX=/usr/bin/g++ test-gpu`
+
+**Method:** Median of 20 timed runs after 2 warm-ups, on a monotonic wall clock,
+with the input restored on the device before each run. All four data types share
+one timed region; earlier versions of this test did not, because `fp64` and
+`i32` used host-array entry points that performed their own transfers inside the
+timer.
+
+At n = 32768, batch 10000:
+
+| Type | Kernel | Kernel + copy | Kernel share |
+| :-- | --: | --: | --: |
+| `int32_t` | 2304.6 us | 44.7 ms | 5.2% |
+| `fp64` | 4276.3 us | 105.4 ms | 4.1% |
+| `fp32` | 2349.7 us | 52.9 ms | 4.4% |
+| `fp16` | 677.0 us | 26.0 ms | 2.6% |
+
+`int32_t` and `fp32` move the same bytes and take the same time; `fp64` moves
+twice as many and takes 1.82x as long. The fp16 Tensor Core kernel is 3.47x
+faster than `fp32` while moving half the bytes, so about 1.73x of that is the
+matrix-multiply path rather than the smaller elements. Backing the copy out of
+every column gives about 26 GB/s, which is pageable PCIe bandwidth rather than a
+property of the transform.
+
+Every verification line reported exact agreement with the CPU `int32_t`
+reference, fp16 included, because the inputs are Boolean and the transform of a
+Boolean vector stays inside the fp16-exact range for n up to 32768. This does
+not generalise to the larger coefficients of a full-codebook sweep.
+
+**Artifact:** `h200_epyc9554_20260831/`, console transcript with a README. This
+is a correctness test that also prints timings, not a benchmark harness, so it
+writes no CSV. Backs the per-data-type table in the paper's GPU section.
+
 ## 2026-08-29 — LibFWHT GPU Kernel and Transfer Characterization (NVIDIA H200)
 
 **Description:** LibFWHT exact `int32_t` timing from $2^{10}$ through $2^{30}$ on an NVIDIA H200. This is a LibFWHT-only CUDA characterization, not a comparison against sboxU: upstream sboxU has no GPU backend. Every row of the CSV carries its own device identity, so the hardware behind each number is recorded in the data itself.
