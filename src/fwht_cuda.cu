@@ -125,6 +125,9 @@ static void fwht_fp16_precision_warning(void) {
 static bool g_fwht_multi_shuffle_enabled = true;
 /* Opt-in toggle for chunked large-kernel path (default: DISABLED until tuned) */
 static bool g_fwht_chunked_enabled = false;
+/* Set FWHT_LEGACY_TILE=1 to force the older all-shared-memory tile kernel,
+ * for A/B comparison against the register-tile path. */
+static bool g_fwht_legacy_tile = false;
 /* Optional fixed threads-per-block for chunked path (0 => auto heuristics) */
 static unsigned int g_fwHT_chunked_threads = 0;
 /* Optional logging of dispatch decisions */
@@ -186,6 +189,13 @@ static fwht_status_t fwht_cuda_ensure_device_state(void) {
         if (!(strcmp(env_ms, "0") == 0 || strcmp(env_ms, "false") == 0 || strcmp(env_ms, "FALSE") == 0 ||
               strcmp(env_ms, "off") == 0 || strcmp(env_ms, "OFF") == 0)) {
             g_fwht_multi_shuffle_enabled = true;
+        }
+    }
+    const char* env_lt = getenv("FWHT_LEGACY_TILE");
+    if (env_lt && env_lt[0] != '\0') {
+        if (!(strcmp(env_lt, "0") == 0 || strcmp(env_lt, "false") == 0 ||
+              strcmp(env_lt, "off") == 0)) {
+            g_fwht_legacy_tile = true;
         }
     }
     const char* env_ck = getenv("FWHT_ENABLE_CHUNKED");
@@ -858,6 +868,140 @@ __global__ void fwht_low_stages_shared_kernel(T* __restrict__ data,
     }
 }
 
+/* Register-tile FWHT over one contiguous tile.
+ *
+ * The shared-memory kernel above keeps the whole tile in shared memory and
+ * spends a block-wide barrier on every stage, which costs log2(tile) barriers
+ * and 2 shared accesses per element per stage. This variant does the same
+ * arithmetic with far less of that traffic.
+ *
+ * Thread t owns elements t, t+B, t+2B, ..., so global loads and stores stay
+ * coalesced. The stages of the transform commute, because each acts on a
+ * distinct tensor slot, so they are reordered by the partner distance:
+ *
+ *   - a stride that is a multiple of B pairs two of a thread's own registers,
+ *     needing no communication at all,
+ *   - a stride below the warp width pairs lanes inside one warp, served by
+ *     __shfl_xor_sync,
+ *   - only a stride between the warp width and B crosses warps and needs
+ *     shared memory.
+ *
+ * That leaves log2(B / 32) barriers instead of log2(tile). For a 4096-element
+ * tile over 256 threads it is 3 rather than 12, and 9 of the 12 stages never
+ * touch shared memory.
+ *
+ * ELEMS must be a compile-time constant so that reg[] lives in registers
+ * rather than spilling to local memory.
+ */
+template <typename T, int ELEMS>
+__global__ void fwht_register_tile_kernel(T* __restrict__ data,
+                                          size_t n,
+                                          unsigned int tile_size,
+                                          size_t batch_size) {
+    extern __shared__ unsigned char fwht_register_tile_shared[];
+    T* smem = reinterpret_cast<T*>(fwht_register_tile_shared);
+
+    const size_t transform_idx = blockIdx.y;
+    if (transform_idx >= batch_size) return;
+
+    const unsigned int threads = blockDim.x;
+    const unsigned int tid = threadIdx.x;
+    const size_t tile_base = transform_idx * n +
+                             static_cast<size_t>(blockIdx.x) * tile_size;
+
+    T reg[ELEMS];
+#pragma unroll
+    for (int k = 0; k < ELEMS; ++k) {
+        reg[k] = data[tile_base + tid + static_cast<size_t>(k) * threads];
+    }
+
+    /* Strides that are multiples of the block width: purely intra-thread. */
+#pragma unroll
+    for (int d = 1; d < ELEMS; d <<= 1) {
+#pragma unroll
+        for (int k = 0; k < ELEMS; ++k) {
+            if ((k & d) == 0) {
+                const T u = reg[k];
+                const T v = reg[k + d];
+                reg[k] = u + v;
+                reg[k + d] = u - v;
+            }
+        }
+    }
+
+    /* Strides inside one warp: exchange through registers, no barrier. */
+    for (unsigned int h = 1u; h < 32u && h < threads; h <<= 1) {
+        const bool low = ((tid & h) == 0u);
+#pragma unroll
+        for (int k = 0; k < ELEMS; ++k) {
+            const T other = __shfl_xor_sync(0xffffffffu, reg[k], h, 32);
+            reg[k] = low ? (reg[k] + other) : (other - reg[k]);
+        }
+    }
+
+    /* Strides that cross warps: the only ones that need shared memory. */
+    for (unsigned int h = 32u; h < threads; h <<= 1) {
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < ELEMS; ++k) {
+            smem[tid + static_cast<unsigned int>(k) * threads] = reg[k];
+        }
+        __syncthreads();
+        const unsigned int partner = tid ^ h;
+        const bool low = ((tid & h) == 0u);
+#pragma unroll
+        for (int k = 0; k < ELEMS; ++k) {
+            const T other = smem[partner + static_cast<unsigned int>(k) * threads];
+            reg[k] = low ? (reg[k] + other) : (other - reg[k]);
+        }
+    }
+
+#pragma unroll
+    for (int k = 0; k < ELEMS; ++k) {
+        data[tile_base + tid + static_cast<size_t>(k) * threads] = reg[k];
+    }
+}
+
+/* Launch the register-tile kernel when the tile divides evenly into a
+ * supported power-of-two register count. Returns false when it does not, so
+ * the caller can fall back to the shared-memory kernel. */
+template <typename T>
+static bool fwht_launch_register_tile(T* d_data,
+                                      size_t n,
+                                      size_t tile_size,
+                                      unsigned int threads,
+                                      unsigned int tile_blocks,
+                                      unsigned int batch,
+                                      cudaStream_t stream) {
+    if (threads == 0u || threads % 32u != 0u) return false;
+    if (tile_size % threads != 0u) return false;
+    const size_t elems = tile_size / threads;
+    if ((elems & (elems - 1u)) != 0u) return false;
+
+    const dim3 grid(tile_blocks, batch);
+    const size_t smem = tile_size * sizeof(T);
+    switch (elems) {
+        case 4:
+            fwht_register_tile_kernel<T, 4><<<grid, threads, smem, stream>>>(
+                d_data, n, static_cast<unsigned int>(tile_size), batch);
+            return true;
+        case 8:
+            fwht_register_tile_kernel<T, 8><<<grid, threads, smem, stream>>>(
+                d_data, n, static_cast<unsigned int>(tile_size), batch);
+            return true;
+        case 16:
+            fwht_register_tile_kernel<T, 16><<<grid, threads, smem, stream>>>(
+                d_data, n, static_cast<unsigned int>(tile_size), batch);
+            return true;
+        case 32:
+            fwht_register_tile_kernel<T, 32><<<grid, threads, smem, stream>>>(
+                d_data, n, static_cast<unsigned int>(tile_size), batch);
+            return true;
+        default:
+            return false;
+    }
+}
+
 /* Fuse LOG_STAGES consecutive high stages. Each thread owns one offset in a
  * 2^LOG_STAGES by h slab and keeps the slab in registers for its tiny FWHT. */
 template <typename T, unsigned int LOG_STAGES>
@@ -1184,9 +1328,17 @@ static fwht_status_t fwht_launch_large(T* d_data, size_t n, size_t batch_size, c
         const unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
                                    ? CUDA_BATCH_LIMIT
                                    : static_cast<unsigned int>(batch_size - processed);
-        fwht_low_stages_shared_kernel<T><<<dim3(tile_blocks, current), threads,
-                                           tile_size * sizeof(T), stream>>>(
-            d_data + processed * n, n, tile_size, current);
+        bool launched = false;
+        if (!g_fwht_legacy_tile) {
+            launched = fwht_launch_register_tile<T>(d_data + processed * n, n,
+                                                    tile_size, threads,
+                                                    tile_blocks, current, stream);
+        }
+        if (!launched) {
+            fwht_low_stages_shared_kernel<T><<<dim3(tile_blocks, current), threads,
+                                               tile_size * sizeof(T), stream>>>(
+                d_data + processed * n, n, tile_size, current);
+        }
         CUDA_CHECK(cudaGetLastError());
         processed += current;
     }
