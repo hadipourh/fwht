@@ -2,6 +2,9 @@ from __future__ import annotations
 
 from ._pyfwht import *  # noqa: F401,F403
 from ._pyfwht import Config, Context as _NativeContext, default_config
+# Star-import skips names beginning with an underscore, so the version the
+# extension sets has to be re-exported explicitly.
+from ._pyfwht import __version__  # noqa: F401
 
 
 class Context:

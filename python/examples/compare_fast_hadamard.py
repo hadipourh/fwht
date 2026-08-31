@@ -350,7 +350,8 @@ def main():
         # Test a few sizes with different dtypes
         test_configs = [
             (1024, 'fp16', torch.float16),
-            (1024, 'bf16', torch.bfloat16),
+            # bf16 is omitted: Dao supports it, pyfwht has no bf16 DLPack
+            # entry point, so there is nothing to cross-validate against.
             (4096, 'fp32', torch.float32),
         ]
         for n, dtype_name, torch_dtype in test_configs:

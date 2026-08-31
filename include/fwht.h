@@ -21,7 +21,7 @@
  * You should have received a copy of the GNU General Public License
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  *
- * Version: 2.0.1
+ * Version: 3.0.0
  */
 
 #ifndef FWHT_H
@@ -39,10 +39,10 @@ extern "C" {
  * VERSION INFORMATION
  * ============================================================================ */
 
-#define FWHT_VERSION_MAJOR 2
+#define FWHT_VERSION_MAJOR 3
 #define FWHT_VERSION_MINOR 0
-#define FWHT_VERSION_PATCH 1
-#define FWHT_VERSION "2.0.1"
+#define FWHT_VERSION_PATCH 0
+#define FWHT_VERSION "3.0.0"
 
 /* ============================================================================
  * BACKEND SELECTION

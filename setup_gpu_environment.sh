@@ -166,7 +166,7 @@ print("Checking installations...\n")
 # Check pyfwht
 try:
     import pyfwht
-    print(f"✓ pyfwht version: {pyfwht.__version__}")
+    print(f"✓ pyfwht version: {getattr(pyfwht, '__version__', 'unknown')}")
     print(f"  - GPU available: {pyfwht.has_gpu()}")
     print(f"  - OpenMP available: {pyfwht.has_openmp()}")
 except ImportError as e:
@@ -176,7 +176,7 @@ except ImportError as e:
 # Check Dao-AILab library (optional)
 try:
     import fast_hadamard_transform as fht
-    print(f"✓ Dao-AILab library version: {fht.__version__}")
+    print(f"✓ Dao-AILab library version: {getattr(fht, '__version__', 'unknown')}")
 except ImportError:
     print("⚠ Dao-AILab library not installed (optional, comparisons won't work)")
 
