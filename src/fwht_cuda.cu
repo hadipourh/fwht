@@ -974,6 +974,12 @@ static size_t fwht_register_tile_size(size_t n,
     const size_t max_smem_bytes = 49152u;
     const size_t max_reg_bytes = 64u;
 
+    /* 4-byte elements only. Measured on an RTX 4090 at n=8192, against the
+     * shared-memory kernel's 0.274 ms: doubles lose at 16 elements per thread
+     * (0.395 ms) and again at 8 (0.411 ms), while floats win in both shapes.
+     * Whatever the register path buys, fp64 does not get it. */
+    if (elem_bytes != 4u) return 0u;
+
     size_t elems = max_reg_bytes / elem_bytes;
     while (elems > 1u && (elems & (elems - 1u)) != 0u) elems &= elems - 1u;
     if (elems == 0u) return 0u;
