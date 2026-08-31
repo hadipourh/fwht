@@ -171,7 +171,8 @@ def _pow2_ticks_positive(x_max, n_ticks=5):
 # ── main plotting routine ─────────────────────────────────────────────────────
 
 def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
-         count_scale="linear", legend=True, reference=True, range_mode="reference"):
+         count_scale="linear", legend=True, reference=True, range_mode="reference",
+         inset=True):
     meta = _parse_header(csv_path)
     domain_size = _domain_size_from_metadata(meta)
 
@@ -471,19 +472,20 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
         # and the mean and RMS markers stand in the middle, so the box goes to
         # the top right instead.
         inset_x, inset_ha = (0.985, "right") if x_scale == "linear" else (0.015, "left")
-        ax.text(
-            inset_x, 0.965,
-            f"sign-consistent  $\\overline{{c}}^{{\\,2}}/\\mathrm{{rms}}^2$ = "
-            f"{sign_consistency:.3f}\n"
-            f"negative  {negative_share * 100.0:.1f}% of {n_keys} keys"
-            + (f"\n{n_below} key{'s' if n_below != 1 else ''} below the plotted range"
-               if n_below else ""),
-            transform=ax.transAxes, ha=inset_ha, va="top",
-            fontsize=7.5, color="#333333", linespacing=1.5,
-            bbox=dict(boxstyle="round,pad=0.35", facecolor="white",
-                      edgecolor="#B0B0B0", linewidth=0.6, alpha=1.0),
-            zorder=7,
-        )
+        if inset:
+            ax.text(
+                inset_x, 0.965,
+                f"sign-consistent  $\\overline{{c}}^{{\\,2}}/\\mathrm{{rms}}^2$ = "
+                f"{sign_consistency:.3f}\n"
+                f"negative  {negative_share * 100.0:.1f}% of {n_keys} keys"
+                + (f"\n{n_below} key{'s' if n_below != 1 else ''} below the plotted range"
+                   if n_below else ""),
+                transform=ax.transAxes, ha=inset_ha, va="top",
+                fontsize=7.5, color="#333333", linespacing=1.5,
+                bbox=dict(boxstyle="round,pad=0.35", facecolor="white",
+                          edgecolor="#B0B0B0", linewidth=0.6, alpha=1.0),
+                zorder=7,
+            )
 
         # ── title: only the fixed-pair parameters in monospace ─────────────
         type_full = "differential-linear" if analysis_type == "DL" else "linear"
@@ -568,6 +570,8 @@ def main():
                         help="Disable KDE overlay.")
     parser.add_argument("--no-reference", dest="reference", action="store_false",
                         help="Omit the random-permutation reference curve.")
+    parser.add_argument("--no-inset", dest="inset", action="store_false",
+                        help="hide the in-plot box giving the sign statistic and negative share")
     parser.add_argument("--no-legend", dest="legend", action="store_false",
                         help="Omit the legend box below the axes, for a panel "
                              "whose figure already carries the key elsewhere.")
@@ -579,7 +583,7 @@ def main():
 
     plot(args.csv, out_base=args.out, bins=args.bins, kde=args.kde,
          x_scale=args.x_scale, count_scale=args.count_scale,
-         legend=args.legend, range_mode=args.range_mode,
+         legend=args.legend, range_mode=args.range_mode, inset=args.inset,
          reference=args.reference)
 
 
