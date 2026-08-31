@@ -978,6 +978,13 @@ static bool fwht_launch_register_tile(T* d_data,
     const size_t elems = tile_size / threads;
     if ((elems & (elems - 1u)) != 0u) return false;
 
+    /* Each thread holds elems values in registers. Past about 64 bytes per
+     * thread nvcc spills them to local memory, which is global memory, and the
+     * register path then loses to the shared-memory kernel. Measured on an
+     * RTX 4090 at n=8192: 16 floats per thread is 1.38x faster than shared,
+     * while 16 doubles is 1.44x slower. Hand those shapes back to the caller. */
+    if (elems * sizeof(T) > 64u) return false;
+
     const dim3 grid(tile_blocks, batch);
     const size_t smem = tile_size * sizeof(T);
     switch (elems) {
