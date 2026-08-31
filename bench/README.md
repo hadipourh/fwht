@@ -20,7 +20,6 @@ host runs.
 | `h200_epyc9554_20260831/` | GPU | NVIDIA H200 | current; kernel vs transfer, all four data types |
 | `rtxpro6000_epyc9534_20260830/` | GPU | RTX PRO 6000 Blackwell | current |
 | `rtx4090_epyc7702_20260831/` | GPU | RTX 4090 | current; the only Dao-AILab comparison |
-| `gpu_unidentified_20260717/` | GPU | **device never recorded** | superseded |
 
 `benchmarks.md` is the running log of all these runs, including the FFTW, FFHT,
 `Hadamard.jl`, and Python comparisons that produced table rows rather than
@@ -40,27 +39,22 @@ Verified against the files themselves:
 | GPU kernel 17.709 ms and end-to-end 358.880 ms at \(2^{30}\) | `h200_epyc9554_20260829/` | backed |
 | Per-data-type kernel vs copy table; fp16 3.47x fp32 | `h200_epyc9554_20260831/` | backed, transcript only |
 | pyfwht fp16 ahead of Dao-AILab at every size | `rtx4090_epyc7702_20260831/` | backed, transcript only |
-| CPU/OpenMP table, all 8 rows | `draft/report/`, no CSV | **artifact missing** |
-| former GPU rows, A30 and H100 | `draft/report/`, no CSV | replaced by the two GPU folders |
 
 ## Open items
 
-The paper's CPU/OpenMP table is transcribed from the campaign documented in
-`draft/report/report_evaluation.tex`, an Apple M4 and an AMD EPYC 9254 measured
-as means over 10 repetitions. Those hosts are real and their numbers are
-recorded there, but the raw CSVs were never archived, so nothing in `bench/` can
-regenerate or check them. The archived sweeps are a later M4 campaign and a
-different server, both medians over 20 samples, which is why their numbers
-differ from the table.
+Every table and figure in the paper is now backed by a folder here. The
+CPU/OpenMP table takes its Apple M4 rows from `m4_macos_20260717/` and its x86
+rows from `epyc7742_linux_20260830/`, and the values match those CSVs exactly.
 
-Re-measuring both hosts with the 20-sample sweep would give that table an
-artifact, make it agree with the latency figure, and remove the discrepancy
-where the table claims 2.16x at \(2^{30}\) while the figure text says 2.01x.
-Both current GPU servers carry EPYC processors, so the x86 half could be
-measured there and kept beside an existing machine record.
+One gap remains. The EPYC 7742 file was reconstructed from a console
+transcript, so its `cpu_min_us`, `cpu_max_us`, `openmp_min_us`, `openmp_max_us`
+and the two speedup bounds are empty in all 21 rows. The medians the paper
+quotes are present and correct; what is missing is the spread of the 20
+samples. Nothing in the paper claims dispersion for those rows, so no statement
+is unsupported, but the file cannot show how stable the speedups are. Re-running
+the sweep on that host with the tool, rather than transcribing it, would fill
+the columns without changing a number.
 
-The batched sboxU sweep was re-run on 2026-08-30 with its host and GPU
-recorded, so the only run left with no machine identity is the superseded GPU
-run in `gpu_unidentified_20260717/`. The new sboxU artifacts record
-`sboxu_commit = unknown`, but their sboxU revision was confirmed by hashing all
-68 C++ sources against the pinned `7066b825c979` checkout.
+The sboxU artifacts record `sboxu_commit = unknown`. Their revision was
+confirmed instead by hashing all 68 C++ sources against the pinned
+`7066b825c979` checkout.

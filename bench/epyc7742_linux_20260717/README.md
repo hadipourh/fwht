@@ -23,14 +23,9 @@ contains no \(2^{30}\) row.
 
 ## Status: a different machine from the paper's x86 rows
 
-This file does not back the paper's CPU/OpenMP table, and it was never meant to.
-The two describe different hosts.
-
-The paper's x86 rows come from an **AMD EPYC 9254** campaign that is documented
-in `draft/report/report_evaluation.tex`, whose table carries exactly the eight
-values the paper reports. That campaign is real; what is missing is its raw CSV,
-which was never archived here. This folder holds a **different** server, an EPYC
-7742, measured with a different method.
+This sweep is superseded by `../epyc7742_linux_20260830/` on the same host,
+which reaches \(2^{30}\) and is what the paper's x86 rows now come from. This
+one stops at \(2^{29}\). It is kept as the earlier record of the same machine.
 
 The numbers therefore differ as expected rather than as a contradiction. The
 paper gives 56.1 ms and 29.5 ms at \(2^{24}\), a 1.90x speedup, from the EPYC

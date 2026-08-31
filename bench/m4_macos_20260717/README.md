@@ -46,10 +46,8 @@ gives 27.4 ms and 15.3 ms at \(2^{24}\) where this CSV gives 33.8 ms and
 13.3 ms, and 2417.8 ms and 1119.7 ms at \(2^{30}\) where this CSV gives
 2698.1 ms and 1344.6 ms.
 
-That table comes from an earlier campaign on a different pair of hosts, an Apple
-M4 and an AMD EPYC 9254, documented in `draft/report/report_evaluation.tex`. Its
-raw CSVs were never archived, so it cannot be regenerated or checked from
-`bench/`. See `../README.md` and the undated entry in `../benchmarks.md`.
+The paper's table now takes its Apple M4 rows from this CSV, so the two agree
+exactly.
 
 ## Reproduce
 

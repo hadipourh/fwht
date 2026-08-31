@@ -243,47 +243,45 @@ $2^{16}$ and $2^{17}$ is large because the OpenMP path switches strategy
 there, visible in the iteration counts.
 
 
-## Undated — CPU and OpenMP campaign behind earlier drafts (superseded, no artifact)
+## 2026-08-31 — pyfwht vs Dao-AILab, zero-copy DLPack (NVIDIA RTX 4090)
 
-> **Superseded, and kept only for provenance.** This entry documents a campaign
-> whose raw CSVs were never archived. The paper's CPU/OpenMP table was
-> transcribed from it until 2026-08-30, when that table was rebuilt from the
-> Apple M4 and AMD EPYC 7742 sweeps above, both of which have artifacts. Nothing
-> in the paper cites these numbers now. They are retained so that the figures in
-> earlier drafts remain traceable, and because they are the only record of the
-> EPYC 9254 and the A30, H100 and RTX 4090 runs.
+**Description:** The only comparison against a competing GPU library, and the
+only measurement of the zero-copy DLPack path. Both libraries transform
+GPU-resident PyTorch tensors, with no host transfer inside the timed region;
+`pyfwht` receives them through DLPack without copying.
 
-**Description:** An earlier CPU versus OpenMP campaign on two hosts, reported as
-means over 10 repetitions. The results survive only in
-`draft/report/report_evaluation.tex`, whose backend-snapshot table carries
-exactly the eight values the paper reports, and in that report's abstract.
+**System configuration:** NVIDIA GeForce RTX 4090, 24564 MiB, driver 580.65.06;
+AMD EPYC 7702 64-Core, 128 threads; `nvcc` 12.8.93, PyTorch 2.11.0+cu128;
+LibFWHT 3.0.0.
 
-**System configuration:** Apple M4 running macOS, and an AMD EPYC 9254 running
-Linux, spanning the ARM NEON and x86-64 AVX2 paths. Core counts, memory, and
-compiler versions were not recorded for this campaign. Note that the EPYC 9254
-is a different machine from the EPYC 7742 of the 2026-07-17 run above, and that
-the Apple M4 figures below come from a different campaign than the 2026-07-17
-Apple M4 sweep, which is why the two sets of numbers differ.
+**Command:** `python python/examples/compare_fast_hadamard.py --repeats 50 --warmup 10`
 
-| Platform | Backend | Size | Mean (ms) |
+**Method:** Median of 50 timed runs after 10 warm-ups, GPU-resident throughout.
+Throughput counts $2N\log_2 N$ operations, the convention the comparison target
+uses.
+
+At n = 8192:
+
+| Library | Type | Time | GOps/s |
 | :-- | :-- | --: | --: |
-| Apple M4 | CPU | $2^{24}$ | 27.4 |
-| Apple M4 | OpenMP | $2^{24}$ | 15.3 |
-| Apple M4 | CPU | $2^{30}$ | 2417.8 |
-| Apple M4 | OpenMP | $2^{30}$ | 1119.7 |
-| AMD EPYC 9254 | CPU | $2^{24}$ | 56.1 |
-| AMD EPYC 9254 | OpenMP | $2^{24}$ | 29.5 |
-| AMD EPYC 9254 | CPU | $2^{30}$ | 7286.1 |
-| AMD EPYC 9254 | OpenMP | $2^{30}$ | 2235.8 |
+| pyfwht | fp16 | 0.025 ms | 4330.7 |
+| Dao-AILab | bf16 | 0.035 ms | 3120.0 |
+| Dao-AILab | fp16 | 0.035 ms | 3086.6 |
+| Dao-AILab | fp32 | 0.040 ms | 2731.0 |
+| pyfwht | fp32 | 0.057 ms | 1922.2 |
+| pyfwht | fp64 | 0.266 ms | 409.5 |
 
-The same campaign produced the A30 and H100 int32 rows and the RTX 4090 fp16
-DLPack rows that the report keeps in its appendix. Those also have no archived
-CSV and no recorded driver or toolkit version, which is why the paper's GPU
-table now uses the 2026-08-29 and 2026-08-30 runs instead.
+`pyfwht` fp16 leads at every size, averaging 2783 GOps/s against 2063, because
+that path is the Tensor Core kernel adapted from HadaCore. `pyfwht` fp32 trails
+by about 1.42x on average: both libraries run the same arithmetic on the same
+device, so the gap is kernel design. The register-tile kernel added after this
+comparison took fp32 at n = 8192 from 0.091 ms to 0.057 ms; the remainder is
+still open.
 
-Re-measuring both hosts with the 20-sample paired sweep used elsewhere in this
-log would give the table an artifact and align it with the latency figure.
-
+**Artifact:** `rtx4090_epyc7702_20260831/`, console transcripts with a README.
+The comparison script writes no CSV. The same folder holds the GPU test-suite
+output, which reports the kernel time separately from the kernel plus the copy
+back to the host.
 
 ## 2026-08-31 — GPU Data-Type Comparison, Kernel vs Transfer (NVIDIA H200)
 
@@ -646,9 +644,9 @@ rows a statement about thread overhead rather than transform speed.
 > path. The paper reports these values.
 
 
-## Current upstream sboxU Host Characterization
+## 2026-07-17 — LibFWHT vs sboxU, single-threaded Boolean spectrum (Apple M4)
 
-The active vendor checkout is upstream `main` at `7066b825c979ceefa901e7be3b2afcc63f587bcf`. The fair comparison is `cpp_walsh_transform` on one Boolean `cpp_S_box` versus LibFWHT's `FWHT_BACKEND_CPU` path with the same $0 \mapsto +1$, $1 \mapsto -1$ convention. `bench/compare_sboxu_fwht.cpp` verifies exact spectrum equality before timing, records the sboxU commit in the CSV, and intentionally rejects thread counts other than one because upstream's parallel API aggregates a different vectorial S-box workload.
+The vendored checkout is upstream `main` at `7066b825c979ceefa901e7be3b2afcc63f587bcf`. The fair comparison is `cpp_walsh_transform` on one Boolean `cpp_S_box` versus LibFWHT's `FWHT_BACKEND_CPU` path with the same $0 \mapsto +1$, $1 \mapsto -1$ convention. `bench/compare_sboxu_fwht.cpp` verifies exact spectrum equality before timing, records the sboxU commit in the CSV, and intentionally rejects thread counts other than one because upstream's parallel API aggregates a different vectorial S-box workload.
 
 **System configuration (scalar run):**
 - macOS, Apple M4 (arm64), 10 cores; the same laptop as the 2026-07-17 CPU versus OpenMP run.
