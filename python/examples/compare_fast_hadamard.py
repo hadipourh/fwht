@@ -36,11 +36,16 @@ import os
 # Suppress fp16 precision warning for benchmarks
 os.environ['FWHT_SILENCE_FP16_WARNING'] = '1'
 
+# Imported separately on purpose: Dao-AILab's package is an optional comparison
+# baseline, and a missing one must not disable the PyTorch and DLPack paths.
 try:
     import torch
-    import fast_hadamard_transform as dao_fht
-except Exception as e:
+except Exception:
     torch = None
+
+try:
+    import fast_hadamard_transform as dao_fht
+except Exception:
     dao_fht = None
 
 import pyfwht as fwht
