@@ -5,8 +5,8 @@
  *
  * Copyright 2024 Meta
  * Licensed under the BSD 3-Clause License. The copyright notice, conditions and
- * disclaimer that license requires are reproduced in THIRD_PARTY_LICENSES.md at
- * the root of this repository, which also records exactly which parts of this
+ * disclaimer that license requires are reproduced in licenses/third-party.md
+ * in this repository, which also records exactly which parts of this
  * file derive from that source.
  *
  * BSD 3-Clause is compatible with GPL-3.0. LibFWHT as a whole is distributed
