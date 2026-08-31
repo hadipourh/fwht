@@ -19,6 +19,8 @@ lib/
 docs/cuda_architecture_deep_dive.md
 docs/cuda_optimization_report.md
 docs/cuda_optimization_readme.md
+docs/keeloq_low_data_analysis.md
+docs/sweep_details.md
 
 # Python - covered by python/.gitignore
 python/build/

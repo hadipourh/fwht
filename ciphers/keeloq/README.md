@@ -41,9 +41,8 @@ builds use the native KeeLoq cube backend for `--backend gpu`.
 
 ## Low-data structural analysis
 
-The strict sub-`2^16` structural and cube campaign is documented in
-[`docs/keeloq_low_data_analysis.md`](../../docs/keeloq_low_data_analysis.md).
-Its entry points are `make test-keeloq-low-data` and
+The strict sub-`2^16` structural and cube campaign entry points are
+`make test-keeloq-low-data` and
 `run_scripts/run_keeloq_low_data_v1.sh`.
 
 The full-domain FP64 spectrum is 32 GiB. Stable ranking plus zero-correlation

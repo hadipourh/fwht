@@ -5,7 +5,6 @@ LibFWHT is a C99 implementation of the unnormalized Fast Walsh-Hadamard Transfor
 CUDA implementation and reproducible campaign documentation:
 
 - [FWHT algorithm and backend design](docs/wht.md)
-- [Sweep v2 details and runtime estimates](docs/sweep_details.md)
 - [Pending two-H100 sweep manifest](run_scripts/todo_sweep.md)
 
 <p align="center">
