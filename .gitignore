@@ -84,3 +84,7 @@ ciphers/beanie/mixbasis/
 ciphers/katan/mixbasis/
 ciphers/simon/dlsearch/
 
+# Personal sweep to-do notes, not part of the published library
+todosweep.md
+todosweepsv1.md
+todosweepsv2.md
