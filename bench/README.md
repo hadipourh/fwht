@@ -19,6 +19,7 @@ host runs.
 | `h200_epyc9554_20260829/` | GPU | NVIDIA H200 | current |
 | `h200_epyc9554_20260831/` | GPU | NVIDIA H200 | current; kernel vs transfer, all four data types |
 | `rtxpro6000_epyc9534_20260830/` | GPU | RTX PRO 6000 Blackwell | current |
+| `rtx4090_epyc7452_20260831/` | GPU | RTX 4090 | current; the only Dao-AILab comparison |
 | `gpu_unidentified_20260717/` | GPU | **device never recorded** | superseded |
 
 `benchmarks.md` is the running log of all these runs, including the FFTW, FFHT,
@@ -38,6 +39,7 @@ Verified against the files themselves:
 | `FFHT` faster on single-thread x86 | `epyc7742_linux_20260830/` | backed, transcribed |
 | GPU kernel 17.709 ms and end-to-end 358.880 ms at \(2^{30}\) | `h200_epyc9554_20260829/` | backed |
 | Per-data-type kernel vs copy table; fp16 3.47x fp32 | `h200_epyc9554_20260831/` | backed, transcript only |
+| pyfwht fp16 ahead of Dao-AILab at every size | `rtx4090_epyc7452_20260831/` | backed, transcript only |
 | CPU/OpenMP table, all 8 rows | `draft/report/`, no CSV | **artifact missing** |
 | former GPU rows, A30 and H100 | `draft/report/`, no CSV | replaced by the two GPU folders |
 
