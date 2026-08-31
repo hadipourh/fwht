@@ -44,7 +44,7 @@ echo ""
 # Step 1: Install Python dependencies
 echo "=== Step 1/5: Installing Python Dependencies ==="
 pip install --upgrade pip wheel setuptools
-pip install pybind11 numpy packaging
+pip install pybind11 numpy packaging ninja
 
 # Detect CUDA version and install matching PyTorch
 CUDA_VERSION=$(nvcc --version | grep -oP 'release \K[0-9]+\.[0-9]+' | head -1)
@@ -114,7 +114,7 @@ else
     echo "Installing Dao-AILab's fast-hadamard-transform..."
     
     # Temporarily patch torch version check if needed
-    if pip install git+https://github.com/Dao-AILab/fast-hadamard-transform.git --no-build-isolation 2>&1 | tee /tmp/dao_install.log | grep -q "Successfully installed"; then
+    if MAX_JOBS=${MAX_JOBS:-8} pip install git+https://github.com/Dao-AILab/fast-hadamard-transform.git --no-build-isolation 2>&1 | tee /tmp/dao_install.log | grep -q "Successfully installed"; then
         echo "✓ Dao-AILab library installed successfully"
         echo "  Comparison benchmarks will include Dao-AILab's implementation"
     else
@@ -148,8 +148,11 @@ echo ""
 echo "=== Step 4/5: Installing pyfwht Python Package ==="
 cd python
 
-# Force reinstall to pick up any C library changes
+# Force reinstall to pick up any C library changes. The rm matters: setuptools
+# reuses previously compiled objects, so without it a source change can be
+# silently ignored and the extension keeps the old kernels.
 pip uninstall -y pyfwht 2>/dev/null || true
+rm -rf build *.egg-info pyfwht/*.so
 pip install -e . --force-reinstall --no-build-isolation
 
 cd ..
