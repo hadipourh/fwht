@@ -2,12 +2,9 @@
 
 LibFWHT is a C99 implementation of the unnormalized Fast Walsh-Hadamard Transform (FWHT) for Boolean-function analysis, cryptanalysis, and dense signal transforms. It provides SIMD CPU, OpenMP, and CUDA backends, with automatic or explicit backend selection.
 
-CUDA implementation and production campaign documentation:
+CUDA implementation and reproducible campaign documentation:
 
-- [CUDA optimization design](docs/cuda_optimization_readme.md)
-- [CUDA architecture, workflow, and future-design deep dive](docs/cuda_architecture_deep_dive.md)
-- [Measured CUDA optimization report](docs/cuda_optimization_report.md)
-- [Sweep v2 details and runtime estimates](docs/sweep_details.md)
+- [FWHT algorithm and backend design](docs/wht.md)
 - [Pending two-H100 sweep manifest](run_scripts/todo_sweep.md)
 
 <p align="center">
