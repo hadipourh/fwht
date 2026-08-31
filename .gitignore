@@ -15,6 +15,11 @@ lib/
 *~
 .DS_Store
 
+# Internal CUDA optimization working notes (not publication documentation)
+docs/cuda_architecture_deep_dive.md
+docs/cuda_optimization_report.md
+docs/cuda_optimization_readme.md
+
 # Python - covered by python/.gitignore
 python/build/
 python/dist/
