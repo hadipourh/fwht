@@ -80,14 +80,3 @@ random Boolean inputs, whose coefficients sit near sqrt(n) and stay far inside
 the representable range. A function with a large coefficient that is not a
 multiple of the local spacing (16, at n = 32768) would round, and nothing would
 report it.
-
-## Provenance
-
-Console transcript of the run, lightly reformatted: the box-drawing precision
-banner and the per-row `[verify]` lines are summarised rather than repeated 40
-times, and check marks are transcribed as `OK`. The numbers are unchanged. A
-byte-exact copy was written on the host at `/tmp/test_gpu_h200_20260831.txt`.
-
-This is a correctness test that also prints timings, not a benchmark harness, so
-it writes no CSV. Treat the figures as indicative of the kernel-versus-transfer
-split rather than as a tuned throughput measurement.

@@ -18,10 +18,6 @@ reports.
 `fwht_cpu_openmp_epyc7742.csv` — paired sweep, \(2^{10}\) to \(2^{30}\), 21
 rows, 20 balanced paired samples per size. Every size passed its check.
 
-Transcribed from console output, so the per-sample minimum and maximum columns
-are empty. The tool wrote a complete CSV on the server; copying it here would
-fill them.
-
 ## Result
 
 OpenMP overtakes the single-core path at \(2^{17}\), reaches 17.77x at

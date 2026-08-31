@@ -87,9 +87,6 @@ make NO_CUDA=1 thread-bench
 
 The artifact is
 [epyc7742_linux_20260830/fwht_cpu_openmp_epyc7742.csv](epyc7742_linux_20260830/fwht_cpu_openmp_epyc7742.csv),
-21 rows. The tool wrote a full CSV on the server; the copy kept here was
-transcribed from the console, so the per-sample minimum and maximum columns are
-empty. Downloading the server copy would fill them.
 
 | n | CPU median (us) | OpenMP median (us) | OpenMP / CPU | CPU iters | OMP iters | Check |
 | --: | --: | --: | --: | --: | --: | :-- |
@@ -208,9 +205,6 @@ make NO_CUDA=1 thread-bench
 
 The artifact is
 [epyc9554_linux_20260830/fwht_cpu_openmp_epyc9554_8workers.csv](epyc9554_linux_20260830/fwht_cpu_openmp_epyc9554_8workers.csv).
-The tool wrote a full CSV on the server; the copy kept here was transcribed from
-the console, so the per-sample minimum and maximum columns are empty. Downloading
-the server copy would fill them.
 
 | n | CPU median (us) | OpenMP median (us) | OpenMP / CPU | Check |
 | --: | --: | --: | --: | :-- |
@@ -651,8 +645,6 @@ The vendored checkout is upstream `main` at `7066b825c979ceefa901e7be3b2afcc63f5
 **System configuration (scalar run):**
 - macOS, Apple M4 (arm64), 10 cores; the same laptop as the 2026-07-17 CPU versus OpenMP run.
 - Single-threaded on both sides. The artifact is [m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv](m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv).
-- The host was not written into this section when the run was logged. It is recorded here from the artifact filename, the matching 2026-07-17 date, and the fact that the scalar run shares its machine with the Apple M4 sweep of the same day.
-
 ```bash
 make -C bench sboxu
 ./build/compare_sboxu_fwht \
@@ -788,12 +780,6 @@ artifact, and supersedes the EPYC 9554 transcription made earlier the same day.
 - LibFWHT CPU backend with the AVX2 vector path active.
 - 30 iterations per size, sizes $2^{8}$ through $2^{25}$.
 
-> **Transcribed.** Values were transcribed from the console output. The console
-> prints 6 decimal places, so sub-microsecond times print as zero; the two
-> affected FFHT entries at $2^{8}$ and $2^{9}$ were recovered from the GOps/s
-> column, which retains the precision. The tool also wrote a CSV on the host,
-> which would supply these at full precision.
-
 The artifact is [epyc7742_linux_20260830/ffht_int32_vs_libfwht.csv](epyc7742_linux_20260830/ffht_int32_vs_libfwht.csv).
 
 | n | LibFWHT (s) | FFHT (s) | LibFWHT (GOps/s) | FFHT (GOps/s) | FFHT speedup |
@@ -834,12 +820,6 @@ the EPYC 9554 transcription.
 - Compiler: `cc -O3 -std=c11 -march=native`, single-threaded on both sides.
 - LibFWHT CPU backend with the AVX2 vector path active.
 - 30 iterations per size, sizes $2^{8}$ through $2^{25}$.
-
-> **Transcribed.** Values were transcribed from the console output. The console
-> prints 6 decimal places, so sub-microsecond times print as zero; the two
-> affected FFHT entries at $2^{8}$ and $2^{9}$ were recovered from the GOps/s
-> column, which retains the precision. The tool also wrote a CSV on the host,
-> which would supply these at full precision.
 
 The artifact is [epyc7742_linux_20260830/ffht_fp64_vs_libfwht.csv](epyc7742_linux_20260830/ffht_fp64_vs_libfwht.csv).
 

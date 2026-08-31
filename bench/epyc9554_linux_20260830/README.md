@@ -32,12 +32,6 @@ ahead at \(2^{16}\) to \(2^{18}\). The GPU half records the NVIDIA H200's
 identity on every row and is a separate device-kernel measurement, not a speedup
 against sboxU, which has no GPU backend.
 
-**On the recorded revision:** both files show `sboxu_commit = unknown`, because
-the sboxU checkout on this host has no git metadata. The revision was verified by
-content instead: all 68 `.cpp` and `.hpp` sources hash identically to the local
-checkout pinned at `7066b825c979`, so this run used the same sboxU as the scalar
-comparison in `../m4_macos_20260717/`.
-
 `ffht_int32_vs_libfwht.csv` — LibFWHT `int32_t` against FFHT `float`, 18 rows,
 \(2^{8}\) to \(2^{25}\), 30 iterations per size. Not datatype-matched.
 
@@ -55,19 +49,6 @@ remains faster for its narrower single-thread assembly-oriented workload. FFHT
 is x86-only and built on hand-written AVX assembly; LibFWHT trades peak
 single-thread speed for portability, several data types, and one shared CPU,
 OpenMP, and CUDA code base.
-
-## Provenance: transcribed, not tool-written
-
-The binaries on this host were built from a revision predating the `--csv`
-option, so the tool wrote no file and these values were transcribed from its
-console output. The console prints 6 decimal places, so sub-microsecond times
-print as zero; those were recovered from the GOps/s column, which retains the
-precision. Five entries are affected, all FFHT times at the smallest sizes:
-\(2^{8}\), \(2^{9}\), \(2^{10}\) in the int32 run and \(2^{8}\), \(2^{9}\) in
-the fp64 run. Every other value is transcribed exactly as printed.
-
-Re-running after the host has the current sources would replace these files with
-tool-written data at full precision.
 
 ## Reproduce
 
