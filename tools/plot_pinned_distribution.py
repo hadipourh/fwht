@@ -172,7 +172,7 @@ def _pow2_ticks_positive(x_max, n_ticks=5):
 
 def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
          count_scale="linear", legend=True, reference=True, range_mode="reference",
-         inset=True):
+         inset=True, x_range=None, y_max=None):
     meta = _parse_header(csv_path)
     domain_size = _domain_size_from_metadata(meta)
 
@@ -303,7 +303,11 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
             else:
                 log2_min = max(want_min, data_lo - EMPTY_BUDGET)
                 log2_max = min(want_max, data_hi + EMPTY_BUDGET)
-        if not (range_mode == "data" and x_scale == "linear"):
+        if x_range is not None:
+            # An explicit range makes two figures directly comparable, which the
+            # automatic modes cannot guarantee because each fits its own data.
+            log2_min, log2_max = float(x_range[0]), float(x_range[1])
+        if not (range_mode == "data" and x_scale == "linear") or x_range is not None:
             x_min = 2.0 ** log2_min
             x_max = 2.0 ** log2_max
         n_below = int(np.count_nonzero(abs_data < x_min))
@@ -459,9 +463,14 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
             # proportional to counts, so this view complements rather than
             # replaces the linear one.
             ax.set_yscale("log")
-            ax.set_ylim(0.7, max(2.0, float(n.max()) * 2.0))
+            ax.set_ylim(0.7, y_max if y_max is not None
+                        else max(2.0, float(n.max()) * 2.0))
             ax.set_ylabel(f"Key count, log scale  (out of {n_keys})",
                           labelpad=5, fontsize=8)
+
+        if y_max is not None and count_scale != "log":
+            # Pinning the count axis lets two figures be compared by eye.
+            ax.set_ylim(0.0, y_max)
 
         # ── sign statistics, which the absolute-value histogram cannot show ──
         # On a logarithmic x-axis the correlation mass sits to the right and
@@ -570,6 +579,12 @@ def main():
                         help="Disable KDE overlay.")
     parser.add_argument("--no-reference", dest="reference", action="store_false",
                         help="Omit the random-permutation reference curve.")
+    parser.add_argument("--x-range", metavar="LO:HI", default=None,
+                        help="force the magnitude axis to 2^LO..2^HI, so that "
+                             "two figures can be compared directly")
+    parser.add_argument("--y-max", type=float, default=None,
+                        help="force the count axis maximum, so that two figures "
+                             "can be compared by eye")
     parser.add_argument("--no-inset", dest="inset", action="store_false",
                         help="hide the in-plot box giving the sign statistic and negative share")
     parser.add_argument("--no-legend", dest="legend", action="store_false",
@@ -584,6 +599,8 @@ def main():
     plot(args.csv, out_base=args.out, bins=args.bins, kde=args.kde,
          x_scale=args.x_scale, count_scale=args.count_scale,
          legend=args.legend, range_mode=args.range_mode, inset=args.inset,
+         x_range=(tuple(float(v) for v in args.x_range.split(":")) if args.x_range else None),
+         y_max=args.y_max,
          reference=args.reference)
 
 
