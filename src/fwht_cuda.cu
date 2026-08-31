@@ -962,6 +962,39 @@ __global__ void fwht_register_tile_kernel(T* __restrict__ data,
     }
 }
 
+/* Size the register tile against the three limits that actually bind:
+ * at most 64 bytes of registers per thread before nvcc spills, at most
+ * max_threads per block, and a shared tile inside the 48 KB a block gets
+ * without opting in. A bigger tile means fewer kernel launches, and each
+ * launch costs a full pass over global memory. Returns 0 when nothing fits. */
+static size_t fwht_register_tile_size(size_t n,
+                                      size_t elem_bytes,
+                                      unsigned int max_threads,
+                                      unsigned int* out_threads) {
+    const size_t max_smem_bytes = 49152u;
+    const size_t max_reg_bytes = 64u;
+
+    size_t elems = max_reg_bytes / elem_bytes;
+    while (elems > 1u && (elems & (elems - 1u)) != 0u) elems &= elems - 1u;
+    if (elems == 0u) return 0u;
+
+    size_t tile = n;
+    if (tile > max_smem_bytes / elem_bytes) tile = max_smem_bytes / elem_bytes;
+    if (tile > elems * max_threads) tile = elems * max_threads;
+    while (tile > 1u && (tile & (tile - 1u)) != 0u) tile &= tile - 1u;
+    if (tile == 0u) return 0u;
+
+    size_t threads = tile / elems;
+    if (threads < 32u) {
+        threads = 32u;
+        if (tile < threads) return 0u;
+    }
+    if (threads > max_threads || tile % threads != 0u) return 0u;
+
+    *out_threads = static_cast<unsigned int>(threads);
+    return tile;
+}
+
 /* Launch the register-tile kernel when the tile divides evenly into a
  * supported power-of-two register count. Returns false when it does not, so
  * the caller can fall back to the shared-memory kernel. */
@@ -1327,7 +1360,17 @@ static fwht_status_t fwht_launch_large(T* d_data, size_t n, size_t batch_size, c
         ? std::min(g_fwht_block_override, fwht_cuda_max_threads_per_block())
         : std::min(256u, fwht_cuda_max_threads_per_block());
     unsigned int max_grid_x = fwht_cuda_max_grid_x();
-    const size_t tile_size = std::min<size_t>(n, 4096u);
+
+    unsigned int reg_threads = 0u;
+    const size_t reg_tile = g_fwht_legacy_tile
+        ? 0u
+        : fwht_register_tile_size(n, sizeof(T),
+                                  fwht_cuda_max_threads_per_block(), &reg_threads);
+    const bool use_register_tile = (reg_tile >= 32u);
+
+    const size_t tile_size = use_register_tile ? reg_tile
+                                               : std::min<size_t>(n, 4096u);
+    const unsigned int tile_threads = use_register_tile ? reg_threads : threads;
     const unsigned int tile_blocks = static_cast<unsigned int>(n / tile_size);
 
     size_t processed = 0;
@@ -1336,9 +1379,9 @@ static fwht_status_t fwht_launch_large(T* d_data, size_t n, size_t batch_size, c
                                    ? CUDA_BATCH_LIMIT
                                    : static_cast<unsigned int>(batch_size - processed);
         bool launched = false;
-        if (!g_fwht_legacy_tile) {
+        if (use_register_tile) {
             launched = fwht_launch_register_tile<T>(d_data + processed * n, n,
-                                                    tile_size, threads,
+                                                    tile_size, tile_threads,
                                                     tile_blocks, current, stream);
         }
         if (!launched) {
