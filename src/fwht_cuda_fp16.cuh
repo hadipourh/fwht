@@ -1,7 +1,16 @@
 /*
- * Meta's FP16 Tensor Core Hadamard Transform - Adapted for libfwht
- * Based on the public meta-pytorch/applied-ai hadamard_transform_cuda.cu implementation
- * License: BSD 3-Clause (compatible with GPL-3.0)
+ * FP16 Tensor Core Hadamard transform, adapted for LibFWHT from Meta's HadaCore
+ * implementation in the public meta-pytorch/applied-ai repository, file
+ * hadamard_transform_cuda.cu.
+ *
+ * Copyright (c) Meta Platforms, Inc. and affiliates.
+ * Licensed under the BSD 3-Clause License. The copyright notice, conditions and
+ * disclaimer that license requires are reproduced in THIRD_PARTY_LICENSES.md at
+ * the root of this repository, which also records exactly which parts of this
+ * file derive from that source.
+ *
+ * BSD 3-Clause is compatible with GPL-3.0. LibFWHT as a whole is distributed
+ * under GPL-3.0-or-later; see LICENSE.
  */
 
 #ifndef FWHT_CUDA_FP16_CUH
