@@ -70,10 +70,16 @@ overhead rather than work, so only the larger batches carry information.
 ## Exactness
 
 Every `[verify]` line reported exact agreement with the CPU `int32_t` reference,
-including fp16, at all eight sizes and all batch sizes. This holds because the
-inputs are Boolean, and the transform of a Boolean vector stays inside the range
-fp16 represents exactly for n up to 32768. It does not generalise: with the
-larger integer coefficients of a full-codebook cryptanalytic sweep, fp16 rounds.
+including fp16, at all eight sizes and all batch sizes.
+
+That agreement is weaker evidence than it looks. fp16 has an 11-bit significand,
+so it represents every integer exactly only to 2048 and every even integer to
+4096; since Walsh values share n's parity and are bounded by n, exactness is
+guaranteed only for n <= 4096. The larger sizes pass because the test uses
+random Boolean inputs, whose coefficients sit near sqrt(n) and stay far inside
+the representable range. A function with a large coefficient that is not a
+multiple of the local spacing (16, at n = 32768) would round, and nothing would
+report it.
 
 ## Provenance
 
