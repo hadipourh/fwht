@@ -1,3 +1,19 @@
+/*
+ * Shared sweep utilities for every cipher's command-line tools.
+ *
+ * Despite the name, nothing here is specific to SPECK-32. It holds the
+ * cipher-agnostic layer that all the sweep front-ends need: physical-memory
+ * detection, automatic chunk sizing, top-k and lower-tail collection,
+ * discovery-mode parsing, seeding, and number formatting. Eleven tools across
+ * seven ciphers include it, among them simon32, keeloq, katan32, chilow32 and
+ * rc532, so the speck32_ prefix on these symbols records only where the code
+ * was first written.
+ *
+ * Renaming this to sweep_common.h with sweep_ prefixes would be a mechanical
+ * change across roughly 720 references. It is worth doing, but it is a pure
+ * rename with no behavioural effect, so it should be done when no deadline is
+ * close and the tools can be rebuilt and exercised afterwards.
+ */
 #ifndef LIBFWHT_TOOLS_SPECK32_SWEEP_COMMON_H
 #define LIBFWHT_TOOLS_SPECK32_SWEEP_COMMON_H
 
