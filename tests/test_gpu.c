@@ -765,6 +765,18 @@ static void print_bench_time_cell(double seconds) {
     printf("%12s", buf);
 }
 
+/* Kernel times run from under a microsecond to a few milliseconds, so seconds
+ * with four decimals throws away every significant digit at the small sizes. */
+static void print_bench_us_cell(double seconds) {
+    char buf[32];
+    if (seconds < 0.0) {
+        snprintf(buf, sizeof(buf), "N/A");
+    } else {
+        snprintf(buf, sizeof(buf), "%.3fus", seconds * 1e6);
+    }
+    printf("%14s", buf);
+}
+
 static double bench_median(double* samples, int count) {
     if (count <= 0) return -1.0;
     qsort(samples, (size_t)count, sizeof(double), bench_compare_double);
@@ -1591,16 +1603,16 @@ static void benchmark_tensorcore_comparison() {
         /* The transform on its own, with the input already on the device. This
          * is the figure to compare against a kernel-only number from another
          * library, and the only one of the two that measures the kernels. */
-        printf("\n  Device-resident kernel only (n=%zu):\n", n);
-        printf("  %-10s%12s%12s%12s%12s\n", "Batch", "GPU (i32)", "GPU (fp64)",
+        printf("\n  Device-resident kernel only, microseconds (n=%zu):\n", n);
+        printf("  %-10s%14s%14s%14s%14s\n", "Batch", "GPU (i32)", "GPU (fp64)",
                "GPU (fp32)", "TC (fp16)");
-        printf("  ------------------------------------------------------------\n");
+        printf("  ----------------------------------------------------------------------\n");
         for (size_t i = 0; i < batch_count; i++) {
             printf("  %-10zu", batch_sizes[i]);
-            print_bench_time_cell(gpu_i32[i].kernel);
-            print_bench_time_cell(gpu_f64[i].kernel);
-            print_bench_time_cell(gpu_f32[i].kernel);
-            print_bench_time_cell(gpu_tc[i].kernel);
+            print_bench_us_cell(gpu_i32[i].kernel);
+            print_bench_us_cell(gpu_f64[i].kernel);
+            print_bench_us_cell(gpu_f32[i].kernel);
+            print_bench_us_cell(gpu_tc[i].kernel);
             printf("\n");
         }
     }  /* end for each test size */
