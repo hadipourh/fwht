@@ -122,9 +122,19 @@ extra_link_args = []
 define_macros = []
 include_dirs_list = [str(INCLUDE_DIR), str(SRC_DIR), str(PYTHON_DIR / "include")]  # Add DLPack include path
 
+# DLPack headers ship with this repository, so the zero-copy GPU entry points do
+# not depend on Torch being importable while the extension is built. That
+# matters because pip builds in an isolated environment by default, where Torch
+# is absent even when the target environment has it.
+vendored_dlpack = PYTHON_DIR / "include" / "dlpack" / "dlpack.h"
 torch_include_dir = find_torch_include_dir()
 if torch_include_dir is not None:
     include_dirs_list.append(str(torch_include_dir))
+
+if vendored_dlpack.exists():
+    define_macros.append(('PYFWHT_HAS_DLPACK', '1'))
+    print(f"DLPack headers: using bundled copy at {vendored_dlpack}")
+elif torch_include_dir is not None:
     define_macros.append(('PYFWHT_HAS_DLPACK', '1'))
     print(f"DLPack headers: using Torch include dir at {torch_include_dir}")
 else:
