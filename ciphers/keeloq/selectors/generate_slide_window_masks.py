@@ -12,6 +12,9 @@ Masks containing bit 16 are searched one Hamming weight deeper because those are
 the ones that can yield k_16, as in Bogdanov's own relation 0x00010203.
 """
 from itertools import combinations
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
 
 LOW = range(16)          # bits computable from the plaintext and the K' guess
 BIT16 = 1 << 16          # equals c_0 XOR k_16
@@ -27,7 +30,7 @@ without    = sorted(s for s in subsets(3) if s)
 assert 0x00010203 in with_bit16, "Bogdanov's own mask must be in the set"
 assert len(with_bit16) == 697 and len(without) == 696
 
-with open("slide-window-step0.txt", "w") as fh:
+with open(HERE / "slide-window-step0.txt", "w") as fh:
     fh.write("# Y^(32) input masks inside the step-0 window of Bogdanov's linear\n"
              "# slide attack: support contained in bits 0..16.\n"
              "# Weight <=4 when bit 16 is present (697), weight <=3 otherwise (696).\n"
@@ -35,7 +38,7 @@ with open("slide-window-step0.txt", "w") as fh:
     for m in with_bit16 + without:
         fh.write(f"0x{m:08x}\n")
 
-with open("slide-window-controls.txt", "w") as fh:
+with open(HERE / "slide-window-controls.txt", "w") as fh:
     fh.write("# Pipeline check.  Expected best |correlation| over all output masks,\n"
              "# 32 cycles, from prior runs and independent Monte Carlo:\n"
              "#   0x00000001 -> 0x00110308 at 2^-5   (recorded, linear-r32-k20-gpu-hw1-rms-fixed-input)\n"
