@@ -24,16 +24,16 @@ def subsets(maxw):
         for c in combinations(LOW, w):
             yield sum(1 << b for b in c)
 
-with_bit16 = sorted(BIT16 | s for s in subsets(3))
-without    = sorted(s for s in subsets(3) if s)
+with_bit16 = sorted(BIT16 | s for s in subsets(3))   # weight <= 4 overall
+without    = sorted(s for s in subsets(4) if s)      # weight <= 4 overall
 
 assert 0x00010203 in with_bit16, "Bogdanov's own mask must be in the set"
-assert len(with_bit16) == 697 and len(without) == 696
+assert len(with_bit16) == 697 and len(without) == 2516
 
 with open(HERE / "slide-window-step0.txt", "w") as fh:
     fh.write("# Y^(32) input masks inside the step-0 window of Bogdanov's linear\n"
              "# slide attack: support contained in bits 0..16.\n"
-             "# Weight <=4 when bit 16 is present (697), weight <=3 otherwise (696).\n"
+             "# Every mask of Hamming weight 1..4 supported on bits 0..16 (3213 masks).\n"
              "# Contains 0x00010203, Bogdanov's own mask, as a control.\n")
     for m in with_bit16 + without:
         fh.write(f"0x{m:08x}\n")
