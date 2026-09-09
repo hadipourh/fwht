@@ -47,6 +47,7 @@ int main(void) {
 
     memset(&options, 0, sizeof(options));
     options.rounds = 7u;
+    options.total_rounds = 7u;
     options.rounds_r1 = 7u;
     options.rounds_r2 = 7u;
     options.key_count_is_set = true;
@@ -94,8 +95,8 @@ int main(void) {
                                    stable_mean_abs, stable_m2_abs, entries);
     if (!read_stream(output, buffer, sizeof(buffer)) ||
         !expect_text("stable CSV", buffer,
-                     "rounds,key_mode,key_K_hex,key_T_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,metric_name,metric_pow2,abs_metric_pow2,mean_abs_pow2,stddev_abs_pow2,rounds_r1,rounds_r2,key_T2_hex\n"
-                     "7,random_keys,,,2,0x0000000000001234,stable,2,input,0x00000003,2,1,0x00000001,mean_abs_minus_stddev,+2^(-1.0000),2^(-1.0000),2^(-1.0000),0,7,7,\n")) {
+                     "rounds,key_mode,key_K_hex,key_T_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,metric_name,metric_pow2,abs_metric_pow2,mean_abs_pow2,stddev_abs_pow2,rounds_r1,rounds_r2,key_T2_hex,total_rounds,round_window\n"
+                     "7,random_keys,,,2,0x0000000000001234,stable,2,input,0x00000003,2,1,0x00000001,mean_abs_minus_stddev,+2^(-1.0000),2^(-1.0000),2^(-1.0000),0,7,7,,7,standalone\n")) {
         fclose(output);
         return 1;
     }
@@ -114,8 +115,8 @@ int main(void) {
     beanie_linear_sweep_write_zc_entry(output, &options, UINT32_C(0x00000003), UINT32_C(0x00000002));
     if (!read_stream(output, buffer, sizeof(buffer)) ||
         !expect_text("zero-correlation CSV", buffer,
-                     "rounds,key_mode,key_K_hex,key_T_hex,num_keys,seed_hex,fixed_side,fixed_mask_hex,fixed_mask_weight,free_mask_hex,property,rounds_r1,rounds_r2,key_T2_hex\n"
-                     "7,random_keys,,,2,0x0000000000001234,input,0x00000003,2,0x00000002,ZC_all_tested_keys_exact_zero,7,7,\n")) {
+                     "rounds,key_mode,key_K_hex,key_T_hex,num_keys,seed_hex,fixed_side,fixed_mask_hex,fixed_mask_weight,free_mask_hex,property,rounds_r1,rounds_r2,key_T2_hex,total_rounds,round_window\n"
+                     "7,random_keys,,,2,0x0000000000001234,input,0x00000003,2,0x00000002,ZC_all_tested_keys_exact_zero,7,7,,7,standalone\n")) {
         fclose(output);
         return 1;
     }
@@ -132,12 +133,30 @@ int main(void) {
                                        1u);
     if (!read_stream(output, buffer, sizeof(buffer)) ||
         !expect_text("2-adic CSV", buffer,
-                     "rounds,key_mode,key_K_hex,key_T_hex,num_keys,seed_hex,fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,min_walsh_v2,keys_above_min_v2,property,rounds_r1,rounds_r2,key_T2_hex\n"
-                     "7,random_keys,,,2,0x0000000000001234,input,0x00000003,2,1,0x00000002,4,1,walsh_divisible_by_2_power_all_tested_keys,7,7,\n")) {
+                     "rounds,key_mode,key_K_hex,key_T_hex,num_keys,seed_hex,fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,min_walsh_v2,keys_above_min_v2,property,rounds_r1,rounds_r2,key_T2_hex,total_rounds,round_window\n"
+                     "7,random_keys,,,2,0x0000000000001234,input,0x00000003,2,1,0x00000002,4,1,walsh_divisible_by_2_power_all_tested_keys,7,7,,7,standalone\n")) {
         fclose(output);
         return 1;
     }
 
+    if (freopen(NULL, "w+", output) == NULL) {
+        fclose(output);
+        return 1;
+    }
+    options.ushape_mode = true;
+    options.total_rounds = 5u;
+    options.rounds_r1 = 2u;
+    options.rounds_r2 = 3u;
+    beanie_linear_sweep_write_csv_header(output, &options);
+    beanie_linear_sweep_write_rows(output, &options, fixed_masks, values, 1u, 3u,
+                                   NULL, NULL, entries);
+    if (!read_stream(output, buffer, sizeof(buffer)) ||
+        strstr(buffer, "key_T2_hex,total_rounds,round_window\n") == NULL ||
+        strstr(buffer, ",2,3,,5,bottom_suffix_v1\n") == NULL) {
+        fputs("U-shape schedule provenance missing from CSV\n", stderr);
+        fclose(output);
+        return 1;
+    }
     fclose(output);
     puts("beanie sweep CSV self-test passed");
     return 0;

@@ -22,6 +22,7 @@ extern "C" {
 #define BEANIE_EXACT_MIN_ROUNDS 1u
 #define BEANIE_EXACT_MAX_ROUNDS 9u
 #define BEANIE_EXACT_MAX_ROUND_KEYS (BEANIE_EXACT_MAX_ROUNDS + 1u)
+#define BEANIE_EXACT_DEFAULT_TOTAL_ROUNDS 5u
 
 typedef struct {
     uint32_t round_keys[BEANIE_EXACT_MAX_ROUND_KEYS];
@@ -30,6 +31,8 @@ typedef struct {
 } beanie_exact_key_t;
 
 int beanie_exact_rounds_supported(unsigned int rounds);
+/* Standalone variant: rounds sets BOTH the datapath and TKS depth.
+   Use init_key_window[_kt] to retain a parent cipher's full schedule. */
 int beanie_exact_init_key(beanie_exact_key_t* schedule,
                           const uint8_t master_key[BEANIE_EXACT_KEY_BYTES],
                           unsigned int rounds);
@@ -37,6 +40,9 @@ int beanie_exact_init_key_kt(beanie_exact_key_t* schedule,
                              const uint8_t key_K[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
                              const uint8_t tweak_T[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
                              unsigned int rounds);
+/* Zero-based window [start_round, start_round + rounds) of a total_rounds
+   cipher, with total_rounds TKS iterations. Only a window ending at
+   total_rounds includes the special final round and output whitening. */
 int beanie_exact_init_key_window(beanie_exact_key_t* schedule,
                                  const uint8_t master_key[BEANIE_EXACT_KEY_BYTES],
                                  unsigned int total_rounds,
@@ -52,23 +58,37 @@ int beanie_exact_init_key_window_kt(beanie_exact_key_t* schedule,
 uint32_t beanie_exact_encrypt_block(const beanie_exact_key_t* schedule, uint32_t plaintext);
 uint32_t beanie_exact_decrypt_block(const beanie_exact_key_t* schedule, uint32_t ciphertext);
 
-/* U-shape attacker model (beanie_cipher.pdf, Figure 1): the same secret key K
-   is used with two independent tweaks T1, T2 (and independently chosen round
-   counts R1, R2) to form U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)). This models an
-   attacker who can trigger an R1-round encryption under T1 followed by an
-   R2-round decryption under T2, but never observes the intermediate
-   ciphertext C' = E_{K,T1,R1}(P) directly. */
+/* Bottom-connected U-shape window (BEANIE specification, Section 5).
+   Both branches use the same secret K and the same parent length N, with
+   separately supplied tweaks T1 and T2. Each TKS runs N iterations.
+   U = inverse(E_{K,T2}[N-R2:N]) o E_{K,T1}[N-R1:N], where both suffixes
+   include the special final round and whitening. For unequal R1/R2 this
+   is an internal distinguisher window, not two full reduced ciphers.
+   The API permits equal tweaks for identity tests; attack CLIs reject
+   them unless explicitly enabled as a diagnostic. */
 typedef struct {
     beanie_exact_key_t forward;  /* (K, T1), applied via R1 rounds of encryption */
     beanie_exact_key_t backward; /* (K, T2), applied via R2 rounds of decryption */
 } beanie_exact_ushape_key_t;
 
+/* Convenience initializer for the standard N=5 parent; 1 <= R1,R2 <= 5. */
 int beanie_exact_ushape_init_key(beanie_exact_ushape_key_t* schedule,
                                  const uint8_t key_K[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
                                  const uint8_t tweak_T1[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
                                  const uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
                                  unsigned int rounds_r1,
                                  unsigned int rounds_r2);
+
+/* Explicit parent variant: 1 <= R1,R2 <= total_rounds <= 9.
+   E.g. N=5, R1=2, R2=3 uses forward k3,k4,k5 and backward
+   k'5,k'4,k'3,k'2 (in decryption order), not fresh 2-/3-round schedules. */
+int beanie_exact_ushape_init_key_window(beanie_exact_ushape_key_t* schedule,
+                                        const uint8_t key_K[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                        const uint8_t tweak_T1[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                        const uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                        unsigned int total_rounds,
+                                        unsigned int rounds_r1,
+                                        unsigned int rounds_r2);
 
 uint32_t beanie_exact_ushape_midpoint(const beanie_exact_ushape_key_t* schedule, uint32_t plaintext);
 uint32_t beanie_exact_ushape_apply(const beanie_exact_ushape_key_t* schedule, uint32_t plaintext);
@@ -316,6 +336,7 @@ fwht_status_t beanie_exact_gpu_dl_discovery_chunk_stable(beanie_exact_gpu_contex
    selected GPU. */
 fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -334,6 +355,7 @@ fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
 
 fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -348,6 +370,7 @@ fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
 /* GPU RMS discovery for U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)). */
 fwht_status_t beanie_exact_gpu_ushape_linear_sweep_chunk_topk(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -361,6 +384,7 @@ fwht_status_t beanie_exact_gpu_ushape_linear_sweep_chunk_topk(
 
 fwht_status_t beanie_exact_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -378,6 +402,7 @@ fwht_status_t beanie_exact_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
 
 fwht_status_t beanie_exact_gpu_ushape_dl_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -486,6 +511,7 @@ fwht_status_t beanie_exact_gpu_dl_pinned_coefficients(beanie_exact_gpu_context_t
                                                        int gpu_device);
 fwht_status_t beanie_exact_gpu_ushape_linear_pinned_correlations(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* key_tweak_samples,
@@ -497,6 +523,7 @@ fwht_status_t beanie_exact_gpu_ushape_linear_pinned_correlations(
     int gpu_device);
 fwht_status_t beanie_exact_gpu_ushape_dl_pinned_coefficients(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* key_tweak_samples,

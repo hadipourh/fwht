@@ -1071,6 +1071,15 @@ byte4-dl-sweep: directories lib
 	$(CC) $(CFLAGS) $(BYTE4_DL_SWEEP_SRC) $(BYTE4_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BYTE4_DL_SWEEP_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
 	@echo "Run with: $(BYTE4_DL_SWEEP_BIN) --help"
 
+.PHONY: test-beanie-round-options test-beanie-cross
+
+test-beanie-round-options: beanie-linear beanie-dl beanie-integral
+	sh tests/test_beanie_round_options.sh
+
+test-beanie-cross: directories lib
+	$(CC) $(CFLAGS) $(BEANIE_CIPHER_DIR)/cross_test_beanie.c $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BUILD_DIR)/cross_test_beanie -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
+	@$(BUILD_DIR)/cross_test_beanie
+
 test-beanie: directories lib
 	@echo "Building BEANIE exact self-test..."
 	$(CC) $(CFLAGS) $(BEANIE_TEST_SRC) $(BEANIE_MODULE_SRC) -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) $(LDFLAGS) -lm -o $(BEANIE_TEST_BIN) -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
@@ -1262,6 +1271,8 @@ help:
 	@echo "  byte4-linear - Build the byte4 exact linear-analysis tool"
 	@echo "  byte4-dl - Build the byte4 exact differential-linear tool"
 	@echo "  test-beanie - Build and run the BEANIE exact self-test"
+	@echo "  test-beanie-cross - Cross-check BEANIE and U-shape windows against reference primitives"
+	@echo "  test-beanie-round-options - Check BEANIE parent-round CLI options without full-codebook runs"
 	@echo "  beanie-linear - Build the BEANIE exact linear-analysis tool"
 	@echo "  beanie-dl - Build the BEANIE exact differential-linear tool"
 	@echo "  cli       - Build the fwht_cli command-line tool"

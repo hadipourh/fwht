@@ -37,6 +37,8 @@ int main(void) {
     bool saw_r2 = false;
     bool saw_configurations = false;
     bool saw_seed = false;
+    bool saw_total = false;
+    bool saw_window = false;
 
     if (beanie_integral_program_main((int)(sizeof(valid_argv) / sizeof(valid_argv[0])),
                                      valid_argv) != 0) {
@@ -44,7 +46,8 @@ int main(void) {
         return 1;
     }
     if (!check_true("recorded R1", beanie_integral_rounds_r1 == 2u) ||
-        !check_true("recorded R2", beanie_integral_rounds_r2 == 3u)) {
+        !check_true("recorded R2", beanie_integral_rounds_r2 == 3u) ||
+        !check_true("default parent rounds", beanie_integral_total_rounds == 5u)) {
         remove(kReportPath);
         return 1;
     }
@@ -74,6 +77,8 @@ int main(void) {
     while (fgets(line, sizeof(line), report) != NULL) {
         saw_r1 |= strstr(line, "rounds-r1: 2") != NULL;
         saw_r2 |= strstr(line, "rounds-r2: 3") != NULL;
+        saw_total |= strstr(line, "total-rounds: 5") != NULL;
+        saw_window |= strstr(line, "round-window: bottom_suffix_v1") != NULL;
         saw_configurations |= strstr(line, "tested configurations: 2") != NULL;
         saw_seed |= strstr(line, "seed: 0x0000000000001234") != NULL;
     }
@@ -82,10 +87,21 @@ int main(void) {
 
     if (!check_true("report R1 metadata", saw_r1) ||
         !check_true("report R2 metadata", saw_r2) ||
+        !check_true("report parent metadata", saw_total) ||
+        !check_true("report window metadata", saw_window) ||
         !check_true("report configuration label", saw_configurations) ||
         !check_true("report seed", saw_seed)) {
         return 1;
     }
+
+    beanie_integral_total_rounds = 7u;
+    if (!check_true("initialize extended U-shape tuple",
+                    beanie_exact_ushape_init_key_window(&expected_schedule, key_K, tweak_T1, tweak_T2,
+                                                         7u, 2u, 3u)) ||
+        !check_true("sample extended parent schedule",
+                    beanie_integral_init_key_le64(&sampled_schedule, UINT64_C(0x1234), 2u)) ||
+        !check_true("extended parent reaches schedule initializer",
+                    memcmp(&expected_schedule, &sampled_schedule, sizeof(expected_schedule)) == 0)) return 1;
 
     puts("BEANIE U-shape integral self-test passed");
     return 0;

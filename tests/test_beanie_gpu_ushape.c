@@ -42,7 +42,7 @@ int main(void) {
     for (int fixed_input_side = 0; fixed_input_side <= 1; ++fixed_input_side) {
         memset(entries, 0, sizeof(entries));
         if (beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
-                ctx, 3u, 3u, master_keys, tweak_T2s, 2u,
+                ctx, 5u, 3u, 3u, master_keys, tweak_T2s, 2u,
                 fixed_input_side, &fixed_mask, 1u, 4u, entries) != FWHT_SUCCESS) {
             fputs("BEANIE GPU U-shape identity sweep failed\n", stderr);
             beanie_exact_gpu_context_destroy(ctx);
@@ -66,7 +66,7 @@ int main(void) {
         double rms;
 
         if (beanie_exact_gpu_ushape_linear_pinned_correlations(
-                NULL, 3u, 3u, pinned_samples, 2u, fixed_mask, fixed_mask,
+                NULL, 5u, 3u, 3u, pinned_samples, 2u, fixed_mask, fixed_mask,
                 coefficients, &rms, 0) != FWHT_SUCCESS ||
             fabs(coefficients[0] - 1.0) > 1e-12 ||
             fabs(coefficients[1] - 1.0) > 1e-12 ||
@@ -78,7 +78,7 @@ int main(void) {
             return 1;
         }
         if (beanie_exact_gpu_ushape_dl_pinned_coefficients(
-                NULL, 3u, 3u, pinned_samples, 2u, fixed_mask, fixed_mask,
+                NULL, 5u, 3u, 3u, pinned_samples, 2u, fixed_mask, fixed_mask,
                 coefficients, &rms, 0) != FWHT_SUCCESS ||
             fabs(coefficients[0] + 1.0) > 1e-12 ||
             fabs(coefficients[1] + 1.0) > 1e-12 ||

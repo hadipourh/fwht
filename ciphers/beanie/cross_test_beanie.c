@@ -294,8 +294,11 @@ static uint32_t xorshift32(uint32_t* s) {
     return *s;
 }
 
-static uint32_t ref_run(const uint8_t master_key[BEANIE_EXACT_KEY_BYTES], unsigned int rounds,
-                        uint32_t plaintext, int decrypt) {
+/* Derive the complete parent schedule using the independent reference TKS,
+   then evaluate its final `rounds` rounds (including final whitening). */
+static uint32_t ref_run_suffix(const uint8_t master_key[BEANIE_EXACT_KEY_BYTES],
+                               unsigned int total_rounds, unsigned int rounds,
+                               uint32_t plaintext, int decrypt) {
     ref_state_tk_t key = {.state = {0, 0}};
     ref_state_tk_t tweak = {.state = {0, 0}};
     ref_state_t round_keys[10];
@@ -315,13 +318,18 @@ static uint32_t ref_run(const uint8_t master_key[BEANIE_EXACT_KEY_BYTES], unsign
         tweak.state[1] = (tweak.state[1] << 8) | master_key[i];
     }
 
-    ref_tweak_key_schedule(key, &tweak, (uint8_t)rounds);
-    ref_key_expansion(round_keys, &tweak, (uint8_t)(rounds + 1u));
+    ref_tweak_key_schedule(key, &tweak, (uint8_t)total_rounds);
+    ref_key_expansion(round_keys, &tweak, (uint8_t)(total_rounds + 1u));
 
     state.state = plaintext;
-    state = decrypt ? ref_dec(state, round_keys, (uint8_t)rounds)
-                     : ref_enc(state, round_keys, (uint8_t)rounds);
+    state = decrypt ? ref_dec(state, round_keys + total_rounds - rounds, (uint8_t)rounds)
+                     : ref_enc(state, round_keys + total_rounds - rounds, (uint8_t)rounds);
     return state.state;
+}
+
+static uint32_t ref_run(const uint8_t master_key[BEANIE_EXACT_KEY_BYTES], unsigned int rounds,
+                        uint32_t plaintext, int decrypt) {
+    return ref_run_suffix(master_key, rounds, rounds, plaintext, decrypt);
 }
 
 static int run_sample(const uint8_t master_key[BEANIE_EXACT_KEY_BYTES], unsigned int rounds,
@@ -373,7 +381,7 @@ static int run_sample(const uint8_t master_key[BEANIE_EXACT_KEY_BYTES], unsigned
 static int run_ushape_sample(const uint8_t key_K[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
                              const uint8_t tweak_T1[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
                              const uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
-                             unsigned int rounds_r1, unsigned int rounds_r2,
+                             unsigned int total_rounds, unsigned int rounds_r1, unsigned int rounds_r2,
                              const char* label, size_t sample_count, uint32_t* rng_state) {
     uint8_t master_fwd[BEANIE_EXACT_KEY_BYTES];
     uint8_t master_bwd[BEANIE_EXACT_KEY_BYTES];
@@ -386,31 +394,32 @@ static int run_ushape_sample(const uint8_t key_K[BEANIE_EXACT_TWEAKEY_HALF_BYTES
     memcpy(master_bwd, key_K, BEANIE_EXACT_TWEAKEY_HALF_BYTES);
     memcpy(master_bwd + BEANIE_EXACT_TWEAKEY_HALF_BYTES, tweak_T2, BEANIE_EXACT_TWEAKEY_HALF_BYTES);
 
-    if (!beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, tweak_T2, rounds_r1, rounds_r2)) {
-        fprintf(stderr, "ushape key init failed (R1=%u, R2=%u)\n", rounds_r1, rounds_r2);
+    if (!beanie_exact_ushape_init_key_window(&ushape, key_K, tweak_T1, tweak_T2,
+                                             total_rounds, rounds_r1, rounds_r2)) {
+        fprintf(stderr, "ushape key init failed (N=%u, R1=%u, R2=%u)\n", total_rounds, rounds_r1, rounds_r2);
         return 0;
     }
 
     for (sample_index = 0; sample_index < sample_count; ++sample_index) {
         uint32_t pt = (sample_index < 4) ? kEdgeCases[sample_index] : xorshift32(rng_state);
-        uint32_t ref_mid = ref_run(master_fwd, rounds_r1, pt, 0);
-        uint32_t ref_out = ref_run(master_bwd, rounds_r2, ref_mid, 1);
+        uint32_t ref_mid = ref_run_suffix(master_fwd, total_rounds, rounds_r1, pt, 0);
+        uint32_t ref_out = ref_run_suffix(master_bwd, total_rounds, rounds_r2, ref_mid, 1);
         uint32_t exact_mid = beanie_exact_ushape_midpoint(&ushape, pt);
         uint32_t exact_out = beanie_exact_ushape_apply(&ushape, pt);
 
         if (ref_mid != exact_mid || ref_out != exact_out) {
             if (mismatches < 4) {
                 fprintf(stderr,
-                        "  USHAPE MISMATCH key=%s R1=%u R2=%u pt=0x%08x "
+                        "  USHAPE MISMATCH key=%s N=%u R1=%u R2=%u pt=0x%08x "
                         "ref_mid=0x%08x exact_mid=0x%08x ref_out=0x%08x exact_out=0x%08x\n",
-                        label, rounds_r1, rounds_r2, pt, ref_mid, exact_mid, ref_out, exact_out);
+                        label, total_rounds, rounds_r1, rounds_r2, pt, ref_mid, exact_mid, ref_out, exact_out);
             }
             mismatches++;
         }
     }
 
     if (mismatches == 0) {
-        printf("  PASS  ushape key=%-20s R1=%u R2=%u  (%zu pairs)\n", label, rounds_r1, rounds_r2, sample_count);
+        printf("  PASS  ushape key=%-20s N=%u R1=%u R2=%u  (%zu pairs)\n", label, total_rounds, rounds_r1, rounds_r2, sample_count);
         return 1;
     }
     fprintf(stderr, "  FAIL  ushape key=%-20s R1=%u R2=%u  (%llu mismatches)\n",
@@ -447,15 +456,16 @@ int main(void) {
         }
     }
 
-    /* U-shape attacker model: same key K, two independent tweaks T1/T2 and
-       independently chosen round counts R1/R2, i.e.
-       U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)). */
+    /* Bottom-connected U-shape windows of the same parent variant on both
+       branches. In particular, 2+3 and 3+2 retain the five-round TKS. */
     puts("-------------------------------------------------------------------------------");
     {
         static const size_t kUshapeSampleCount = 5000;
-        static const struct { unsigned int r1; unsigned int r2; } round_combos[] = {
-            {2u, 2u}, {3u, 2u}, {2u, 3u},
-            {5u, 5u}, {3u, 9u}, {9u, 3u}, {7u, 4u},
+        static const struct { unsigned int total; unsigned int r1; unsigned int r2; } round_combos[] = {
+            {5u, 1u, 1u}, {5u, 1u, 3u}, {5u, 3u, 1u},
+            {5u, 2u, 2u}, {5u, 3u, 2u}, {5u, 2u, 3u}, {5u, 5u, 5u},
+            {7u, 2u, 3u}, {7u, 3u, 2u}, {7u, 7u, 4u},
+            {9u, 3u, 9u}, {9u, 9u, 3u}, {9u, 9u, 9u},
         };
         unsigned int combo;
 
@@ -466,6 +476,7 @@ int main(void) {
 
             for (combo = 0; combo < sizeof(round_combos) / sizeof(round_combos[0]); combo++) {
                 if (!run_ushape_sample(key_K, tweak_T1, tweak_T2,
+                                       round_combos[combo].total,
                                        round_combos[combo].r1, round_combos[combo].r2,
                                        keys[k].label, kUshapeSampleCount, &rng_state)) {
                     all_pass = 0;

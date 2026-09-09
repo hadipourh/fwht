@@ -11,6 +11,8 @@ typedef enum {
 
 typedef struct {
     unsigned int rounds;
+    unsigned int total_rounds;
+    bool total_rounds_is_set;
     uint8_t key_K[16];
     uint8_t key_T[16];
     uint8_t key_T2[16];
@@ -107,10 +109,11 @@ static int beanie_cipher_ctx_init(beanie_cipher_ctx_t* ctx,
         return beanie_exact_init_key(&ctx->single, master_key, options->rounds);
     }
     ctx->is_ushape = true;
-    return beanie_exact_ushape_init_key(&ctx->ushape,
+    return beanie_exact_ushape_init_key_window(&ctx->ushape,
                                        master_key,
                                        master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
                                        tweak_T2,
+                                       options->total_rounds,
                                        options->rounds_r1,
                                        options->rounds_r2);
 }
@@ -162,11 +165,13 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "--fixed-side <input|output> --csv-output <path> [options]\n"
             "\n"
             "Options:\n"
-            "  --rounds <n>           Number of BEANIE rounds (2-9). Default R1/R2 in U-shape mode.\n"
+            "  --rounds <n>           Number of BEANIE rounds (1-9). Default R1/R2 in U-shape mode.\n"
             "  --key-K <hex128>       128-bit cipher key K in hexadecimal (32 hex chars).\n"
             "  --key-T <hex128>       128-bit tweak T1 in hexadecimal (32 hex chars).\n"
             "  --key-T2 <hex128>      U-shape mode: second tweak T2 (must differ from --key-T).\n"
             "                         Only valid together with --key-K/--key-T.\n"
+            "  --total-rounds <n>    U-shape parent cipher and TKS rounds (1-9; default: 5).\n"
+            "                         R1/R2 select its final rounds, including final whitening.\n"
             "  --rounds-r1 <n>        U-shape mode: forward round count R1 (defaults to --rounds).\n"
             "  --rounds-r2 <n>        U-shape mode: backward round count R2 (defaults to --rounds).\n"
             "  --num-keys <n>         Use n uniformly random (K, T) pairs and report RMS over keys.\n"
@@ -196,7 +201,9 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "  --dry-run              Print the planned analysis and memory estimate, then exit.\n"
             "  --force                Execute after the memory warning.\n"
             "  --unsafe-memory        Allow execution even when requested memory exceeds detected RAM.\n"
-            "  --help                 Show this message.\n"
+            "  --help                 Show this message.\n",
+            program);
+    fprintf(stderr,
             "\n"
             "Notes:\n"
             "  This backend sweeps all Hamming-weight 1 and 2 masks in one process.\n"
@@ -215,13 +222,17 @@ static void beanie_linear_sweep_print_usage(const char* program) {
             "  %s --rounds 5 --num-keys 4 --seed 0x1234 --fixed-side input --csv-output linear.csv --dry-run\n"
             "  %s --rounds-r1 3 --rounds-r2 4 --key-K 0x00...00 --key-T 0x00...00 --key-T2 0x11...11"
             " --fixed-side output --csv-output linear.csv --backend cpu --dry-run\n",
-            program, program, program, program);
+            program, program, program);
 }
 
 static void beanie_linear_sweep_print_plan_ushape(const beanie_linear_sweep_options_t* options) {
     char t2_buf[36];
     if (!options->ushape_mode) return;
     printf("  U-shape mode: U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P))\n");
+    printf("    Parent cipher / TKS rounds: %u (bottom-connected suffixes)\n", options->total_rounds);
+    printf("    Forward window: [%u,%u), backward window: [%u,%u)\n",
+           options->total_rounds - options->rounds_r1, options->total_rounds,
+           options->total_rounds - options->rounds_r2, options->total_rounds);
     printf("    R1 (forward/encrypt): %u\n", options->rounds_r1);
     printf("    R2 (backward/decrypt): %u\n", options->rounds_r2);
     if (options->key_is_set || options->fixed_tweak) {
@@ -340,13 +351,13 @@ static void beanie_linear_sweep_write_csv_header(FILE* output,
     if (options->discovery_mode == BEANIE_SWEEP_DISCOVERY_RMS) {
         fputs("rounds,key_mode,key_K_hex,key_T_hex,num_keys,seed_hex,"
               "fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,"
-              "metric_name,metric_pow2,abs_metric_pow2,rounds_r1,rounds_r2,key_T2_hex\n",
+              "metric_name,metric_pow2,abs_metric_pow2,rounds_r1,rounds_r2,key_T2_hex,total_rounds,round_window\n",
               output);
     } else {
         fputs("rounds,key_mode,key_K_hex,key_T_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,"
               "fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,"
               "metric_name,metric_pow2,abs_metric_pow2,mean_abs_pow2,stddev_abs_pow2,"
-              "rounds_r1,rounds_r2,key_T2_hex\n",
+              "rounds_r1,rounds_r2,key_T2_hex,total_rounds,round_window\n",
               output);
     }
 }
@@ -434,7 +445,7 @@ static void beanie_linear_sweep_write_rows(FILE* output,
 
             if (use_stable) {
                 fprintf(output,
-                        "%u,%s,%s,%s,%s,%s,%s,%zu,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%s,%s,%u,%u,%s\n",
+                        "%u,%s,%s,%s,%s,%s,%s,%zu,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%s,%s,%u,%u,%s,%u,%s\n",
                         options->rounds,
                         beanie_linear_sweep_key_mode_name(options),
                         key_K_hex,
@@ -455,10 +466,11 @@ static void beanie_linear_sweep_write_rows(FILE* output,
                         stddev_abs_buffer,
                         options->rounds_r1,
                         options->rounds_r2,
-                        key_T2_hex);
+                        key_T2_hex, options->total_rounds,
+                        options->ushape_mode ? "bottom_suffix_v1" : "standalone");
             } else {
                 fprintf(output,
-                        "%u,%s,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%u,%u,%s\n",
+                        "%u,%s,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%u,%u,%s,%u,%s\n",
                         options->rounds,
                         beanie_linear_sweep_key_mode_name(options),
                         key_K_hex,
@@ -475,7 +487,8 @@ static void beanie_linear_sweep_write_rows(FILE* output,
                         abs_buffer,
                         options->rounds_r1,
                         options->rounds_r2,
-                        key_T2_hex);
+                        key_T2_hex, options->total_rounds,
+                        options->ushape_mode ? "bottom_suffix_v1" : "standalone");
             }
         }
     }
@@ -547,7 +560,7 @@ static void beanie_linear_sweep_write_rows_from_top(FILE* output,
 
             if (use_stable) {
                 fprintf(output,
-                        "%u,%s,%s,%s,%s,%s,%s,%zu,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%s,%s,%u,%u,%s\n",
+                        "%u,%s,%s,%s,%s,%s,%s,%zu,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%s,%s,%u,%u,%s,%u,%s\n",
                         options->rounds,
                         beanie_linear_sweep_key_mode_name(options),
                         key_K_hex,
@@ -568,10 +581,11 @@ static void beanie_linear_sweep_write_rows_from_top(FILE* output,
                         stddev_abs_buffer,
                         options->rounds_r1,
                         options->rounds_r2,
-                        key_T2_hex);
+                        key_T2_hex, options->total_rounds,
+                        options->ushape_mode ? "bottom_suffix_v1" : "standalone");
             } else {
                 fprintf(output,
-                        "%u,%s,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%u,%u,%s\n",
+                        "%u,%s,%s,%s,%s,%s,%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%s,%s,%s,%u,%u,%s,%u,%s\n",
                         options->rounds,
                         beanie_linear_sweep_key_mode_name(options),
                         key_K_hex,
@@ -588,7 +602,8 @@ static void beanie_linear_sweep_write_rows_from_top(FILE* output,
                         abs_buffer,
                         options->rounds_r1,
                         options->rounds_r2,
-                        key_T2_hex);
+                        key_T2_hex, options->total_rounds,
+                        options->ushape_mode ? "bottom_suffix_v1" : "standalone");
             }
         }
     }
@@ -604,10 +619,10 @@ static void beanie_linear_sweep_write_aux_header(FILE* output,
               : "rounds,key_mode,key_K_hex,key_T_hex,num_keys,seed_hex,",
           output);
     fputs(v2
-              ? "fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,min_walsh_v2,keys_above_min_v2,property,rounds_r1,rounds_r2,key_T2_hex\n"
+              ? "fixed_side,fixed_mask_hex,fixed_mask_weight,rank,free_mask_hex,min_walsh_v2,keys_above_min_v2,property,rounds_r1,rounds_r2,key_T2_hex,total_rounds,round_window\n"
               : options->zc_count_only
-                  ? "fixed_side,fixed_mask_hex,fixed_mask_weight,all_key_zero_mask_count,property,rounds_r1,rounds_r2,key_T2_hex\n"
-                  : "fixed_side,fixed_mask_hex,fixed_mask_weight,free_mask_hex,property,rounds_r1,rounds_r2,key_T2_hex\n",
+                  ? "fixed_side,fixed_mask_hex,fixed_mask_weight,all_key_zero_mask_count,property,rounds_r1,rounds_r2,key_T2_hex,total_rounds,round_window\n"
+                  : "fixed_side,fixed_mask_hex,fixed_mask_weight,free_mask_hex,property,rounds_r1,rounds_r2,key_T2_hex,total_rounds,round_window\n",
           output);
 }
 
@@ -650,10 +665,11 @@ static void beanie_linear_sweep_write_zc_entry(FILE* output,
 
     beanie_linear_sweep_key_T2_hex(options, key_T2_hex_buffer, sizeof(key_T2_hex_buffer), &key_T2_hex);
     beanie_linear_sweep_write_aux_prefix(output, options);
-    fprintf(output, "%s,0x%08" PRIx32 ",%u,0x%08" PRIx32 ",ZC_all_tested_keys_exact_zero,%u,%u,%s\n",
+    fprintf(output, "%s,0x%08" PRIx32 ",%u,0x%08" PRIx32 ",ZC_all_tested_keys_exact_zero,%u,%u,%s,%u,%s\n",
             beanie_linear_sweep_fixed_side_name(options->mode), fixed_mask,
             beanie_exact_hamming_weight(fixed_mask), free_mask,
-            options->rounds_r1, options->rounds_r2, key_T2_hex);
+            options->rounds_r1, options->rounds_r2, key_T2_hex, options->total_rounds,
+                        options->ushape_mode ? "bottom_suffix_v1" : "standalone");
 }
 
 static void beanie_linear_sweep_write_v2_entry(FILE* output,
@@ -666,11 +682,12 @@ static void beanie_linear_sweep_write_v2_entry(FILE* output,
     beanie_linear_sweep_key_T2_hex(options, key_T2_hex_buffer, sizeof(key_T2_hex_buffer), &key_T2_hex);
     beanie_linear_sweep_write_aux_prefix(output, options);
     fprintf(output,
-            "%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%u,%u,walsh_divisible_by_2_power_all_tested_keys,%u,%u,%s\n",
+            "%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%u,%u,walsh_divisible_by_2_power_all_tested_keys,%u,%u,%s,%u,%s\n",
             beanie_linear_sweep_fixed_side_name(options->mode), entry->fixed_mask,
             beanie_exact_hamming_weight(entry->fixed_mask), rank, entry->free_mask,
             entry->min_walsh_v2, entry->keys_above_min_v2,
-            options->rounds_r1, options->rounds_r2, key_T2_hex);
+            options->rounds_r1, options->rounds_r2, key_T2_hex, options->total_rounds,
+                        options->ushape_mode ? "bottom_suffix_v1" : "standalone");
 }
 
 static void beanie_linear_sweep_collect_auxiliary(
@@ -723,10 +740,11 @@ static void beanie_linear_sweep_collect_gpu_zc(FILE* output,
                                        sizeof(key_T2_hex_buffer), &key_T2_hex);
         beanie_linear_sweep_write_aux_prefix(output, options);
         fprintf(output, "%s,0x%08" PRIx32 ",%u,%" PRIu64
-                        ",ZC_all_tested_keys_exact_zero_count,%u,%u,%s\n",
+                        ",ZC_all_tested_keys_exact_zero_count,%u,%u,%s,%u,%s\n",
                 beanie_linear_sweep_fixed_side_name(options->mode), fixed_mask,
                 beanie_exact_hamming_weight(fixed_mask), count,
-                options->rounds_r1, options->rounds_r2, key_T2_hex);
+                options->rounds_r1, options->rounds_r2, key_T2_hex, options->total_rounds,
+                        options->ushape_mode ? "bottom_suffix_v1" : "standalone");
         return;
     }
 
@@ -763,6 +781,7 @@ static int beanie_linear_sweep_parse_options(int argc,
     bool key_T_is_set = false;
 
     memset(options, 0, sizeof(*options));
+    options->total_rounds = BEANIE_EXACT_DEFAULT_TOTAL_ROUNDS;
     options->top_k = 5u;
     options->v2_top_k = 256u;
     options->backend = FWHT_BACKEND_AUTO;
@@ -775,9 +794,18 @@ static int beanie_linear_sweep_parse_options(int argc,
             beanie_linear_sweep_print_usage(argv[0]);
             return 1;
         }
+        if (strcmp(arg, "--total-rounds") == 0) {
+            if (++index >= argc || !beanie_sweep_parse_rounds(argv[index], &options->total_rounds) ||
+                !beanie_exact_rounds_supported(options->total_rounds)) {
+                fprintf(stderr, "Error: --total-rounds expects an integer in [1, 9].\n");
+                return -1;
+            }
+            options->total_rounds_is_set = true;
+            continue;
+        }
         if (strcmp(arg, "--rounds") == 0) {
             if (++index >= argc || !beanie_sweep_parse_rounds(argv[index], &options->rounds)) {
-                fprintf(stderr, "Error: --rounds expects an integer in [2, 9].\n");
+                fprintf(stderr, "Error: --rounds expects an integer in [1, 9].\n");
                 return -1;
             }
             continue;
@@ -808,7 +836,7 @@ static int beanie_linear_sweep_parse_options(int argc,
         }
         if (strcmp(arg, "--rounds-r1") == 0) {
             if (++index >= argc || !beanie_sweep_parse_rounds(argv[index], &options->rounds_r1)) {
-                fprintf(stderr, "Error: --rounds-r1 expects an integer in [2, 9].\n");
+                fprintf(stderr, "Error: --rounds-r1 expects an integer in [1, 9].\n");
                 return -1;
             }
             options->rounds_r1_is_set = true;
@@ -816,7 +844,7 @@ static int beanie_linear_sweep_parse_options(int argc,
         }
         if (strcmp(arg, "--rounds-r2") == 0) {
             if (++index >= argc || !beanie_sweep_parse_rounds(argv[index], &options->rounds_r2)) {
-                fprintf(stderr, "Error: --rounds-r2 expects an integer in [2, 9].\n");
+                fprintf(stderr, "Error: --rounds-r2 expects an integer in [1, 9].\n");
                 return -1;
             }
             options->rounds_r2_is_set = true;
@@ -1018,22 +1046,32 @@ static int beanie_linear_sweep_parse_options(int argc,
     /* --rounds is the shared default for R1/R2 in U-shape mode; it is only
        mandatory on its own when the corresponding --rounds-rN was not given. */
     options->ushape_mode = options->key_T2_is_set || options->rounds_r1_is_set || options->rounds_r2_is_set;
+    if (options->total_rounds_is_set && !options->ushape_mode) {
+        fprintf(stderr, "Error: --total-rounds is only valid in U-shape mode.\n");
+        return -1;
+    }
     if (options->ushape_mode) {
         if (!options->rounds_r1_is_set) options->rounds_r1 = options->rounds;
         if (!options->rounds_r2_is_set) options->rounds_r2 = options->rounds;
+        if (options->rounds_r1 > options->total_rounds || options->rounds_r2 > options->total_rounds) {
+            fprintf(stderr, "Error: U-shape branch lengths must not exceed --total-rounds (%u; default 5).\n",
+                    options->total_rounds);
+            return -1;
+        }
         if (!beanie_exact_rounds_supported(options->rounds_r1)) {
-            fprintf(stderr, "Error: --rounds-r1 (or --rounds as its fallback) must be in [2, 9].\n");
+            fprintf(stderr, "Error: --rounds-r1 (or --rounds as its fallback) must be in [1, 9].\n");
             return -1;
         }
         if (!beanie_exact_rounds_supported(options->rounds_r2)) {
-            fprintf(stderr, "Error: --rounds-r2 (or --rounds as its fallback) must be in [2, 9].\n");
+            fprintf(stderr, "Error: --rounds-r2 (or --rounds as its fallback) must be in [1, 9].\n");
             return -1;
         }
     } else {
         if (!beanie_exact_rounds_supported(options->rounds)) {
-            fprintf(stderr, "Error: --rounds must be in [2, 9].\n");
+            fprintf(stderr, "Error: --rounds must be in [1, 9].\n");
             return -1;
         }
+        options->total_rounds = options->rounds;
         options->rounds_r1 = options->rounds;
         options->rounds_r2 = options->rounds;
     }
@@ -1394,7 +1432,7 @@ int main(int argc, char** argv) {
 
             if (options.ushape_mode && use_auxiliary) {
                 status = beanie_exact_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
-                    gpu_ctx, options.rounds_r1, options.rounds_r2,
+                    gpu_ctx, options.total_rounds, options.rounds_r1, options.rounds_r2,
                     master_keys, tweak_T2s, effective_key_count, fixed_input_side,
                     fixed_masks + chunk_start, current_chunk, options.top_k,
                     gpu_top_entries, zero_survivors, zero_words_per_selector,
@@ -1402,12 +1440,12 @@ int main(int argc, char** argv) {
             } else if (options.ushape_mode) {
                 status = use_stable
                     ? beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
-                          gpu_ctx, options.rounds_r1, options.rounds_r2,
+                          gpu_ctx, options.total_rounds, options.rounds_r1, options.rounds_r2,
                           master_keys, tweak_T2s, effective_key_count, fixed_input_side,
                           fixed_masks + chunk_start, current_chunk, options.top_k,
                           gpu_top_entries)
                     : beanie_exact_gpu_ushape_linear_sweep_chunk_topk(
-                          gpu_ctx, options.rounds_r1, options.rounds_r2,
+                          gpu_ctx, options.total_rounds, options.rounds_r1, options.rounds_r2,
                           master_keys, tweak_T2s, effective_key_count, fixed_input_side,
                           fixed_masks + chunk_start, current_chunk, options.top_k,
                           gpu_top_entries);

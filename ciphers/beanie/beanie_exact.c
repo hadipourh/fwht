@@ -423,7 +423,7 @@ int beanie_exact_init_key_window_kt(beanie_exact_key_t* schedule,
     const unsigned int key_count = rounds + (has_final_round ? 1u : 0u);
 
     if (schedule == NULL || key_K == NULL || tweak_T == NULL ||
-        !beanie_exact_rounds_supported(total_rounds) || rounds == 0u ||
+        !beanie_exact_rounds_supported(total_rounds) || rounds == 0u || rounds > total_rounds ||
         start_round > total_rounds - rounds ||
         !beanie_exact_init_key_kt(&full_schedule, key_K, tweak_T, total_rounds)) {
         return 0;
@@ -493,15 +493,35 @@ int beanie_exact_ushape_init_key(beanie_exact_ushape_key_t* schedule,
                                  const uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
                                  unsigned int rounds_r1,
                                  unsigned int rounds_r2) {
-    if (schedule == NULL) {
+    return beanie_exact_ushape_init_key_window(schedule, key_K, tweak_T1, tweak_T2,
+                                               BEANIE_EXACT_DEFAULT_TOTAL_ROUNDS,
+                                               rounds_r1, rounds_r2);
+}
+
+int beanie_exact_ushape_init_key_window(beanie_exact_ushape_key_t* schedule,
+                                        const uint8_t key_K[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                        const uint8_t tweak_T1[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                        const uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES],
+                                        unsigned int total_rounds,
+                                        unsigned int rounds_r1,
+                                        unsigned int rounds_r2) {
+    beanie_exact_ushape_key_t result;
+
+    if (schedule == NULL || key_K == NULL || tweak_T1 == NULL || tweak_T2 == NULL ||
+        !beanie_exact_rounds_supported(total_rounds) ||
+        rounds_r1 == 0u || rounds_r1 > total_rounds ||
+        rounds_r2 == 0u || rounds_r2 > total_rounds) {
         return 0;
     }
-    if (!beanie_exact_init_key_kt(&schedule->forward, key_K, tweak_T1, rounds_r1)) {
+    if (!beanie_exact_init_key_window_kt(&result.forward, key_K, tweak_T1,
+                                         total_rounds, total_rounds - rounds_r1, rounds_r1)) {
         return 0;
     }
-    if (!beanie_exact_init_key_kt(&schedule->backward, key_K, tweak_T2, rounds_r2)) {
+    if (!beanie_exact_init_key_window_kt(&result.backward, key_K, tweak_T2,
+                                         total_rounds, total_rounds - rounds_r2, rounds_r2)) {
         return 0;
     }
+    *schedule = result;
     return 1;
 }
 
@@ -1316,6 +1336,7 @@ extern fwht_status_t fwht_beanie_gpu_dl_pinned_coefficients(beanie_exact_gpu_con
                                                              int gpu_device);
 extern fwht_status_t fwht_beanie_gpu_ushape_linear_pinned_correlations(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* key_tweak_samples,
@@ -1327,6 +1348,7 @@ extern fwht_status_t fwht_beanie_gpu_ushape_linear_pinned_correlations(
     int gpu_device);
 extern fwht_status_t fwht_beanie_gpu_ushape_dl_pinned_coefficients(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* key_tweak_samples,
@@ -1374,20 +1396,20 @@ extern fwht_status_t fwht_beanie_gpu_dl_discovery_chunk_stable(
     size_t top_k,
     beanie_exact_top_entry_t* out_top_entries);
 extern fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable(
-    beanie_exact_gpu_context_t*, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
+    beanie_exact_gpu_context_t*, unsigned int, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
     size_t, int, const uint32_t*, size_t, size_t, beanie_exact_top_entry_t*);
 extern fwht_status_t fwht_beanie_gpu_ushape_linear_sweep_chunk_topk(
-    beanie_exact_gpu_context_t*, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
+    beanie_exact_gpu_context_t*, unsigned int, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
     size_t, int, const uint32_t*, size_t, size_t, beanie_exact_top_entry_t*);
 extern fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable(
-    beanie_exact_gpu_context_t*, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
+    beanie_exact_gpu_context_t*, unsigned int, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
     size_t, const uint32_t*, size_t, size_t, beanie_exact_top_entry_t*);
 extern fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
-    beanie_exact_gpu_context_t*, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
+    beanie_exact_gpu_context_t*, unsigned int, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
     size_t, int, const uint32_t*, size_t, size_t, beanie_exact_top_entry_t*, uint64_t*,
     size_t, size_t, beanie_exact_aux_v2_entry_t*, size_t*);
 extern fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
-    beanie_exact_gpu_context_t*, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
+    beanie_exact_gpu_context_t*, unsigned int, unsigned int, unsigned int, const uint8_t*, const uint8_t*,
     size_t, const uint32_t*, size_t, size_t, beanie_exact_top_entry_t*, uint64_t*,
     size_t, size_t, beanie_exact_aux_v2_entry_t*, size_t*);
 extern fwht_status_t fwht_beanie_gpu_ushape_cube_divisibility(
@@ -1716,16 +1738,16 @@ fwht_status_t beanie_exact_gpu_dl_discovery_chunk_stable(beanie_exact_gpu_contex
 }
 
 fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
-    beanie_exact_gpu_context_t* ctx, unsigned int rounds_r1, unsigned int rounds_r2,
+    beanie_exact_gpu_context_t* ctx, unsigned int total_rounds, unsigned int rounds_r1, unsigned int rounds_r2,
     const uint8_t* master_keys, const uint8_t* tweak_T2s, size_t key_count,
     int fixed_input_side, const uint32_t* fixed_masks, size_t mask_count, size_t top_k,
     beanie_exact_top_entry_t* out_top_entries) {
 #ifdef USE_CUDA
     return fwht_beanie_gpu_ushape_linear_discovery_chunk_stable(
-        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
+        ctx, total_rounds, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
         fixed_masks, mask_count, top_k, out_top_entries);
 #else
-    (void)ctx; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
+    (void)ctx; (void)total_rounds; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
     (void)key_count; (void)fixed_input_side; (void)fixed_masks; (void)mask_count;
     (void)top_k; (void)out_top_entries;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
@@ -1733,16 +1755,16 @@ fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable(
 }
 
 fwht_status_t beanie_exact_gpu_ushape_linear_sweep_chunk_topk(
-    beanie_exact_gpu_context_t* ctx, unsigned int rounds_r1, unsigned int rounds_r2,
+    beanie_exact_gpu_context_t* ctx, unsigned int total_rounds, unsigned int rounds_r1, unsigned int rounds_r2,
     const uint8_t* master_keys, const uint8_t* tweak_T2s, size_t key_count,
     int fixed_input_side, const uint32_t* fixed_masks, size_t mask_count, size_t top_k,
     beanie_exact_top_entry_t* out_top_entries) {
 #ifdef USE_CUDA
     return fwht_beanie_gpu_ushape_linear_sweep_chunk_topk(
-        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
+        ctx, total_rounds, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
         fixed_masks, mask_count, top_k, out_top_entries);
 #else
-    (void)ctx; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
+    (void)ctx; (void)total_rounds; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
     (void)key_count; (void)fixed_input_side; (void)fixed_masks; (void)mask_count;
     (void)top_k; (void)out_top_entries;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
@@ -1750,16 +1772,16 @@ fwht_status_t beanie_exact_gpu_ushape_linear_sweep_chunk_topk(
 }
 
 fwht_status_t beanie_exact_gpu_ushape_dl_discovery_chunk_stable(
-    beanie_exact_gpu_context_t* ctx, unsigned int rounds_r1, unsigned int rounds_r2,
+    beanie_exact_gpu_context_t* ctx, unsigned int total_rounds, unsigned int rounds_r1, unsigned int rounds_r2,
     const uint8_t* master_keys, const uint8_t* tweak_T2s, size_t key_count,
     const uint32_t* input_differences, size_t difference_count, size_t top_k,
     beanie_exact_top_entry_t* out_top_entries) {
 #ifdef USE_CUDA
     return fwht_beanie_gpu_ushape_dl_discovery_chunk_stable(
-        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
+        ctx, total_rounds, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
         input_differences, difference_count, top_k, out_top_entries);
 #else
-    (void)ctx; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
+    (void)ctx; (void)total_rounds; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
     (void)key_count; (void)input_differences; (void)difference_count;
     (void)top_k; (void)out_top_entries;
     return FWHT_ERROR_BACKEND_UNAVAILABLE;
@@ -1767,7 +1789,7 @@ fwht_status_t beanie_exact_gpu_ushape_dl_discovery_chunk_stable(
 }
 
 fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
-    beanie_exact_gpu_context_t* ctx, unsigned int rounds_r1, unsigned int rounds_r2,
+    beanie_exact_gpu_context_t* ctx, unsigned int total_rounds, unsigned int rounds_r1, unsigned int rounds_r2,
     const uint8_t* master_keys, const uint8_t* tweak_T2s, size_t key_count,
     int fixed_input_side, const uint32_t* fixed_masks, size_t mask_count, size_t top_k,
     beanie_exact_top_entry_t* out_top_entries, uint64_t* out_zero_survivors,
@@ -1775,11 +1797,11 @@ fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
     beanie_exact_aux_v2_entry_t* out_v2_entries, size_t* out_v2_counts) {
 #ifdef USE_CUDA
     return fwht_beanie_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
-        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
+        ctx, total_rounds, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
         fixed_masks, mask_count, top_k, out_top_entries, out_zero_survivors,
         zero_words_per_selector, v2_top_k, out_v2_entries, out_v2_counts);
 #else
-    (void)ctx; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
+    (void)ctx; (void)total_rounds; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
     (void)key_count; (void)fixed_input_side; (void)fixed_masks; (void)mask_count;
     (void)top_k; (void)out_top_entries; (void)out_zero_survivors;
     (void)zero_words_per_selector; (void)v2_top_k; (void)out_v2_entries; (void)out_v2_counts;
@@ -1788,7 +1810,7 @@ fwht_status_t beanie_exact_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
 }
 
 fwht_status_t beanie_exact_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
-    beanie_exact_gpu_context_t* ctx, unsigned int rounds_r1, unsigned int rounds_r2,
+    beanie_exact_gpu_context_t* ctx, unsigned int total_rounds, unsigned int rounds_r1, unsigned int rounds_r2,
     const uint8_t* master_keys, const uint8_t* tweak_T2s, size_t key_count,
     const uint32_t* input_differences, size_t difference_count, size_t top_k,
     beanie_exact_top_entry_t* out_top_entries, uint64_t* out_zero_survivors,
@@ -1796,11 +1818,11 @@ fwht_status_t beanie_exact_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
     beanie_exact_aux_v2_entry_t* out_v2_entries, size_t* out_v2_counts) {
 #ifdef USE_CUDA
     return fwht_beanie_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
-        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
+        ctx, total_rounds, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
         input_differences, difference_count, top_k, out_top_entries, out_zero_survivors,
         zero_words_per_selector, v2_top_k, out_v2_entries, out_v2_counts);
 #else
-    (void)ctx; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
+    (void)ctx; (void)total_rounds; (void)rounds_r1; (void)rounds_r2; (void)master_keys; (void)tweak_T2s;
     (void)key_count; (void)input_differences; (void)difference_count;
     (void)top_k; (void)out_top_entries; (void)out_zero_survivors;
     (void)zero_words_per_selector; (void)v2_top_k; (void)out_v2_entries; (void)out_v2_counts;
@@ -2023,6 +2045,7 @@ fwht_status_t beanie_exact_gpu_dl_pinned_coefficients(beanie_exact_gpu_context_t
 
 fwht_status_t beanie_exact_gpu_ushape_linear_pinned_correlations(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* key_tweak_samples,
@@ -2034,10 +2057,11 @@ fwht_status_t beanie_exact_gpu_ushape_linear_pinned_correlations(
     int gpu_device) {
 #ifdef USE_CUDA
     return fwht_beanie_gpu_ushape_linear_pinned_correlations(
-        ctx, rounds_r1, rounds_r2, key_tweak_samples, key_count, input_mask,
+        ctx, total_rounds, rounds_r1, rounds_r2, key_tweak_samples, key_count, input_mask,
         output_mask, out_values, out_rms, gpu_device);
 #else
     (void)ctx;
+    (void)total_rounds;
     (void)rounds_r1;
     (void)rounds_r2;
     (void)key_tweak_samples;
@@ -2053,6 +2077,7 @@ fwht_status_t beanie_exact_gpu_ushape_linear_pinned_correlations(
 
 fwht_status_t beanie_exact_gpu_ushape_dl_pinned_coefficients(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* key_tweak_samples,
@@ -2064,10 +2089,11 @@ fwht_status_t beanie_exact_gpu_ushape_dl_pinned_coefficients(
     int gpu_device) {
 #ifdef USE_CUDA
     return fwht_beanie_gpu_ushape_dl_pinned_coefficients(
-        ctx, rounds_r1, rounds_r2, key_tweak_samples, key_count, input_difference,
+        ctx, total_rounds, rounds_r1, rounds_r2, key_tweak_samples, key_count, input_difference,
         output_mask, out_values, out_rms, gpu_device);
 #else
     (void)ctx;
+    (void)total_rounds;
     (void)rounds_r1;
     (void)rounds_r2;
     (void)key_tweak_samples;

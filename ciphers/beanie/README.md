@@ -7,15 +7,16 @@ Files:
 - `beanie_exact.h`: public API
 - `beanie_exact.c`: exact linear and differential-linear core
 - `test_beanie_exact.c`: self-test
-- `cross_test_beanie.c`: cross-validates `beanie_exact.c` against the upstream
-  reference implementation from `beanie_cipher-main/reference_implementations/c`
+- `cross_test_beanie.c`: cross-validates `beanie_exact.c` against independently
+  implemented upstream reference primitives embedded in the test
 
 ## Cipher
 
 BEANIE is a 32-bit tweakable block cipher for cryptographic mitigations against
 software attacks (Gerhalter, Hodzic, Medwed, Nageler, Folwarczny, Nikov,
 Hoogerbrugge, Schneider, McConville, Eichlseder; IACR ToSC 2025/4). The
-reference implementation lives in `beanie_cipher-main/reference_implementations/`.
+reference implementation is available in the
+[authors' repository](https://github.com/isec-tugraz/beanie_cipher).
 
 - Block: 32 bits, as two 16-bit columns (four nibbles each)
 - Key material: a 128-bit key `K` and a 128-bit tweak `T`
@@ -23,17 +24,73 @@ reference implementation lives in `beanie_cipher-main/reference_implementations/
   GF(2^4) MDS MixColumns applied independently to each 16-bit column (the
   final round drops MixColumns, matching an AES-style "last round" shortcut)
 - Key schedule: a PRINCE/TWEAKEY-style schedule turns `(K, T)` into a 128-bit
-  value via `rounds` iterations of AddRoundKey/AddConstant, nibble S-box, a
+  value via the parent cipher's number of iterations of AddRoundKey/AddConstant, nibble S-box, a
   PRINCE-style column mix, a PRINCE-style shift, a Feistel word swap, and a
   final shuffle; the 128-bit result is split into 4 round-key words, with
   6 more produced as fixed XOR combinations (10 round keys maximum)
 - Rounds: a two-round evaluation uses three round-key words; the key schedule
-  produces at most 10 round-key words, so `2 <= rounds <= 9`
+  produces at most 10 round-key words, so `1 <= rounds <= 9`
   (`BEANIE_EXACT_MIN_ROUNDS` / `BEANIE_EXACT_MAX_ROUNDS`)
 
 `beanie_exact_init_key` takes the 32-byte concatenation `K || T` (both
 big-endian); `beanie_exact_init_key_kt` takes `K` and `T` as separate 16-byte
 arrays.
+These two initializers construct a standalone variant: `rounds` sets both the
+datapath length and the TKS depth, retaining compatibility with the reference
+implementation.
+Use `beanie_exact_init_key_window[_kt]` for a zero-based window
+`[start_round, start_round + rounds)` that retains the complete `total_rounds`
+parent schedule.
+Only windows ending at `total_rounds` include the special final round and
+output whitening.
+
+## U-Shape Round Convention
+
+The standard parent has five datapath rounds and five TKS rounds.
+For U-shape linear, DL, and integral analysis, `--total-rounds N` selects the
+parent variant (default `5`); **both** tweaks use an `N`-round TKS with the same
+128-bit master key `K`.
+`--rounds-r1 R1` and `--rounds-r2 R2` select bottom-connected suffixes of this
+parent, with `1 <= R1,R2 <= N <= 9`:
+
+```
+U = inverse(E_{K,T2}[N-R2:N]) o E_{K,T1}[N-R1:N].
+```
+
+Both suffixes retain the special final round (without MixColumns) and final
+whitening.
+For `--rounds-r1 2 --rounds-r2 3`, the default `N=5` gives:
+
+- Encryption under `(K,T1)`: round keys `k3, k4, k5` (including whitening).
+- Decryption under `(K,T2)`: round keys `k'5, k'4, k'3, k'2`, in application order.
+
+The primed keys come from the second tweak, not a second master key.
+`K`, `T1`, and `T2` remain fixed throughout each full-codebook evaluation.
+Unequal branch lengths describe an internal distinguisher window, not a pair
+of complete reduced ciphers with different schedule depths.
+This follows the bottom-connected convention in Section 5 of the
+[BEANIE specification](https://fileserver-az.core.ac.uk/download/690750225.pdf).
+Use `--total-rounds 7` explicitly for suffixes of the seven-round variant;
+branch lengths never implicitly change the parent or its TKS depth.
+In linear/DL tools, `--rounds` remains a fallback for the two branch lengths;
+without U-shape mode it retains its standalone-variant meaning.
+
+The C API `beanie_exact_ushape_init_key` uses the standard five-round parent.
+`beanie_exact_ushape_init_key_window` accepts an explicit `total_rounds` before
+`rounds_r1, rounds_r2`.
+GPU discovery and pinned-pair APIs likewise take `total_rounds` before the
+two branch lengths; CPU and GPU use the same host schedule initializer.
+
+**Result compatibility:** before this correction, U-shape runs derived
+separate `R1`- and `R2`-round schedules and used their initial round keys.
+Those files are legacy-variant measurements, not key-by-key confirmations
+of the corrected suffix windows.
+Existing result files have not been modified.
+New pinned CSV comments and discovery/integral CSV fields record
+`total_rounds` and `round_window=bottom_suffix_v1` (pinned comments also record
+`tks_rounds`).
+Keep reruns in separate folders, for example with `n5-tks5-suffix` in the name;
+do not combine legacy and corrected samples.
 
 Test vectors (produced by the upstream reference C implementation):
 
@@ -65,8 +122,9 @@ When `nvcc` is installed and usable, libfwht enables CUDA automatically and
 mirroring `ciphers/katan/katan32_gpu.cu`. Without a usable `nvcc`, or with
 `NO_CUDA=1`, `beanie_exact_gpu_*` fall back to stubs that report
 `FWHT_ERROR_BACKEND_UNAVAILABLE`, the same way `byte2`/`byte4` behave; the
-CPU/OpenMP path still works either way. U-shape mode is CPU/OpenMP-only (the
-GPU pipeline is single-schedule).
+CPU/OpenMP path still works either way.
+U-shape GPU discovery and pinned-pair verification use both branch schedules;
+their round convention matches CPU/OpenMP.
 
 The `beanie-linear` target also builds `build/beanie_linear_sweep`, and
 `beanie-dl` also builds `build/beanie_dl_sweep`.
@@ -75,16 +133,23 @@ The `beanie-linear` target also builds `build/beanie_linear_sweep`, and
 
 ```bash
 ./build/test_beanie_exact
+make test-beanie-cross test-beanie-round-options NO_CUDA=1
 ```
 
 ## Cross-Validation
 
 ```bash
-gcc -O2 -o build/cross_test_beanie \
-  ciphers/beanie/cross_test_beanie.c ciphers/beanie/beanie_exact.c \
-  -Iinclude -Llib -lfwht -lm
-./build/cross_test_beanie
+make test-beanie-cross NO_CUDA=1
 ```
+
+This checks both standalone variants and full-schedule U-shape suffixes against
+the embedded independent reference primitives.
+`make test-beanie` additionally checks every supported parent/branch-length
+combination, inversion, and invalid window bounds.
+`make test-beanie-round-options` exercises all five CLIs in dry-run mode without
+full-codebook allocations.
+On a CUDA machine, `make test-beanie-gpu-ushape` checks the GPU paths (its
+full-codebook discovery tests require substantial GPU memory).
 
 ## Linear Tool
 
@@ -191,11 +256,11 @@ way to tell a key-dependent effect from a tweak-dependent one. Both tools print
 which quantities are held fixed in their run banner, and the per-key CSV records
 `key_K_hex`, `key_T_hex` and `key_T2_hex` for every sample.
 
-Note that BEANIE's tweakey schedule XORs `K` into the tweak state at every
-round, and all round keys are derived from the single 128-bit result, so
-randomizing `K` alone already randomizes the whole schedule. The flag exists to
-let an experiment fix the attacker-chosen tweaks rather than to correct a
-sampling defect.
+For fixed `K`, the TKS is a permutation of the tweak, so uniform `T` gives a
+uniform 128-bit schedule state.
+This does not establish the same distribution when only `K` varies with the
+tweaks fixed; fixed-tweak key dependence must be measured separately using
+the stated parent schedule.
 
 ## Sweep Backends
 
@@ -225,12 +290,10 @@ active selector, about 8.5 GiB at the full `2^32` domain, so they are opt-in.
 Auxiliary discovery supports at most 255 keys per run because the count-at-floor
 state is one byte.
 
-`--discovery-mode stable` and the auxiliary CSVs run on `--backend cpu` or
-`--backend openmp` only: the GPU sweep chunk entry points
-(`beanie_exact_gpu_linear_sweep_chunk_topk`/`_dl_sweep_chunk_topk`) have no
-device-side stable/ZC/v2 accumulation, unlike KATAN32's device-resident
-discovery pipeline. The default `rms` mode with no auxiliary CSVs still runs
-on the GPU exactly as before.
+U-shape GPU discovery supports stable ranking and ZC/v2 auxiliary outputs;
+the same corrected schedule is used for CPU/OpenMP and GPU execution.
+Consult each command's `--help` for the supported combinations in standalone
+and U-shape modes.
 
 Both sweep binaries also accept `--selectors-file PATH`, replacing the
 built-in Hamming-weight-1-or-2 enumeration with an explicit list read from a

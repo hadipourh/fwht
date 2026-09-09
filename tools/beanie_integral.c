@@ -10,6 +10,7 @@
 
 static unsigned int beanie_integral_rounds_r1;
 static unsigned int beanie_integral_rounds_r2;
+static unsigned int beanie_integral_total_rounds = BEANIE_EXACT_DEFAULT_TOTAL_ROUNDS;
 
 static uint64_t beanie_integral_splitmix64_next(uint64_t* state) {
     uint64_t value;
@@ -47,18 +48,19 @@ static int beanie_integral_init_key_le64(beanie_exact_ushape_key_t* schedule,
     beanie_integral_random_u128(&state, key_K);
     beanie_integral_random_u128(&state, tweak_T1);
     beanie_integral_random_u128(&state, tweak_T2);
-    return beanie_exact_ushape_init_key(schedule,
+    return beanie_exact_ushape_init_key_window(schedule,
                                         key_K,
                                         tweak_T1,
                                         tweak_T2,
+                                        beanie_integral_total_rounds,
                                         beanie_integral_rounds_r1,
                                         beanie_integral_rounds_r2);
 }
 
 #define SIMON32_INTEGRAL_CIPHER_HEADER "../ciphers/beanie/beanie_exact.h"
 #define SIMON32_INTEGRAL_CIPHER_NAME "BEANIE U-shape"
-#define SIMON32_INTEGRAL_ROUNDS_RANGE "[2, 9]"
-#define SIMON32_INTEGRAL_CSV_EXTRA_HEADER "rounds_r1,rounds_r2,"
+#define SIMON32_INTEGRAL_ROUNDS_RANGE "[1, 9]"
+#define SIMON32_INTEGRAL_CSV_EXTRA_HEADER "rounds_r1,rounds_r2,total_rounds,round_window,"
 #define SIMON32_INTEGRAL_CSV_SAMPLE_HEADER \
     "key_tweak_mode,key_tweak_tuple_seed,num_configurations"
 #define SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE "single_configuration"
@@ -67,10 +69,11 @@ static int beanie_integral_init_key_le64(beanie_exact_ushape_key_t* schedule,
 #define SIMON32_INTEGRAL_SAMPLE_SINGULAR "configuration"
 #define SIMON32_INTEGRAL_SAMPLE_PLURAL "configurations"
 #define SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options) \
-    fprintf((output), "%u,%u,", beanie_integral_rounds_r1, beanie_integral_rounds_r2)
+    fprintf((output), "%u,%u,%u,bottom_suffix_v1,", beanie_integral_rounds_r1, \
+            beanie_integral_rounds_r2, beanie_integral_total_rounds)
 #define SIMON32_INTEGRAL_REPORT_EXTRA(output) \
-    fprintf((output), "rounds-r1: %u\nrounds-r2: %u\n", \
-            beanie_integral_rounds_r1, beanie_integral_rounds_r2)
+    fprintf((output), "rounds-r1: %u\nrounds-r2: %u\ntotal-rounds: %u\nround-window: bottom_suffix_v1\n", \
+            beanie_integral_rounds_r1, beanie_integral_rounds_r2, beanie_integral_total_rounds)
 #define SIMON32_EXACT_BLOCK_BITS BEANIE_EXACT_BLOCK_BITS
 #define simon32_exact_key_t beanie_exact_ushape_key_t
 #define simon32_exact_rounds_supported beanie_exact_rounds_supported
@@ -109,8 +112,9 @@ static void beanie_integral_print_usage(const char* program) {
             "component-count v2 candidates are derived from the same cube traversal.\n"
             "\n"
             "Options:\n"
-            "  --rounds-r1 <n>       U-shape forward rounds R1 (2-9).\n"
-            "  --rounds-r2 <n>       U-shape backward rounds R2 (2-9).\n"
+            "  --total-rounds <n>    Parent cipher and TKS rounds (1-9; default: 5).\n"
+            "  --rounds-r1 <n>       Forward suffix length R1 (1 to total-rounds).\n"
+            "  --rounds-r2 <n>       Backward suffix length R2 (1 to total-rounds).\n"
             "  --num-keys <n>        Deterministic sampled (K,T1,T2) tuples.\n"
             "  --seed <u64>          Required seed for sampled tuples.\n"
             "  --cube-mask <hex32>   Free input coordinates of the cube.\n"
@@ -140,6 +144,7 @@ static int beanie_integral_program_main(int argc, char** argv) {
     int has_backend = 0;
     int exit_code;
 
+    beanie_integral_total_rounds = BEANIE_EXACT_DEFAULT_TOTAL_ROUNDS;
     if (argc == 2 && strcmp(argv[1], "--help") == 0) {
         beanie_integral_print_usage(argv[0]);
         return 0;
@@ -152,13 +157,21 @@ static int beanie_integral_program_main(int argc, char** argv) {
     }
     engine_argv[0] = argv[0];
     for (index = 1; index < argc; ++index) {
+        if (strcmp(argv[index], "--total-rounds") == 0) {
+            if (++index >= argc || !beanie_integral_parse_rounds(argv[index], &beanie_integral_total_rounds)) {
+                fputs("Error: --total-rounds expects an integer in [1, 9].\n", stderr);
+                free(engine_argv);
+                return 1;
+            }
+            continue;
+        }
         if (strcmp(argv[index], "--rounds-r1") == 0 || strcmp(argv[index], "--rounds-r2") == 0) {
             unsigned int* rounds = strcmp(argv[index], "--rounds-r1") == 0
                 ? &beanie_integral_rounds_r1
                 : &beanie_integral_rounds_r2;
 
             if (++index >= argc || !beanie_integral_parse_rounds(argv[index], rounds)) {
-                fputs("Error: --rounds-r1 and --rounds-r2 expect an integer in [2, 9].\n", stderr);
+                fputs("Error: --rounds-r1 and --rounds-r2 expect an integer in [1, 9].\n", stderr);
                 free(engine_argv);
                 return 1;
             }
@@ -194,6 +207,12 @@ static int beanie_integral_program_main(int argc, char** argv) {
         free(engine_argv);
         return 1;
     }
+    if (beanie_integral_rounds_r1 > beanie_integral_total_rounds ||
+        beanie_integral_rounds_r2 > beanie_integral_total_rounds) {
+        fputs("Error: U-shape branch lengths must not exceed --total-rounds (default 5).\n", stderr);
+        free(engine_argv);
+        return 1;
+    }
     if (!has_backend) {
         engine_argv[engine_argc++] = "--backend";
         engine_argv[engine_argc++] = "auto";
@@ -207,9 +226,9 @@ static int beanie_integral_program_main(int argc, char** argv) {
         return 1;
     }
     snprintf(engine_argv[engine_argc - 1], 12u, "%u", beanie_integral_rounds_r1);
-    printf("BEANIE U-shape integral configuration: R1=%u, R2=%u\n",
+    printf("BEANIE U-shape integral configuration: R1=%u, R2=%u, parent/TKS=%u (bottom suffixes)\n",
            beanie_integral_rounds_r1,
-           beanie_integral_rounds_r2);
+           beanie_integral_rounds_r2, beanie_integral_total_rounds);
     exit_code = beanie_integral_engine_main(engine_argc, engine_argv);
     free(engine_argv[engine_argc - 1]);
     free(engine_argv);

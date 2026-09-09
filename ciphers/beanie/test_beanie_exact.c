@@ -1,5 +1,6 @@
 #include "beanie_exact.h"
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -100,6 +101,67 @@ static int check_key_windows(const uint8_t master_key[BEANIE_EXACT_KEY_BYTES]) {
     return 1;
 }
 
+static int check_ushape_windows(const uint8_t master_key[BEANIE_EXACT_KEY_BYTES]) {
+    static const uint8_t tweak_T2[BEANIE_EXACT_TWEAKEY_HALF_BYTES] = {1};
+    const uint8_t* tweak_T1 = master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES;
+    static const uint32_t points[] = {0u, 1u, UINT32_MAX, UINT32_C(0x12345678)};
+    unsigned int total, r1, r2;
+
+    for (total = 1u; total <= BEANIE_EXACT_MAX_ROUNDS; ++total) {
+        beanie_exact_key_t full_fwd, full_bwd;
+        if (!beanie_exact_init_key_kt(&full_fwd, master_key, tweak_T1, total) ||
+            !beanie_exact_init_key_kt(&full_bwd, master_key, tweak_T2, total)) return 0;
+        for (r1 = 1u; r1 <= total; ++r1) {
+            for (r2 = 1u; r2 <= total; ++r2) {
+                beanie_exact_ushape_key_t window, inverse;
+                size_t p;
+                if (!beanie_exact_ushape_init_key_window(&window, master_key, tweak_T1, tweak_T2,
+                                                         total, r1, r2) ||
+                    window.forward.rounds != r1 || window.backward.rounds != r2 ||
+                    !window.forward.has_final_round || !window.backward.has_final_round ||
+                    memcmp(window.forward.round_keys, full_fwd.round_keys + total - r1,
+                           (r1 + 1u) * sizeof(uint32_t)) != 0 ||
+                    memcmp(window.backward.round_keys, full_bwd.round_keys + total - r2,
+                           (r2 + 1u) * sizeof(uint32_t)) != 0) {
+                    fprintf(stderr, "U-shape suffix keys mismatch: N=%u R1=%u R2=%u\n", total, r1, r2);
+                    return 0;
+                }
+                if (total == BEANIE_EXACT_DEFAULT_TOTAL_ROUNDS) {
+                    beanie_exact_ushape_key_t default_window;
+                    if (!beanie_exact_ushape_init_key(&default_window, master_key, tweak_T1, tweak_T2,
+                                                       r1, r2) ||
+                        memcmp(&window, &default_window, sizeof(window)) != 0) return 0;
+                }
+                beanie_exact_ushape_invert(&window, &inverse);
+                for (p = 0u; p < sizeof(points) / sizeof(points[0]); ++p) {
+                    if (beanie_exact_ushape_apply(&inverse,
+                            beanie_exact_ushape_apply(&window, points[p])) != points[p]) return 0;
+                }
+            }
+        }
+    }
+    /* These used to pass an unsigned-underflow check and read outside the
+       full key array. Reject them without modifying the destination. */
+    {
+        beanie_exact_key_t invalid;
+        beanie_exact_ushape_key_t invalid_u, sentinel;
+        memset(&invalid_u, 0xa5, sizeof(invalid_u));
+        sentinel = invalid_u;
+        if (beanie_exact_init_key_window(&invalid, master_key, 5u, 0u, 6u) ||
+            beanie_exact_init_key_window(&invalid, master_key, 5u, 0u, UINT_MAX) ||
+            beanie_exact_init_key_window(&invalid, master_key, 5u, UINT_MAX, 1u) ||
+            beanie_exact_ushape_init_key(&invalid_u, master_key, tweak_T1, tweak_T2, 6u, 2u) ||
+            beanie_exact_ushape_init_key(&invalid_u, master_key, tweak_T1, tweak_T2, 2u, 6u) ||
+            beanie_exact_ushape_init_key_window(&invalid_u, master_key, tweak_T1, tweak_T2, 5u, 0u, 2u) ||
+            beanie_exact_ushape_init_key_window(&invalid_u, master_key, tweak_T1, tweak_T2, 5u, 2u, UINT_MAX) ||
+            beanie_exact_ushape_init_key_window(&invalid_u, master_key, tweak_T1, tweak_T2, 0u, 1u, 1u) ||
+            beanie_exact_ushape_init_key_window(&invalid_u, master_key, tweak_T1, tweak_T2, 10u, 1u, 1u) ||
+            beanie_exact_ushape_init_key_window(&invalid_u, master_key, tweak_T1, NULL, 5u, 2u, 3u) ||
+            memcmp(&invalid_u, &sentinel, sizeof(invalid_u)) != 0) return 0;
+    }
+    return 1;
+}
+
 int main(void) {
     /*
      * Test vectors produced by the upstream reference implementation
@@ -173,6 +235,9 @@ int main(void) {
     if (!check_true("absolute key windows", check_key_windows(kReferenceKey))) {
         return 1;
     }
+    if (!check_true("U-shape full-schedule suffix windows", check_ushape_windows(kReferenceKey))) {
+        return 1;
+    }
 
     /* Verify encrypt/decrypt are inverses for every supported round count. */
     {
@@ -236,7 +301,7 @@ int main(void) {
         /* Same tweak on both branches must cancel out: decrypting an
            encryption performed with an identical schedule is the identity. */
         if (!check_true("ushape init (T1 == T2)",
-                        beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, tweak_T1, 6u, 6u))) {
+                        beanie_exact_ushape_init_key_window(&ushape, key_K, tweak_T1, tweak_T1, 6u, 6u, 6u))) {
             return 1;
         }
         if (!check_equal_u32("ushape identity when T1 == T2, R1 == R2",
@@ -251,7 +316,7 @@ int main(void) {
            output must match manually composing the two single-key
            primitives. */
         if (!check_true("ushape init (T1 != T2, R1 == R2)",
-                        beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, kZeroTweak, 6u, 6u))) {
+                        beanie_exact_ushape_init_key_window(&ushape, key_K, tweak_T1, kZeroTweak, 6u, 6u, 6u))) {
             return 1;
         }
         if (!check_equal_u32("ushape midpoint matches single-key encrypt",
@@ -279,7 +344,7 @@ int main(void) {
 
         /* Distinct tweaks and distinct round counts (R1 != R2). */
         if (!check_true("ushape init (T1 != T2, R1 != R2)",
-                        beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, kZeroTweak, 5u, 7u))) {
+                        beanie_exact_ushape_init_key_window(&ushape, key_K, tweak_T1, kZeroTweak, 7u, 5u, 7u))) {
             return 1;
         }
         {
@@ -287,7 +352,7 @@ int main(void) {
             beanie_exact_key_t sched_bwd;
             uint32_t expected;
 
-            if (!beanie_exact_init_key_kt(&sched_fwd, key_K, tweak_T1, 5u) ||
+            if (!beanie_exact_init_key_window_kt(&sched_fwd, key_K, tweak_T1, 7u, 2u, 5u) ||
                 !beanie_exact_init_key_kt(&sched_bwd, key_K, kZeroTweak, 7u)) {
                 return 1;
             }
@@ -337,7 +402,7 @@ int main(void) {
         }
 
         if (!check_true("ushape init for cube XOR",
-                        beanie_exact_ushape_init_key(&ushape, key_K, tweak_T1, kZeroTweak, 5u, 7u))) {
+                        beanie_exact_ushape_init_key_window(&ushape, key_K, tweak_T1, kZeroTweak, 7u, 5u, 7u))) {
             return 1;
         }
         {

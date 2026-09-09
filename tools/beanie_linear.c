@@ -73,6 +73,8 @@ typedef enum {
 
 typedef struct {
     unsigned int rounds;
+    unsigned int total_rounds;
+    bool total_rounds_is_set;
     uint8_t key_K[16];
     uint8_t key_T[16];
     uint8_t key_T2[16];
@@ -133,11 +135,13 @@ static void print_usage(const char* program) {
             "(--input-mask <hex32> | --output-mask <hex32> | --input-mask <hex32> --output-mask <hex32>) [options]\n"
             "\n"
             "Options:\n"
-            "  --rounds <n>           Number of BEANIE rounds (2-9). Default R1/R2 in U-shape mode.\n"
+            "  --rounds <n>           Number of BEANIE rounds (1-9). Default R1/R2 in U-shape mode.\n"
             "  --key-K <hex128>       128-bit cipher key K in hexadecimal (32 hex chars).\n"
             "  --key-T <hex128>       128-bit tweak T1 in hexadecimal (32 hex chars).\n"
             "  --key-T2 <hex128>      U-shape mode: second tweak T2 (must differ from --key-T).\n"
             "                         Valid with --key-K/--key-T, or with --fixed-tweak.\n"
+            "  --total-rounds <n>    U-shape parent cipher and TKS rounds (1-9; default: 5).\n"
+            "                         R1/R2 select its final rounds, including final whitening.\n"
             "  --rounds-r1 <n>        U-shape mode: forward round count R1 (defaults to --rounds).\n"
             "  --rounds-r2 <n>        U-shape mode: backward round count R2 (defaults to --rounds).\n"
             "  --num-keys <n>         Use n uniformly random (K, T) pairs and report RMS over keys.\n"
@@ -386,10 +390,11 @@ static int cipher_ctx_init(beanie_cipher_ctx_t* ctx,
         return beanie_exact_init_key(&ctx->single, master_key, options->rounds);
     }
     ctx->is_ushape = true;
-    return beanie_exact_ushape_init_key(&ctx->ushape,
+    return beanie_exact_ushape_init_key_window(&ctx->ushape,
                                        master_key,
                                        master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
                                        tweak_T2,
+                                       options->total_rounds,
                                        options->rounds_r1,
                                        options->rounds_r2);
 }
@@ -496,6 +501,10 @@ static void print_plan_ushape(const beanie_linear_options_t* options) {
     char t2_buf[36];
     if (!options->ushape_mode) return;
     printf("  U-shape mode: U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P))\n");
+    printf("    Parent cipher / TKS rounds: %u (bottom-connected suffixes)\n", options->total_rounds);
+    printf("    Forward window: [%u,%u), backward window: [%u,%u)\n",
+           options->total_rounds - options->rounds_r1, options->total_rounds,
+           options->total_rounds - options->rounds_r2, options->total_rounds);
     printf("    R1 (forward/encrypt): %u\n", options->rounds_r1);
     printf("    R2 (backward/decrypt): %u\n", options->rounds_r2);
     if (options->key_is_set || options->fixed_tweak) {
@@ -748,6 +757,7 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
     bool key_T_is_set = false;
 
     memset(options, 0, sizeof(*options));
+    options->total_rounds = BEANIE_EXACT_DEFAULT_TOTAL_ROUNDS;
     options->top_k = 16u;
     options->backend = FWHT_BACKEND_AUTO;
 
@@ -758,9 +768,18 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
             print_usage(argv[0]);
             return 1;
         }
+        if (strcmp(arg, "--total-rounds") == 0) {
+            if (++index >= argc || !parse_rounds(argv[index], &options->total_rounds) ||
+                !beanie_exact_rounds_supported(options->total_rounds)) {
+                fprintf(stderr, "Error: --total-rounds expects an integer in [1, 9].\n");
+                return -1;
+            }
+            options->total_rounds_is_set = true;
+            continue;
+        }
         if (strcmp(arg, "--rounds") == 0) {
             if (++index >= argc || !parse_rounds(argv[index], &options->rounds)) {
-                fprintf(stderr, "Error: --rounds expects an integer in [2, 9].\n");
+                fprintf(stderr, "Error: --rounds expects an integer in [1, 9].\n");
                 return -1;
             }
             continue;
@@ -791,7 +810,7 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
         }
         if (strcmp(arg, "--rounds-r1") == 0) {
             if (++index >= argc || !parse_rounds(argv[index], &options->rounds_r1)) {
-                fprintf(stderr, "Error: --rounds-r1 expects an integer in [2, 9].\n");
+                fprintf(stderr, "Error: --rounds-r1 expects an integer in [1, 9].\n");
                 return -1;
             }
             options->rounds_r1_is_set = true;
@@ -799,7 +818,7 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
         }
         if (strcmp(arg, "--rounds-r2") == 0) {
             if (++index >= argc || !parse_rounds(argv[index], &options->rounds_r2)) {
-                fprintf(stderr, "Error: --rounds-r2 expects an integer in [2, 9].\n");
+                fprintf(stderr, "Error: --rounds-r2 expects an integer in [1, 9].\n");
                 return -1;
             }
             options->rounds_r2_is_set = true;
@@ -941,22 +960,32 @@ static int parse_options(int argc, char** argv, beanie_linear_options_t* options
     /* --rounds is the shared default for R1/R2 in U-shape mode; it is only
        mandatory on its own when the corresponding --rounds-rN was not given. */
     options->ushape_mode = options->key_T2_is_set || options->rounds_r1_is_set || options->rounds_r2_is_set;
+    if (options->total_rounds_is_set && !options->ushape_mode) {
+        fprintf(stderr, "Error: --total-rounds is only valid in U-shape mode.\n");
+        return -1;
+    }
     if (options->ushape_mode) {
         if (!options->rounds_r1_is_set) options->rounds_r1 = options->rounds;
         if (!options->rounds_r2_is_set) options->rounds_r2 = options->rounds;
+        if (options->rounds_r1 > options->total_rounds || options->rounds_r2 > options->total_rounds) {
+            fprintf(stderr, "Error: U-shape branch lengths must not exceed --total-rounds (%u; default 5).\n",
+                    options->total_rounds);
+            return -1;
+        }
         if (!beanie_exact_rounds_supported(options->rounds_r1)) {
-            fprintf(stderr, "Error: --rounds-r1 (or --rounds as its fallback) must be in [2, 9].\n");
+            fprintf(stderr, "Error: --rounds-r1 (or --rounds as its fallback) must be in [1, 9].\n");
             return -1;
         }
         if (!beanie_exact_rounds_supported(options->rounds_r2)) {
-            fprintf(stderr, "Error: --rounds-r2 (or --rounds as its fallback) must be in [2, 9].\n");
+            fprintf(stderr, "Error: --rounds-r2 (or --rounds as its fallback) must be in [1, 9].\n");
             return -1;
         }
     } else {
         if (!beanie_exact_rounds_supported(options->rounds)) {
-            fprintf(stderr, "Error: --rounds must be in [2, 9].\n");
+            fprintf(stderr, "Error: --rounds must be in [1, 9].\n");
             return -1;
         }
+        options->total_rounds = options->rounds;
         options->rounds_r1 = options->rounds;
         options->rounds_r2 = options->rounds;
     }
@@ -1078,6 +1107,9 @@ static void write_pinned_linear_csv(const char* path,
             options->rounds, options->rounds_r1, options->rounds_r2, options->ushape_mode ? 1 : 0,
             options->mask, options->pinned_mask,
             options->seed, count);
+    fprintf(f, "# total_rounds=%u tks_rounds=%u round_window=%s\n",
+            options->total_rounds, options->total_rounds,
+            options->ushape_mode ? "bottom_suffix_v1" : "standalone");
     fprintf(f, "key_index,key_K_hex,key_T_hex,value,key_T2_hex\n");
     for (i = 0u; i < count; ++i) {
         const uint8_t* k = keys ? (keys + i * PINNED_LINEAR_KEY_STRIDE) : NULL;
@@ -1160,7 +1192,7 @@ static int run_pinned_linear(const beanie_linear_options_t* options) {
         }
         if (!options->ushape_mode ||
             beanie_exact_gpu_ushape_linear_pinned_correlations(
-                NULL, options->rounds_r1, options->rounds_r2, keys_buf,
+                NULL, options->total_rounds, options->rounds_r1, options->rounds_r2, keys_buf,
                 effective_key_count, options->mask, options->pinned_mask, values,
                 NULL, options->gpu_device) != FWHT_SUCCESS) {
             fprintf(stderr, "Error: GPU U-shape pinned linear computation failed.\n");

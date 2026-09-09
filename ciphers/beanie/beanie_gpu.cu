@@ -2186,6 +2186,7 @@ static fwht_status_t beanie_gpu_discovery_chunk_stable(beanie_exact_gpu_context_
 
 static fwht_status_t beanie_gpu_ushape_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -2212,8 +2213,9 @@ static fwht_status_t beanie_gpu_ushape_discovery_chunk_stable(
         out_top_entries == NULL || key_count < 2u || selector_count == 0u ||
         selector_count > ctx->max_chunk_size || top_k == 0u || top_k > ctx->max_top_k ||
         top_k > kBeanieTopKMax || (fixed_input_side != 0 && fixed_input_side != 1) ||
-        !beanie_exact_rounds_supported(rounds_r1) ||
-        !beanie_exact_rounds_supported(rounds_r2)) {
+        !beanie_exact_rounds_supported(total_rounds) ||
+        rounds_r1 == 0u || rounds_r1 > total_rounds ||
+        rounds_r2 == 0u || rounds_r2 > total_rounds) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if (use_auxiliary && (out_zero_survivors == NULL || out_v2_entries == NULL ||
@@ -2243,12 +2245,12 @@ static fwht_status_t beanie_gpu_ushape_discovery_chunk_stable(
     for (size_t key_index = 0u; key_index < key_count; ++key_index) {
         beanie_exact_ushape_key_t schedule;
         const uint8_t* master_key = master_keys + key_index * BEANIE_EXACT_KEY_BYTES;
-        if (!beanie_exact_ushape_init_key(
+        if (!beanie_exact_ushape_init_key_window(
                 &schedule,
                 master_key,
                 master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
                 tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES,
-                rounds_r1,
+                total_rounds, rounds_r1,
                 rounds_r2)) {
             return FWHT_ERROR_INVALID_ARGUMENT;
         }
@@ -2296,6 +2298,7 @@ static fwht_status_t beanie_gpu_ushape_discovery_chunk_stable(
 
 static fwht_status_t beanie_gpu_ushape_linear_sweep_chunk_rms(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -2314,8 +2317,9 @@ static fwht_status_t beanie_gpu_ushape_linear_sweep_chunk_rms(
         out_top_entries == NULL || key_count == 0u || selector_count == 0u ||
         selector_count > ctx->max_chunk_size || top_k == 0u || top_k > ctx->max_top_k ||
         top_k > kBeanieTopKMax || (fixed_input_side != 0 && fixed_input_side != 1) ||
-        !beanie_exact_rounds_supported(rounds_r1) ||
-        !beanie_exact_rounds_supported(rounds_r2)) {
+        !beanie_exact_rounds_supported(total_rounds) ||
+        rounds_r1 == 0u || rounds_r1 > total_rounds ||
+        rounds_r2 == 0u || rounds_r2 > total_rounds) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
@@ -2331,11 +2335,11 @@ static fwht_status_t beanie_gpu_ushape_linear_sweep_chunk_rms(
         beanie_exact_ushape_key_t schedule;
         const uint8_t* master_key = master_keys + key_index * BEANIE_EXACT_KEY_BYTES;
 
-        if (!beanie_exact_ushape_init_key(
+        if (!beanie_exact_ushape_init_key_window(
                 &schedule, master_key,
                 master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
                 tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES,
-                rounds_r1, rounds_r2)) {
+                total_rounds, rounds_r1, rounds_r2)) {
             return FWHT_ERROR_INVALID_ARGUMENT;
         }
         status = beanie_gpu_build_ushape_codebook(ctx, &schedule, inverse_direction);
@@ -3517,6 +3521,7 @@ fwht_status_t fwht_beanie_gpu_dl_discovery_chunk_stable(
 
 fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -3533,7 +3538,7 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
     beanie_exact_aux_v2_entry_t* out_v2_entries,
     size_t* out_v2_counts) {
     return beanie_gpu_ushape_discovery_chunk_stable(
-        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
+        ctx, total_rounds, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
         fixed_input_side, fixed_masks, mask_count, top_k, false, out_top_entries,
         out_zero_survivors, zero_words_per_selector, v2_top_k,
         out_v2_entries, out_v2_counts);
@@ -3541,6 +3546,7 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
 
 fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -3552,13 +3558,14 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable(
     size_t top_k,
     beanie_exact_top_entry_t* out_top_entries) {
     return beanie_gpu_ushape_discovery_chunk_stable(
-        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
+        ctx, total_rounds, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
         fixed_input_side, fixed_masks, mask_count, top_k, false, out_top_entries,
         NULL, 0u, 0u, NULL, NULL);
 }
 
 fwht_status_t fwht_beanie_gpu_ushape_linear_sweep_chunk_topk(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -3570,12 +3577,13 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_sweep_chunk_topk(
     size_t top_k,
     beanie_exact_top_entry_t* out_top_entries) {
     return beanie_gpu_ushape_linear_sweep_chunk_rms(
-        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
+        ctx, total_rounds, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count, fixed_input_side,
         fixed_masks, mask_count, top_k, out_top_entries);
 }
 
 fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -3591,7 +3599,7 @@ fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
     beanie_exact_aux_v2_entry_t* out_v2_entries,
     size_t* out_v2_counts) {
     return beanie_gpu_ushape_discovery_chunk_stable(
-        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
+        ctx, total_rounds, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
         0, input_differences, difference_count, top_k, true, out_top_entries,
         out_zero_survivors, zero_words_per_selector, v2_top_k,
         out_v2_entries, out_v2_counts);
@@ -3599,6 +3607,7 @@ fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
 
 fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* master_keys,
@@ -3609,7 +3618,7 @@ fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable(
     size_t top_k,
     beanie_exact_top_entry_t* out_top_entries) {
     return beanie_gpu_ushape_discovery_chunk_stable(
-        ctx, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
+        ctx, total_rounds, rounds_r1, rounds_r2, master_keys, tweak_T2s, key_count,
         0, input_differences, difference_count, top_k, true, out_top_entries,
         NULL, 0u, 0u, NULL, NULL);
 }
@@ -3826,6 +3835,7 @@ cleanup:
 
 fwht_status_t fwht_beanie_gpu_ushape_linear_pinned_correlations(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* key_tweak_samples,
@@ -3848,8 +3858,9 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_pinned_correlations(
 
     (void)ctx;
     if (key_tweak_samples == NULL || out_values == NULL || key_count == 0u ||
-        !beanie_exact_rounds_supported(rounds_r1) ||
-        !beanie_exact_rounds_supported(rounds_r2)) {
+        !beanie_exact_rounds_supported(total_rounds) ||
+        rounds_r1 == 0u || rounds_r1 > total_rounds ||
+        rounds_r2 == 0u || rounds_r2 > total_rounds) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     status = fwht_cuda_select_device(gpu_device);
@@ -3894,7 +3905,7 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_pinned_correlations(
         long long accumulation = 0;
         unsigned int block_index;
 
-        if (!beanie_exact_ushape_init_key(&schedule, sample, sample + 16u, sample + 32u,
+        if (!beanie_exact_ushape_init_key_window(&schedule, sample, sample + 16u, sample + 32u, total_rounds,
                                            rounds_r1, rounds_r2)) {
             status = FWHT_ERROR_INVALID_ARGUMENT;
             goto cleanup;
@@ -3942,6 +3953,7 @@ cleanup:
 
 fwht_status_t fwht_beanie_gpu_ushape_dl_pinned_coefficients(
     beanie_exact_gpu_context_t* ctx,
+    unsigned int total_rounds,
     unsigned int rounds_r1,
     unsigned int rounds_r2,
     const uint8_t* key_tweak_samples,
@@ -3964,8 +3976,9 @@ fwht_status_t fwht_beanie_gpu_ushape_dl_pinned_coefficients(
 
     (void)ctx;
     if (key_tweak_samples == NULL || out_values == NULL || key_count == 0u ||
-        !beanie_exact_rounds_supported(rounds_r1) ||
-        !beanie_exact_rounds_supported(rounds_r2)) {
+        !beanie_exact_rounds_supported(total_rounds) ||
+        rounds_r1 == 0u || rounds_r1 > total_rounds ||
+        rounds_r2 == 0u || rounds_r2 > total_rounds) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if (input_difference == 0u) {
@@ -4019,7 +4032,7 @@ fwht_status_t fwht_beanie_gpu_ushape_dl_pinned_coefficients(
             long long accumulation = 0;
             unsigned int block_index;
 
-            if (!beanie_exact_ushape_init_key(&schedule, sample, sample + 16u, sample + 32u,
+            if (!beanie_exact_ushape_init_key_window(&schedule, sample, sample + 16u, sample + 32u, total_rounds,
                                                rounds_r1, rounds_r2)) {
                 status = FWHT_ERROR_INVALID_ARGUMENT;
                 goto cleanup;
