@@ -1374,6 +1374,14 @@ extern fwht_status_t fwht_beanie_gpu_dl_window_topk(
     size_t top_k,
     beanie_exact_top_entry_t* out_top_entries,
     int gpu_device);
+extern fwht_status_t fwht_beanie_gpu_ushape_dl_window_topk(
+    const beanie_exact_ushape_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    beanie_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    int gpu_device);
 extern fwht_status_t fwht_beanie_gpu_linear_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds,
@@ -1568,6 +1576,34 @@ fwht_status_t beanie_exact_gpu_dl_window_topk(
     (void)key_count;
     (void)input_difference;
     (void)use_codebook;
+    (void)discovery_mode;
+    (void)top_k;
+    (void)out_top_entries;
+    (void)gpu_device;
+    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
+}
+
+fwht_status_t beanie_exact_gpu_ushape_dl_window_topk(
+    const beanie_exact_ushape_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    beanie_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    int gpu_device) {
+#ifdef USE_CUDA
+    return fwht_beanie_gpu_ushape_dl_window_topk(schedules,
+                                                 key_count,
+                                                 input_difference,
+                                                 discovery_mode,
+                                                 top_k,
+                                                 out_top_entries,
+                                                 gpu_device);
+#else
+    (void)schedules;
+    (void)key_count;
+    (void)input_difference;
     (void)discovery_mode;
     (void)top_k;
     (void)out_top_entries;

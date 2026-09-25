@@ -100,12 +100,7 @@ constexpr uint8_t kBeanieDiscoveryV2Unseen = UINT8_C(0xfe);
 static_assert(sizeof(BeanieGpuAuxCandidate) == BEANIE_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES,
               "BEANIE auxiliary memory accounting must match the reduction candidate size");
 
-__device__ __constant__ uint8_t kBeanieGpuSBox[16] = {
-    0, 4, 2, 11, 10, 12, 9, 8, 5, 15, 13, 3, 7, 1, 6, 14
-};
-__device__ __constant__ uint8_t kBeanieGpuSBoxInv[16] = {
-    0, 13, 2, 11, 1, 8, 14, 12, 7, 6, 4, 3, 5, 10, 15, 9
-};
+#include "beanie_gpu_device.cuh"
 
 static fwht_status_t beanie_gpu_error(cudaError_t error, const char* file, int line) {
     fprintf(stderr, "BEANIE GPU error at %s:%d: %s\n", file, line, cudaGetErrorString(error));
@@ -115,146 +110,6 @@ static fwht_status_t beanie_gpu_error(cudaError_t error, const char* file, int l
 /* ---- device datapath primitives (mirrors beanie_exact.c's S-box, nibble
    ShiftRows-style shuffle, and GF(2^4) MDS MixColumns) ------------------- */
 
-__device__ __forceinline__ uint32_t beanie_gpu_sbox(uint32_t state) {
-    uint32_t out = 0u;
-
-#pragma unroll
-    for (unsigned int i = 0u; i < 8u; ++i) {
-        out |= (uint32_t)kBeanieGpuSBox[(state >> (4u * i)) & 0xFu] << (4u * i);
-    }
-    return out;
-}
-
-__device__ __forceinline__ uint32_t beanie_gpu_sbox_inv(uint32_t state) {
-    uint32_t out = 0u;
-
-#pragma unroll
-    for (unsigned int i = 0u; i < 8u; ++i) {
-        out |= (uint32_t)kBeanieGpuSBoxInv[(state >> (4u * i)) & 0xFu] << (4u * i);
-    }
-    return out;
-}
-
-__device__ __forceinline__ uint32_t beanie_gpu_shift_rows(uint32_t state) {
-    uint32_t shifted = state & 0xf0f0f0f0u;
-
-    shifted |= (state & 0x0f0f0000u) >> 16u;
-    shifted |= (state & 0x00000f0fu) << 16u;
-    return shifted;
-}
-
-__device__ __forceinline__ uint8_t beanie_gpu_gf16_xtime(uint8_t x) {
-    return (uint8_t)(0xFu & ((unsigned int)(x << 1) ^ (((unsigned int)(x >> 3) & 1u) * 0x3u)));
-}
-
-__device__ __forceinline__ uint8_t beanie_gpu_gf16_mul(uint8_t x, uint8_t y) {
-    return (uint8_t)((((unsigned int)y & 1u) * x)
-        ^ ((((unsigned int)y >> 1) & 1u) * beanie_gpu_gf16_xtime(x))
-        ^ ((((unsigned int)y >> 2) & 1u) * beanie_gpu_gf16_xtime(beanie_gpu_gf16_xtime(x)))
-        ^ ((((unsigned int)y >> 3) & 1u) * beanie_gpu_gf16_xtime(beanie_gpu_gf16_xtime(beanie_gpu_gf16_xtime(x)))));
-}
-
-__device__ __forceinline__ uint16_t beanie_gpu_mix_one_column(uint16_t column) {
-    const uint8_t c0 = (uint8_t)((column >> 12) & 0xFu);
-    const uint8_t c1 = (uint8_t)((column >> 8) & 0xFu);
-    const uint8_t c2 = (uint8_t)((column >> 4) & 0xFu);
-    const uint8_t c3 = (uint8_t)(column & 0xFu);
-    const uint8_t o0 = (uint8_t)(beanie_gpu_gf16_mul(c0, 0x2u) ^ beanie_gpu_gf16_mul(c1, 0x1u)
-        ^ beanie_gpu_gf16_mul(c2, 0x1u) ^ beanie_gpu_gf16_mul(c3, 0x9u));
-    const uint8_t o1 = (uint8_t)(beanie_gpu_gf16_mul(c0, 0x1u) ^ beanie_gpu_gf16_mul(c1, 0x4u)
-        ^ beanie_gpu_gf16_mul(c2, 0xFu) ^ beanie_gpu_gf16_mul(c3, 0x1u));
-    const uint8_t o2 = (uint8_t)(beanie_gpu_gf16_mul(c0, 0xDu) ^ beanie_gpu_gf16_mul(c1, 0x9u)
-        ^ beanie_gpu_gf16_mul(c2, 0x4u) ^ beanie_gpu_gf16_mul(c3, 0x1u));
-    const uint8_t o3 = (uint8_t)(beanie_gpu_gf16_mul(c0, 0x1u) ^ beanie_gpu_gf16_mul(c1, 0xDu)
-        ^ beanie_gpu_gf16_mul(c2, 0x1u) ^ beanie_gpu_gf16_mul(c3, 0x2u));
-
-    return (uint16_t)(((uint16_t)o0 << 12) | ((uint16_t)o1 << 8) | ((uint16_t)o2 << 4) | (uint16_t)o3);
-}
-
-__device__ __forceinline__ uint32_t beanie_gpu_mix_columns(uint32_t state) {
-    const uint16_t hi = beanie_gpu_mix_one_column((uint16_t)(state >> 16));
-    const uint16_t lo = beanie_gpu_mix_one_column((uint16_t)(state & 0xFFFFu));
-
-    return ((uint32_t)hi << 16) | (uint32_t)lo;
-}
-
-__device__ __forceinline__ uint32_t beanie_gpu_encrypt_device(const uint32_t* round_keys,
-                                                                unsigned int rounds,
-                                                                uint32_t plaintext) {
-    uint32_t state = plaintext;
-
-    for (unsigned int round = 0u; round < rounds - 1u; ++round) {
-        state ^= round_keys[round];
-        state = beanie_gpu_sbox(state);
-        state = beanie_gpu_shift_rows(state);
-        state = beanie_gpu_mix_columns(state);
-    }
-
-    state ^= round_keys[rounds - 1u];
-    state = beanie_gpu_sbox(state);
-    state = beanie_gpu_shift_rows(state);
-    state ^= round_keys[rounds];
-
-    return state;
-}
-
-__device__ __forceinline__ uint32_t beanie_gpu_decrypt_device(const uint32_t* round_keys,
-                                                                unsigned int rounds,
-                                                                uint32_t ciphertext) {
-    uint32_t state = ciphertext;
-
-    state ^= round_keys[rounds];
-    state = beanie_gpu_shift_rows(state);
-    state = beanie_gpu_sbox_inv(state);
-    state ^= round_keys[rounds - 1u];
-
-    for (int round = (int)rounds - 2; round >= 0; --round) {
-        state = beanie_gpu_mix_columns(state);
-        state = beanie_gpu_shift_rows(state);
-        state = beanie_gpu_sbox_inv(state);
-        state ^= round_keys[round];
-    }
-
-    return state;
-}
-
-__device__ __forceinline__ uint32_t beanie_gpu_encrypt_window_device(
-    const uint32_t* round_keys,
-    unsigned int rounds,
-    int has_final_round,
-    uint32_t plaintext) {
-    uint32_t state = plaintext;
-
-    if (has_final_round != 0) {
-        return beanie_gpu_encrypt_device(round_keys, rounds, plaintext);
-    }
-    for (unsigned int round = 0u; round < rounds; ++round) {
-        state ^= round_keys[round];
-        state = beanie_gpu_sbox(state);
-        state = beanie_gpu_shift_rows(state);
-        state = beanie_gpu_mix_columns(state);
-    }
-    return state;
-}
-
-__device__ __forceinline__ uint32_t beanie_gpu_decrypt_window_device(
-    const uint32_t* round_keys,
-    unsigned int rounds,
-    int has_final_round,
-    uint32_t ciphertext) {
-    uint32_t state = ciphertext;
-
-    if (has_final_round != 0) {
-        return beanie_gpu_decrypt_device(round_keys, rounds, ciphertext);
-    }
-    for (int round = static_cast<int>(rounds) - 1; round >= 0; --round) {
-        state = beanie_gpu_mix_columns(state);
-        state = beanie_gpu_shift_rows(state);
-        state = beanie_gpu_sbox_inv(state);
-        state ^= round_keys[round];
-    }
-    return state;
-}
 
 template <bool Inverse>
 __global__ void beanie_gpu_codebook_kernel(const uint32_t* round_keys,
@@ -2447,6 +2302,42 @@ __device__ __forceinline__ uint32_t beanie_gpu_ushape_apply_device(
         beanie_gpu_encrypt_device(forward_round_keys, forward_rounds, plaintext));
 }
 
+/* DL output histogram of U over one input difference, evaluating U while streaming instead of
+   from a codebook. Same pair enumeration and counting as beanie_gpu_window_dl_histogram_kernel:
+   every pair {x, x ^ d} is visited once from its member with the split bit clear, and adds 2. */
+__global__ void beanie_gpu_ushape_dl_histogram_kernel(const uint32_t* forward_round_keys,
+                                                       unsigned int forward_rounds,
+                                                       const uint32_t* backward_round_keys,
+                                                       unsigned int backward_rounds,
+                                                       uint32_t input_difference,
+                                                       int64_t* histogram,
+                                                       uint64_t pair_count) {
+    uint64_t pair_index = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const uint64_t stride = static_cast<uint64_t>(blockDim.x) * gridDim.x;
+
+    if (input_difference == 0u) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            histogram[0] = static_cast<int64_t>(kBeanieDomainSize);
+        }
+        return;
+    }
+
+    const unsigned int split_bit = __ffs(static_cast<int>(input_difference)) - 1u;
+    while (pair_index < pair_count) {
+        const uint64_t value = beanie_gpu_expand_zero_bit(pair_index, split_bit);
+        const uint64_t paired = value ^ static_cast<uint64_t>(input_difference);
+        const uint32_t left = beanie_gpu_ushape_apply_device(
+            forward_round_keys, forward_rounds, backward_round_keys, backward_rounds,
+            static_cast<uint32_t>(value));
+        const uint32_t right = beanie_gpu_ushape_apply_device(
+            forward_round_keys, forward_rounds, backward_round_keys, backward_rounds,
+            static_cast<uint32_t>(paired));
+
+        atomicAdd(reinterpret_cast<unsigned long long*>(histogram + (left ^ right)), 2ULL);
+        pair_index += stride;
+    }
+}
+
 __global__ void beanie_gpu_ushape_pinned_linear_reduce_kernel(
     const uint32_t* forward_round_keys,
     unsigned int rounds_r1,
@@ -3202,8 +3093,13 @@ cleanup:
     return status;
 }
 
-fwht_status_t fwht_beanie_gpu_dl_window_topk(
+/* Exact multi-key DL top-k over one input difference. Exactly one of `schedules` (a direct
+   round window) and `ushape_schedules` (U(x) = D_{K,T2}(E_{K,T1}(x))) is non-null. The two
+   differ only in the histogram kernel that produces the pair outputs; every step after it --
+   FWHT, sign tracking, RMS/stable accumulation, top-k -- is shared. */
+static fwht_status_t beanie_gpu_dl_window_topk_impl(
     const beanie_exact_key_t* schedules,
+    const beanie_exact_ushape_key_t* ushape_schedules,
     size_t key_count,
     uint32_t input_difference,
     int use_codebook,
@@ -3216,22 +3112,46 @@ fwht_status_t fwht_beanie_gpu_dl_window_topk(
     const bool use_rms = discovery_mode == BEANIE_EXACT_DISCOVERY_RMS && key_count > 1u;
     const bool use_stable = discovery_mode == BEANIE_EXACT_DISCOVERY_STABLE;
 
-    if (schedules == NULL || out_top_entries == NULL) {
+    if (out_top_entries == NULL || (schedules == NULL && ushape_schedules == NULL)) {
         return FWHT_ERROR_NULL_POINTER;
     }
-    if (key_count == 0u || top_k == 0u || top_k > kBeanieTopKMax ||
+    if ((schedules != NULL && ushape_schedules != NULL) ||
+        key_count == 0u || top_k == 0u || top_k > kBeanieTopKMax ||
         (use_codebook != 0 && use_codebook != 1) ||
         (discovery_mode != BEANIE_EXACT_DISCOVERY_RMS && !use_stable) ||
-        (use_stable && key_count < 2u) ||
-        !beanie_exact_rounds_supported(schedules[0].rounds) ||
-        (schedules[0].has_final_round != 0 && schedules[0].has_final_round != 1)) {
+        (use_stable && key_count < 2u)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    for (size_t key_index = 1u; key_index < key_count; ++key_index) {
-        if (!beanie_exact_rounds_supported(schedules[key_index].rounds) ||
-            schedules[key_index].rounds != schedules[0].rounds ||
-            schedules[key_index].has_final_round != schedules[0].has_final_round) {
+    if (schedules != NULL) {
+        if (!beanie_exact_rounds_supported(schedules[0].rounds) ||
+            (schedules[0].has_final_round != 0 && schedules[0].has_final_round != 1)) {
             return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+        for (size_t key_index = 1u; key_index < key_count; ++key_index) {
+            if (!beanie_exact_rounds_supported(schedules[key_index].rounds) ||
+                schedules[key_index].rounds != schedules[0].rounds ||
+                schedules[key_index].has_final_round != schedules[0].has_final_round) {
+                return FWHT_ERROR_INVALID_ARGUMENT;
+            }
+        }
+    } else {
+        /* beanie_gpu_ushape_apply_device applies the special final round on both branches
+           unconditionally, so only full suffix windows (has_final_round = 1 on both, as
+           beanie_exact_ushape_init_key_window builds them) are representable. U is evaluated
+           while streaming, never through a codebook: a 2^32-entry codebook on top of the
+           spectrum and RMS buffers does not fit an 80 GB device. */
+        if (use_codebook != 0) {
+            return FWHT_ERROR_INVALID_ARGUMENT;
+        }
+        for (size_t key_index = 0u; key_index < key_count; ++key_index) {
+            const beanie_exact_ushape_key_t* ushape = ushape_schedules + key_index;
+            if (!beanie_exact_rounds_supported(ushape->forward.rounds) ||
+                !beanie_exact_rounds_supported(ushape->backward.rounds) ||
+                ushape->forward.has_final_round != 1 || ushape->backward.has_final_round != 1 ||
+                ushape->forward.rounds != ushape_schedules[0].forward.rounds ||
+                ushape->backward.rounds != ushape_schedules[0].backward.rounds) {
+                return FWHT_ERROR_INVALID_ARGUMENT;
+            }
         }
     }
 
@@ -3285,15 +3205,40 @@ fwht_status_t fwht_beanie_gpu_dl_window_topk(
     }
 
     for (size_t key_index = 0u; key_index < key_count; ++key_index) {
-        const beanie_exact_key_t* schedule = schedules + key_index;
+        /* Direct path only; the U-shape path reads ushape_schedules[key_index]. */
+        const beanie_exact_key_t* schedule = schedules != NULL ? schedules + key_index : NULL;
         const unsigned int grid_size = beanie_gpu_grid_size(ctx, kBeanieDomainSize);
         cudaError_t error;
 
-        status = beanie_gpu_ensure_round_keys(ctx, schedule->round_keys, schedule->rounds);
-        if (status != FWHT_SUCCESS) {
-            goto cleanup;
+        if (ushape_schedules != NULL) {
+            /* Forward keys in d_round_keys and backward keys in d_round_keys2, the layout
+               beanie_gpu_build_ushape_codebook also uses. */
+            error = cudaMemcpyAsync(ctx->d_round_keys,
+                                    ushape_schedules[key_index].forward.round_keys,
+                                    sizeof(ushape_schedules[key_index].forward.round_keys),
+                                    cudaMemcpyHostToDevice,
+                                    ctx->stream);
+            if (error == cudaSuccess) {
+                error = cudaMemcpyAsync(ctx->d_round_keys2,
+                                        ushape_schedules[key_index].backward.round_keys,
+                                        sizeof(ushape_schedules[key_index].backward.round_keys),
+                                        cudaMemcpyHostToDevice,
+                                        ctx->stream);
+            }
+            if (error != cudaSuccess) {
+                status = beanie_gpu_error(error, __FILE__, __LINE__);
+                goto cleanup;
+            }
+            /* The single-schedule key cache no longer describes d_round_keys. */
+            ctx->round_keys_ready = false;
+            ctx->codebook_ready = false;
+        } else {
+            status = beanie_gpu_ensure_round_keys(ctx, schedule->round_keys, schedule->rounds);
+            if (status != FWHT_SUCCESS) {
+                goto cleanup;
+            }
         }
-        if (use_codebook != 0) {
+        if (use_codebook != 0 && ushape_schedules == NULL) {
             status = beanie_gpu_ensure_codebook_buffer(ctx);
             if (status != FWHT_SUCCESS) {
                 goto cleanup;
@@ -3321,7 +3266,16 @@ fwht_status_t fwht_beanie_gpu_dl_window_topk(
             status = beanie_gpu_error(error, __FILE__, __LINE__);
             goto cleanup;
         }
-        if (use_codebook != 0) {
+        if (ushape_schedules != NULL) {
+            beanie_gpu_ushape_dl_histogram_kernel<<<grid_size, kBeanieFwhtThreads, 0u, ctx->stream>>>(
+                ctx->d_round_keys,
+                ushape_schedules[key_index].forward.rounds,
+                ctx->d_round_keys2,
+                ushape_schedules[key_index].backward.rounds,
+                input_difference,
+                ctx->d_spectra,
+                kBeanieDomainSize >> 1u);
+        } else if (use_codebook != 0) {
             beanie_gpu_window_dl_histogram_kernel<true><<<grid_size,
                                                            kBeanieFwhtThreads,
                                                            0u,
@@ -3403,6 +3357,33 @@ fwht_status_t fwht_beanie_gpu_dl_window_topk(
 cleanup:
     fwht_beanie_gpu_context_destroy(ctx);
     return status;
+}
+
+fwht_status_t fwht_beanie_gpu_dl_window_topk(
+    const beanie_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    int use_codebook,
+    beanie_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    int gpu_device) {
+    return beanie_gpu_dl_window_topk_impl(schedules, NULL, key_count, input_difference,
+                                          use_codebook, discovery_mode, top_k,
+                                          out_top_entries, gpu_device);
+}
+
+fwht_status_t fwht_beanie_gpu_ushape_dl_window_topk(
+    const beanie_exact_ushape_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    beanie_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    int gpu_device) {
+    return beanie_gpu_dl_window_topk_impl(NULL, schedules, key_count, input_difference,
+                                          0, discovery_mode, top_k,
+                                          out_top_entries, gpu_device);
 }
 
 fwht_status_t fwht_beanie_gpu_linear_sweep_chunk_topk(

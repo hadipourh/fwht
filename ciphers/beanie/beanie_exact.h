@@ -274,6 +274,21 @@ fwht_status_t beanie_exact_gpu_dl_window_topk(
     beanie_exact_top_entry_t* out_top_entries,
     int gpu_device);
 
+/* beanie_exact_gpu_dl_window_topk over the U-shape U(x) = D_{K,T2}(E_{K,T1}(x)) of each
+   schedule. Both branches must be full suffix windows (has_final_round = 1), exactly as
+   beanie_exact_ushape_init_key_window builds them: the device evaluation applies the special
+   final round on both branches unconditionally. All keys must share R1 and R2. U is evaluated
+   while streaming, so the device memory matches beanie_exact_gpu_dl_window_topk without a
+   codebook. */
+fwht_status_t beanie_exact_gpu_ushape_dl_window_topk(
+    const beanie_exact_ushape_key_t* schedules,
+    size_t key_count,
+    uint32_t input_difference,
+    beanie_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    beanie_exact_top_entry_t* out_top_entries,
+    int gpu_device);
+
 /* The device reduction stores a public entry plus a validity flag. */
 #define BEANIE_EXACT_GPU_AUX_REDUCTION_BLOCKS 65535u
 #define BEANIE_EXACT_GPU_AUX_REDUCTION_CANDIDATE_BYTES 16u

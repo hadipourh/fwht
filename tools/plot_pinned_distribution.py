@@ -486,7 +486,7 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
                 inset_x, 0.965,
                 f"sign-consistent  $\\overline{{c}}^{{\\,2}}/\\mathrm{{rms}}^2$ = "
                 f"{sign_consistency:.3f}\n"
-                f"negative  {negative_share * 100.0:.1f}% of {n_keys} keys"
+                 f"negative  {negative_share * 100.0:.1f}% of {n_keys} keys"
                 + (f"\n{n_below} key{'s' if n_below != 1 else ''} below the plotted range"
                    if n_below else ""),
                 transform=ax.transAxes, ha=inset_ha, va="top",
