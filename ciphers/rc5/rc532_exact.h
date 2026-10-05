@@ -278,6 +278,21 @@ fwht_status_t rc532_exact_gpu_dl_window_topk(
     rc532_exact_top_entry_t* out_top_entries,
     int gpu_device);
 
+/* The linear analogue: for one fixed nonzero mask on one side of the window, the top_k masks
+ * on the other side with the largest RMS or STABLE correlation over the keys, from the exact
+ * full-block spectrum of every key, kept on the device. With fixed_input_side nonzero the
+ * input mask is fixed and the entries are output masks; otherwise the output mask is fixed
+ * and the entries are input masks. An entry's score is a correlation, not a squared one. */
+fwht_status_t rc532_exact_gpu_linear_window_topk(
+    const rc532_exact_key_t* schedules,
+    size_t key_count,
+    uint32_t fixed_mask,
+    int fixed_input_side,
+    rc532_exact_discovery_mode_t discovery_mode,
+    size_t top_k,
+    rc532_exact_top_entry_t* out_top_entries,
+    int gpu_device);
+
 #ifdef __cplusplus
 }
 #endif

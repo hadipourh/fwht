@@ -1839,13 +1839,24 @@ fwht_status_t fwht_rc532_gpu_cube_output_walsh(const rc532_exact_key_t* schedule
     return rc532_gpu_cube_output_walsh(schedule, cube_base, cube_mask, out_walsh, walsh_length, gpu_device);
 }
 
-fwht_status_t fwht_rc532_gpu_dl_window_topk(const rc532_exact_key_t* schedules,
-                                            size_t key_count,
-                                            uint32_t input_difference,
-                                            rc532_exact_discovery_mode_t discovery_mode,
-                                            size_t top_k,
-                                            rc532_exact_top_entry_t* out_top_entries,
-                                            int gpu_device) {
+/* What a window-topk call transforms under each key: the DL difference histogram of an
+ * input difference, the linear truth table of a fixed output mask (its spectrum is indexed
+ * by input masks), or the signed output histogram of a fixed input mask (its spectrum is
+ * indexed by output masks). */
+enum rc532_gpu_window_kind {
+    RC532_GPU_WINDOW_DL,
+    RC532_GPU_WINDOW_LINEAR_INPUT,
+    RC532_GPU_WINDOW_LINEAR_OUTPUT
+};
+
+static fwht_status_t rc532_gpu_window_topk(rc532_gpu_window_kind kind,
+                                           const rc532_exact_key_t* schedules,
+                                           size_t key_count,
+                                           uint32_t input_difference,
+                                           rc532_exact_discovery_mode_t discovery_mode,
+                                           size_t top_k,
+                                           rc532_exact_top_entry_t* out_top_entries,
+                                           int gpu_device) {
     fwht_status_t status = FWHT_SUCCESS;
     cudaError_t error;
     cudaDeviceProp properties;
@@ -1934,7 +1945,19 @@ fwht_status_t fwht_rc532_gpu_dl_window_topk(const rc532_exact_key_t* schedules,
         RC532_GPU_CUDA_CHECK_GOTO(cudaMemset(d_spectrum, 0,
                                              static_cast<size_t>(n) * sizeof(*d_spectrum)), status);
 
-        if (input_difference == 0u) {
+        if (kind == RC532_GPU_WINDOW_LINEAR_INPUT) {
+            /* input_difference holds the fixed output mask. */
+            rc532_gpu_linear_input_kernel<<<grid_size, kRc532Threads>>>(
+                d_subkeys, schedules[key_index].offset, schedules[key_index].rounds,
+                schedules[key_index].final_half_round, input_difference, d_spectrum);
+            RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+        } else if (kind == RC532_GPU_WINDOW_LINEAR_OUTPUT) {
+            /* input_difference holds the fixed input mask. */
+            rc532_gpu_linear_output_histogram_kernel<<<grid_size, kRc532Threads>>>(
+                d_subkeys, schedules[key_index].offset, schedules[key_index].rounds,
+                schedules[key_index].final_half_round, input_difference, d_spectrum);
+            RC532_GPU_CUDA_CHECK_GOTO(cudaGetLastError(), status);
+        } else if (input_difference == 0u) {
             const double domain_size_value = static_cast<double>(n);
             RC532_GPU_CUDA_CHECK_GOTO(cudaMemcpy(d_spectrum, &domain_size_value,
                                                  sizeof(domain_size_value),
@@ -2016,6 +2039,38 @@ cleanup:
     if (d_spectrum != NULL) cudaFree(d_spectrum);
     if (d_subkeys != NULL) cudaFree(d_subkeys);
     return status;
+}
+
+fwht_status_t fwht_rc532_gpu_dl_window_topk(const rc532_exact_key_t* schedules,
+                                            size_t key_count,
+                                            uint32_t input_difference,
+                                            rc532_exact_discovery_mode_t discovery_mode,
+                                            size_t top_k,
+                                            rc532_exact_top_entry_t* out_top_entries,
+                                            int gpu_device) {
+    return rc532_gpu_window_topk(RC532_GPU_WINDOW_DL, schedules, key_count, input_difference,
+                                 discovery_mode, top_k, out_top_entries, gpu_device);
+}
+
+/* The linear analogue of the DL window top-k: the masks on the free side of a window with
+ * the largest RMS (or STABLE) correlation over the keys, for one fixed nonzero mask on the
+ * other side. With fixed_input_side the input mask is fixed and the entries are output
+ * masks; otherwise the output mask is fixed and the entries are input masks. */
+fwht_status_t fwht_rc532_gpu_linear_window_topk(const rc532_exact_key_t* schedules,
+                                                size_t key_count,
+                                                uint32_t fixed_mask,
+                                                int fixed_input_side,
+                                                rc532_exact_discovery_mode_t discovery_mode,
+                                                size_t top_k,
+                                                rc532_exact_top_entry_t* out_top_entries,
+                                                int gpu_device) {
+    if (fixed_mask == 0u) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
+    }
+    return rc532_gpu_window_topk(fixed_input_side ? RC532_GPU_WINDOW_LINEAR_OUTPUT
+                                                  : RC532_GPU_WINDOW_LINEAR_INPUT,
+                                 schedules, key_count, fixed_mask, discovery_mode, top_k,
+                                 out_top_entries, gpu_device);
 }
 
 }  // extern "C"
