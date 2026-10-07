@@ -122,6 +122,35 @@ static fwht_status_t beanie_cipher_ctx_build_forward_codebook(const beanie_ciphe
         : beanie_exact_build_forward_codebook(&ctx->single, codebook, codebook_length);
 }
 
+/* Initializes one U-shape schedule per sampled (K, T1, T2) tuple for
+   beanie_exact_gpu_ushape_dl_window_topk; returns NULL on failure. */
+static beanie_exact_ushape_key_t* beanie_dl_sweep_build_ushape_schedules(
+    const beanie_dl_sweep_options_t* options,
+    const uint8_t* master_keys,
+    const uint8_t* tweak_T2s,
+    size_t key_count) {
+    beanie_exact_ushape_key_t* schedules;
+    size_t key_index;
+
+    schedules = (beanie_exact_ushape_key_t*)malloc(key_count * sizeof(*schedules));
+    if (schedules == NULL) return NULL;
+    for (key_index = 0u; key_index < key_count; ++key_index) {
+        const uint8_t* master_key = master_keys + key_index * BEANIE_EXACT_KEY_BYTES;
+
+        if (!beanie_exact_ushape_init_key_window(&schedules[key_index],
+                                                 master_key,
+                                                 master_key + BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                                                 tweak_T2s + key_index * BEANIE_EXACT_TWEAKEY_HALF_BYTES,
+                                                 options->total_rounds,
+                                                 options->rounds_r1,
+                                                 options->rounds_r2)) {
+            free(schedules);
+            return NULL;
+        }
+    }
+    return schedules;
+}
+
 static const char* beanie_dl_sweep_key_mode_name(const beanie_dl_sweep_options_t* options) {
     return options->key_count_is_set ? "random_keys" : "single_key";
 }
@@ -196,6 +225,8 @@ static void beanie_dl_sweep_print_usage(const char* program) {
             "  U-shape mode (beanie_cipher.pdf): giving --key-T2 and/or --rounds-r1/--rounds-r2 sweeps\n"
             "  U(P) = D_{K,T2,R2}(E_{K,T1,R1}(P)) instead of a plain R-round encryption.\n"
             "  U-shape stable discovery supports the GPU pipeline and keeps the composite codebook on-device.\n"
+            "  U-shape RMS (or single-key) ranking on the GPU streams U on the device instead: --codebook\n"
+            "  has no effect, --top is at most 128, and the zero output mask is excluded from the ranking.\n"
             "  Stable ranks mean(abs(coefficient)) minus sample stddev; the zero output mask is\n"
             "  excluded from stable ranking and from the auxiliary CSVs because its differential-linear\n"
             "  coefficient is always 1.\n"
@@ -1220,9 +1251,12 @@ static int beanie_dl_sweep_parse_options(int argc,
         return -1;
     }
     if (options->ushape_mode && options->discovery_mode != BEANIE_SWEEP_DISCOVERY_STABLE &&
+        (options->zc_csv_output_path != NULL || options->v2_csv_output_path != NULL ||
+         options->v2_top_is_set) &&
         (options->backend == FWHT_BACKEND_GPU ||
          (options->backend == FWHT_BACKEND_AUTO && fwht_has_gpu()))) {
-        fprintf(stderr, "Error: GPU U-shape mode currently requires --discovery-mode stable.\n");
+        fprintf(stderr,
+                "Error: GPU U-shape auxiliary ZC/v2 outputs currently require --discovery-mode stable.\n");
         return -1;
     }
     if (options->discovery_mode == BEANIE_SWEEP_DISCOVERY_STABLE &&
@@ -1239,6 +1273,7 @@ int main(int argc, char** argv) {
     beanie_cipher_ctx_t cipher_ctx;
     fwht_context_t* ctx = NULL;
     beanie_exact_gpu_context_t* gpu_ctx = NULL;
+    beanie_exact_ushape_key_t* ushape_schedules = NULL;
     fwht_config_t config;
     fwht_status_t status;
     uint32_t* input_differences = NULL;
@@ -1295,6 +1330,7 @@ int main(int argc, char** argv) {
     bool use_stable;
     bool use_multi_key_aggregation;
     bool use_gpu_pipeline;
+    bool use_gpu_ushape_window;
     bool use_ranking;
     bool use_auxiliary;
     bool use_ddt_v2;
@@ -1463,6 +1499,7 @@ int main(int argc, char** argv) {
     physical_memory_bytes = beanie_sweep_detect_physical_memory_bytes();
     use_gpu_pipeline = (options.backend == FWHT_BACKEND_GPU) ||
         (options.backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
+    use_gpu_ushape_window = use_gpu_pipeline && options.ushape_mode && !use_stable;
 
     beanie_dl_sweep_print_plan(&options, selector_count, spectrum_bytes,
                                accumulator_bytes, codebook_bytes, auxiliary_bytes);
@@ -1606,12 +1643,21 @@ int main(int argc, char** argv) {
             beanie_dl_sweep_write_aux_header(v2_output, &options, true);
         }
 
-        gpu_ctx = beanie_exact_gpu_context_create(spectrum_length, options.chunk_size,
-                                                   options.top_k, options.gpu_device);
-        if (gpu_ctx == NULL) {
-            fprintf(stderr,
-                    "Error: unable to create the BEANIE GPU context."
-                    " Check CUDA availability and device memory.\n");
+        /* U-shape RMS/single-key ranking goes through the one-shot window top-k, which
+           owns its device context; a second full-domain sweep context would not fit. */
+        if (use_gpu_ushape_window) {
+            ushape_schedules = beanie_dl_sweep_build_ushape_schedules(&options, master_keys, tweak_T2s,
+                                                                      effective_key_count);
+        } else {
+            gpu_ctx = beanie_exact_gpu_context_create(spectrum_length, options.chunk_size,
+                                                       options.top_k, options.gpu_device);
+        }
+        if (use_gpu_ushape_window ? ushape_schedules == NULL : gpu_ctx == NULL) {
+            fputs(use_gpu_ushape_window
+                      ? "Error: unable to initialize the BEANIE U-shape key schedules.\n"
+                      : "Error: unable to create the BEANIE GPU context."
+                        " Check CUDA availability and device memory.\n",
+                  stderr);
             if (zc_output != NULL) fclose(zc_output);
             if (v2_output != NULL) fclose(v2_output);
             if (temporary_zc_csv_output != NULL) remove(temporary_zc_csv_output);
@@ -1634,7 +1680,18 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[input-difference %zu-%zu/%zu]\n",
                     chunk_start + 1u, chunk_start + current_chunk, selector_count);
 
-            if (options.ushape_mode && use_auxiliary) {
+            if (use_gpu_ushape_window) {
+                size_t chunk_index;
+
+                status = FWHT_SUCCESS;
+                for (chunk_index = 0u; chunk_index < current_chunk && status == FWHT_SUCCESS; ++chunk_index) {
+                    status = beanie_exact_gpu_ushape_dl_window_topk(
+                        ushape_schedules, effective_key_count,
+                        input_differences[chunk_start + chunk_index],
+                        BEANIE_EXACT_DISCOVERY_RMS, options.top_k,
+                        gpu_top_entries + chunk_index * options.top_k, options.gpu_device);
+                }
+            } else if (options.ushape_mode && use_auxiliary) {
                 status = beanie_exact_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
                     gpu_ctx, options.total_rounds, options.rounds_r1, options.rounds_r2,
                     master_keys, tweak_T2s, effective_key_count,
@@ -1683,6 +1740,7 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Error: GPU differential-linear sweep failed: %s.\n",
                         fwht_error_string(status));
                 beanie_exact_gpu_context_destroy(gpu_ctx);
+                free(ushape_schedules);
                 if (zc_output != NULL) fclose(zc_output);
                 if (v2_output != NULL) fclose(v2_output);
                 if (temporary_zc_csv_output != NULL) remove(temporary_zc_csv_output);
@@ -1730,6 +1788,7 @@ int main(int argc, char** argv) {
                         strerror(errno));
                 free(temporary_v2_csv_output); free(temporary_zc_csv_output);
                 beanie_exact_gpu_context_destroy(gpu_ctx);
+                free(ushape_schedules);
                 free(gpu_v2_counts); free(gpu_v2_entries); free(v2_entries); free(zero_survivors);
                 free(gpu_top_entries); free(master_keys); free(tweak_T2s); fclose(output);
                 free(input_differences);
@@ -1740,6 +1799,7 @@ int main(int argc, char** argv) {
         }
 
         beanie_exact_gpu_context_destroy(gpu_ctx);
+        free(ushape_schedules);
         free(gpu_v2_counts);
         free(gpu_v2_entries);
         free(v2_entries);

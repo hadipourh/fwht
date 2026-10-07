@@ -292,6 +292,10 @@ state is one byte.
 
 U-shape GPU discovery supports stable ranking and ZC/v2 auxiliary outputs;
 the same corrected schedule is used for CPU/OpenMP and GPU execution.
+`build/beanie_dl_sweep` also ranks U-shape RMS (or single-key) coefficients on
+the GPU: this path streams `U` on the device, so `--codebook` has no effect,
+`--top` is at most 128, the zero output mask is excluded, and the ZC/v2
+auxiliary outputs remain stable-only.
 Consult each command's `--help` for the supported combinations in standalone
 and U-shape modes.
 
