@@ -172,7 +172,7 @@ def _pow2_ticks_positive(x_max, n_ticks=5):
 
 def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
          count_scale="linear", legend=True, reference=True, range_mode="reference",
-         inset=True, x_range=None, y_max=None):
+         inset=True, x_range=None, y_max=None, signed=False):
     meta = _parse_header(csv_path)
     domain_size = _domain_size_from_metadata(meta)
 
@@ -247,6 +247,12 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
     signed_mean     = float(np.mean(data))
     sign_consistency = (signed_mean * signed_mean) / (rms * rms) if rms > 0.0 else 0.0
     negative_share  = float(np.mean(data < 0.0))
+    # The signed view plots the stored correlations themselves, on a linear
+    # axis fitted to the data; every other view plots their absolute values.
+    values = data if signed else abs_data
+    bar = "" if signed else "|"
+    if signed:
+        x_scale, range_mode = "linear", "data"
 
     # ── figure ───────────────────────────────────────────────────────────────
     with matplotlib.rc_context(_RC):
@@ -268,16 +274,16 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
         data_hi = math.log2(pos_data.max())
         ref_log = math.log2(random_base)
         if range_mode == "data" and x_scale == "linear":
-            data_min = float(abs_data.min())
-            data_max = float(abs_data.max())
+            data_min = float(values.min())
+            data_max = float(values.max())
             data_span = max(data_max - data_min, random_base)
             data_padding = 0.05 * data_span
-            x_min = max(0.0, data_min - data_padding)
+            x_min = data_min - data_padding if signed else max(0.0, data_min - data_padding)
             x_max = data_max + data_padding
             # These bounds are not used for the linear axis itself, but keep
             # the common downstream bookkeeping well-defined.
             log2_min = math.log2(max(x_min, np.finfo(np.float64).tiny))
-            log2_max = math.log2(x_max)
+            log2_max = math.log2(max(x_max, np.finfo(np.float64).tiny))
         elif range_mode == "data":
             # Five percent of a bit is enough breathing room for a narrow
             # cluster. Wider distributions need some additional margin, capped
@@ -307,10 +313,12 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
             # An explicit range makes two figures directly comparable, which the
             # automatic modes cannot guarantee because each fits its own data.
             log2_min, log2_max = float(x_range[0]), float(x_range[1])
-        if not (range_mode == "data" and x_scale == "linear") or x_range is not None:
+        if signed and x_range is not None:
+            x_min, x_max = log2_min, log2_max   # limits of c itself, not exponents
+        elif not (range_mode == "data" and x_scale == "linear") or x_range is not None:
             x_min = 2.0 ** log2_min
             x_max = 2.0 ** log2_max
-        n_below = int(np.count_nonzero(abs_data < x_min))
+        n_below = int(np.count_nonzero(values < x_min))
         if x_scale == "log":
             bin_edges = 2.0 ** np.linspace(log2_min, log2_max, bins + 1)
             bin_centers = np.sqrt(bin_edges[:-1] * bin_edges[1:])
@@ -333,23 +341,23 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
         else:
             curve_x = np.linspace(x_min, x_max, curve_points)
             half_width = 0.5 * (x_max - x_min) / bins
-            curve_left = np.maximum(curve_x - half_width, 0.0)
+            curve_left = curve_x - half_width if signed else np.maximum(curve_x - half_width, 0.0)
             curve_right = curve_x + half_width
 
         # Histogram of absolute values — log-spaced bins, count axis
         n, bin_edges_out, _ = ax.hist(
-            abs_data, bins=bin_edges,
+            values, bins=bin_edges,
             color=_C_HIST, edgecolor="white", linewidth=0.4,
             alpha=0.75,
-            label=f"$|c(\\alpha,\\beta,k)|$ per sampled key  ({n_keys} keys)",
+            label=f"${bar}c(\\alpha,\\beta,k){bar}$ per sampled key  ({n_keys} keys)",
             zorder=2,
         )
 
         # Integrate the KDE over each displayed bin. Pointwise density times
         # bin width can substantially overestimate a bin's count when the KDE
         # is narrower than that bin.
-        if kde and _HAVE_SCIPY and len(pos_data) >= 5 and np.ptp(abs_data) > 0.0:
-            kde_obj = gaussian_kde(abs_data, bw_method="scott")
+        if kde and _HAVE_SCIPY and len(pos_data) >= 5 and np.ptp(values) > 0.0:
+            kde_obj = gaussian_kde(values, bw_method="scott")
             kde_counts = np.array([
                 n_keys * kde_obj.integrate_box_1d(float(left), float(right))
                 for left, right in zip(curve_left, curve_right)
@@ -365,7 +373,7 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
         # remains comparable to the histogram's count axis.
         sigma_rand = random_base
         scale = sigma_rand * math.sqrt(2.0)
-        random_counts = n_keys * np.array([
+        random_counts = (0.5 if signed else 1.0) * n_keys * np.array([
             math.erf(float(right) / scale) - math.erf(float(left) / scale)
             for left, right in zip(curve_left, curve_right)
         ])
@@ -383,12 +391,22 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
 
         # Reference lines
         vkw = dict(zorder=6, clip_on=False)
-        ax.axvline(mean_abs,
-                   color=_C_MEAN, linewidth=1.3, linestyle="-",
-                   label=f"Mean $|c|$  ({_log2_label(mean_abs)})", **vkw)
-        ax.axvline(rms,
-                   color=_C_RMS, linewidth=1.3, linestyle="--",
-                   label=f"Observed RMS  ({_log2_label(rms)})", **vkw)
+        if signed:
+            ax.axvline(0.0, color=_C_ZERO, linewidth=0.8, zorder=1)
+            ax.axvline(signed_mean,
+                       color=_C_MEAN, linewidth=1.3, linestyle="-",
+                       label=f"Mean $c$  ({_signed_log2_label(signed_mean)})", **vkw)
+            for i, edge in enumerate(e for e in (rms, -rms) if x_min <= e <= x_max):
+                ax.axvline(edge,
+                           color=_C_RMS, linewidth=1.3, linestyle="--",
+                           label=None if i else f"Observed $\\pm$RMS  ({_log2_label(rms)})", **vkw)
+        else:
+            ax.axvline(mean_abs,
+                       color=_C_MEAN, linewidth=1.3, linestyle="-",
+                       label=f"Mean $|c|$  ({_log2_label(mean_abs)})", **vkw)
+            ax.axvline(rms,
+                       color=_C_RMS, linewidth=1.3, linestyle="--",
+                       label=f"Observed RMS  ({_log2_label(rms)})", **vkw)
 
         # ── axes ─────────────────────────────────────────────────────────────
         if x_scale == "log":
@@ -405,6 +423,19 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
                 tick_lbl = [f"$2^{{{k}}}$" for k in range(k_min, k_max + 1)]
             ax.set_xticks(tick_pos)
             ax.set_xticklabels(tick_lbl, fontsize=9)
+        elif signed:
+            # Signed axis: 0 and the powers of two of either sign that fit
+            # without crowding the zero tick.
+            span = x_max - x_min
+            ticks = [(0.0, "$0$")]
+            k = math.floor(math.log2(max(abs(x_min), abs(x_max))))
+            while 2.0 ** k >= 0.08 * span:
+                ticks += [(sgn * 2.0 ** k, f"${'-' if sgn < 0 else ''}2^{{{k}}}$")
+                          for sgn in (1, -1) if x_min <= sgn * 2.0 ** k <= x_max]
+                k -= 1
+            ticks.sort()
+            ax.set_xticks([v for v, _ in ticks])
+            ax.set_xticklabels([lbl for _, lbl in ticks], fontsize=9)
         else:
             # Linear x-axis: keep the power-of-two labelling used everywhere
             # else in the paper. Powers of two bunch up towards zero on a
@@ -454,6 +485,8 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
             xlabel_sym = (r"$|\hat{c}(\alpha,\beta,k)|$  (log$_2$ scale)"
                          if x_scale == "log" else r"$|\hat{c}(\alpha,\beta,k)|$")
 
+        if signed:
+            xlabel_sym = xlabel_sym.replace("|", "")
         ax.set_xlabel(xlabel_sym, labelpad=5, fontsize=8)
         ax.set_ylabel(f"Key count  (out of {n_keys})", labelpad=5, fontsize=8)
         if count_scale == "log":
@@ -481,12 +514,15 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
         # and the mean and RMS markers stand in the middle, so the box goes to
         # the top right instead.
         inset_x, inset_ha = (0.985, "right") if x_scale == "linear" else (0.015, "left")
+        if signed and signed_mean > 0.5 * (x_min + x_max):
+            inset_x, inset_ha = 0.015, "left"   # keep the box clear of the data
         if inset:
             ax.text(
                 inset_x, 0.965,
                 f"sign-consistent  $\\overline{{c}}^{{\\,2}}/\\mathrm{{rms}}^2$ = "
                 f"{sign_consistency:.3f}\n"
                  f"negative  {negative_share * 100.0:.1f}% of {n_keys} keys"
+                + (f"\nmean $|c|$ = {_log2_label(mean_abs)}" if signed else "")
                 + (f"\n{n_below} key{'s' if n_below != 1 else ''} below the plotted range"
                    if n_below else ""),
                 transform=ax.transAxes, ha=inset_ha, va="top",
@@ -594,6 +630,10 @@ def main():
                         default="linear",
                         help="Scale of the key-count axis (default: linear). "
                              "Use log to make sparse tail bins visible.")
+    parser.add_argument("--signed", action="store_true",
+                        help="Plot the signed correlation on a linear axis instead "
+                             "of its absolute value; --x-range then gives the "
+                             "limits LO:HI of the correlation itself.")
     args = parser.parse_args()
 
     plot(args.csv, out_base=args.out, bins=args.bins, kde=args.kde,
@@ -601,7 +641,7 @@ def main():
          legend=args.legend, range_mode=args.range_mode, inset=args.inset,
          x_range=(tuple(float(v) for v in args.x_range.split(":")) if args.x_range else None),
          y_max=args.y_max,
-         reference=args.reference)
+         reference=args.reference, signed=args.signed)
 
 
 if __name__ == "__main__":
