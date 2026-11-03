@@ -189,7 +189,10 @@ libfwht/
 
 ## Authors
 
-LibFWHT is developed by Hosein Hadipour, Saleh Khalaj Monfared, Jens Alich, and Jan Vorloeper.
+- Hosein Hadipour (maintainer)
+- Saleh Khalaj Monfared
+- Jens Alich
+- Jan Vorloeper
 
 ## Citation
 
