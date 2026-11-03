@@ -187,6 +187,24 @@ libfwht/
 └── tools/       CLI, cipher analysis tools, and maintenance utilities
 ```
 
+## Authors
+
+LibFWHT is developed by Hosein Hadipour, Saleh Khalaj Monfared, Jens Alich, and Jan Vorloeper.
+
+## Citation
+
+If you use LibFWHT in your work, please cite:
+
+```bibtex
+@misc{cryptoeprint:2026/1997,
+      author = {Hosein Hadipour and Saleh Khalaj Monfared and Jens Alich and Jan Vorloeper},
+      title = {{LibFWHT}: From Exact Walsh Spectra to Key Dependence in Differential-Linear Correlations},
+      howpublished = {Cryptology {ePrint} Archive, Paper 2026/1997},
+      year = {2026},
+      url = {https://eprint.iacr.org/2026/1997}
+}
+```
+
 ## License and Support
 
 LibFWHT is distributed under the [GNU GPL v3.0](LICENSE). Report bugs or propose changes through this repository.
