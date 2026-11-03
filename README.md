@@ -6,6 +6,7 @@ Documentation:
 
 - [FWHT algorithm and backend design](docs/wht.md)
 - [C API reference](docs/api.md)
+- [Exact cryptanalysis of small block ciphers](ciphers/README.md)
 
 <p align="center">
   <img src="examples/butterfly.svg" alt="FWHT butterfly diagram" width="200">
@@ -100,7 +101,7 @@ import numpy as np
 import pyfwht as fwht
 
 truth_table = np.array([0, 1, 1, 0, 1, 0, 0, 1], dtype=np.uint8)
-spectrum = fwht.from_bool(truth_table, signed=True)
+spectrum = fwht.fwht_from_bool(truth_table, signed_rep=True)
 ```
 
 The Python package provides NumPy transforms, backend selection, Boolean utilities, and DLPack interoperability. See [python/README.md](python/README.md) for installation variants, CUDA support, and the complete Python API.
@@ -145,7 +146,7 @@ Interpret GPU measurements by scope: end-to-end timings include transfers, while
 
 ### sboxU `7066b825c979`
 
-The vendored sboxU dependency is pinned to upstream revision `7066b825c979ceefa901e7be3b2afcc63f587bcf`. LibFWHT compares its native Boolean `cpp_walsh_transform` with forced `FWHT_BACKEND_CPU`, using the same $0 \mapsto +1$, $1 \mapsto -1$ convention and exact spectrum checks.
+The comparison uses upstream sboxU at revision `7066b825c979ceefa901e7be3b2afcc63f587bcf`, checked out in `otherlibs/sboxU`. LibFWHT compares its native Boolean `cpp_walsh_transform` with forced `FWHT_BACKEND_CPU`, using the same $0 \mapsto +1$, $1 \mapsto -1$ convention and exact spectrum checks.
 
 The macOS scalar run uses 20 balanced paired samples per size, with 10 measurements in each library order and a 250 ms minimum sample target. It covers $2^{10}$ through $2^{29}$; the full data are in [bench/m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv](bench/m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv).
 
@@ -181,7 +182,9 @@ libfwht/
 ├── bench/       Benchmark harnesses, artifacts, and logs
 ├── python/      Python bindings and package documentation
 ├── docs/        API and transform documentation
-└── tools/       CLI and maintenance utilities
+├── ciphers/     Small block ciphers for exact cryptanalysis
+├── licenses/    Third-party license notices
+└── tools/       CLI, cipher analysis tools, and maintenance utilities
 ```
 
 ## License and Support
