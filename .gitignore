@@ -15,13 +15,6 @@ lib/
 *~
 .DS_Store
 
-# Internal CUDA optimization working notes (not publication documentation)
-docs/cuda_architecture_deep_dive.md
-docs/cuda_optimization_report.md
-docs/cuda_optimization_readme.md
-docs/keeloq_low_data_analysis.md
-docs/sweep_details.md
-
 # Python - covered by python/.gitignore
 python/build/
 python/dist/
@@ -37,16 +30,10 @@ examples/example_basic
 examples/example_boolean_packed
 bench/compare_fftw_fwht
 
-# Optional third-party clones and some temporary files
-otherlabs/
-references/
-python/RELEASE.md
-python/examples/benchmark_pyfwht_vs_daolib.txt
-todos.txt
+# Temporary benchmark files
 bench/tmp/
-draft/
 
-# LaTeX build artifacts (draft/ and root)
+# LaTeX build artifacts
 *.aux
 *.log
 *.out
@@ -83,15 +70,8 @@ ciphers/**/*.txt
 *.nsys-rep
 *.qdrep
 
-todosweeps.md
-
-# Local mix-basis research code, kept out of the published repository
-ciphers/simon/mixbasis/
-ciphers/beanie/mixbasis/
-ciphers/katan/mixbasis/
-ciphers/simon/dlsearch/
-
-# Personal sweep to-do notes, not part of the published library
-todosweep.md
-todosweepsv1.md
-todosweepsv2.md
+# Generated copies: python/tools/vendor_libfwht_sources.py recreates the
+# vendored C sources before packaging, and `make tune-backend` writes the
+# machine-specific backend thresholds.
+python/pyfwht/_libfwht/
+meta/backend_threshold.json

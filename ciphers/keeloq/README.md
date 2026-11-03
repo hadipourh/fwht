@@ -41,11 +41,11 @@ builds use the native KeeLoq cube backend for `--backend gpu`.
 
 ## Low-data structural analysis
 
-The strict sub-`2^16` structural and cube campaign entry points are
-`make test-keeloq-low-data` and
-`run_scripts/run_keeloq_low_data_v1.sh`.
+The strict sub-`2^16` structural and cube analysis is implemented by
+`tools/keeloq_low_data_slide.c` (`make keeloq-low-data-slide`) and checked by
+`make test-keeloq-low-data`.
 
 The full-domain FP64 spectrum is 32 GiB. Stable ranking plus zero-correlation
 and Walsh-v2 tracking uses about 72.5 GiB with `--chunk-size 1`, so one attack
 job is assigned wholly to one H100. Independent KeeLoq and other-cipher jobs
-can run concurrently through `run_scripts/run_sweep_run_v1.sh --gpus 0,1`.
+can run concurrently on separate GPUs, selected with `CUDA_VISIBLE_DEVICES`.
