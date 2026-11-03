@@ -5,32 +5,38 @@ This folder has the exact Speck32 code for libfwht.
 Files:
 
 - `speck32_exact.h`: public API
-- `speck32_exact.c`: exact linear and differential-linear core
+- `speck32_exact.c`: exact linear, differential-linear, boomerang-linear, and cube parity core
+- `speck32_gpu.cu`: CUDA one-mask, sweep, boomerang-linear, and cube/integral backends
 - `test_speck32_exact.c`: self-test
 - `speck32_linear_sweep.py`: Python driver for sweeping fixed input and output masks
 - `speck32_dl_sweep.py`: Python driver for sweeping fixed input differences
 
 ## Build
 
-From `code/libfwht`:
+From the repository root:
 
 ```bash
 make test-speck32 NO_CUDA=1
 make speck32-linear NO_CUDA=1
 make speck32-dl NO_CUDA=1
 make speck32-boomerang-linear-sweep NO_CUDA=1
+make speck32-integral NO_CUDA=1
 ```
 
-For CUDA-enabled builds:
+When `nvcc` is installed and usable, libfwht enables CUDA automatically. Build
+without `NO_CUDA=1`:
 
 ```bash
-make speck32-linear USE_CUDA=1
-make speck32-dl USE_CUDA=1
-make speck32-boomerang-linear-sweep USE_CUDA=1
+make speck32-linear
+make speck32-dl
+make speck32-boomerang-linear-sweep
+make speck32-integral
 ```
 
 The `speck32-linear` target also builds `build/speck32_linear_sweep`, and `speck32-dl`
-also builds `build/speck32_dl_sweep`.
+also builds `build/speck32_dl_sweep`. `speck32-integral` builds
+`build/speck32_integral` from `tools/speck32_integral.c`; it uses the same
+cube/integral interface as `build/simon32_integral`.
 
 ## Boomerang-Linear Discovery
 
@@ -46,6 +52,7 @@ $$
 The requested ten-round stable experiment is reproducible with:
 
 ```bash
+mkdir -p ciphers/speck/results
 ./build/speck32_boomerang_linear_sweep \
   --rounds 10 \
   --num-keys 5 \
@@ -241,9 +248,8 @@ one byte.
 
 ## GPU Backend Notes
 
-- The Speck GPU tools currently run on CUDA device 0 (fixed).
-- The `--gpu-device` option was removed from `build/speck32_dl`, `build/speck32_dl_sweep`, and `build/speck32_linear_sweep`.
-- If you need a different physical GPU, use process-level isolation such as `CUDA_VISIBLE_DEVICES`.
+- `build/speck32_dl`, `build/speck32_dl_sweep`, `build/speck32_linear_sweep`, and `build/speck32_boomerang_linear_sweep` accept `--gpu-device N` (default 0).
+- `build/speck32_linear` has no `--gpu-device` option; use `CUDA_VISIBLE_DEVICES` to choose its GPU.
 - The exact DL GPU sweep path builds derivative histograms as pair counts in `uint32`, then expands to `double` before FWHT. This keeps the result exact while reducing histogram atomic bandwidth.
 - `--dl-histogram-mode auto` selects a direct `double` histogram when the pair-count buffer would not fit in available HBM. Use `pair` to force the bandwidth-optimized path or `direct` to force the memory-saving path. Direct mode does not currently support pre-FWHT DDT artifacts.
 - `--ddt-v2-csv-output` and `--ddt-zero-csv-output` are supported on the DL GPU sweep. The device updates DDT zero-survivor and `$v_2$` metadata from those pair counts before FWHT, reduces finalists on-device, and transfers only bounded candidates plus per-selector zero counts.

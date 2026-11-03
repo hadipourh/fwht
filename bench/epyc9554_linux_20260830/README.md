@@ -7,8 +7,10 @@
 > generation, not as the cited data. The 8-worker OpenMP sweep here is
 > unaffected.
 
-FFHT comparisons measured on the GPU server's host processor. Backend is the
-single-thread CPU path; this folder holds no GPU data.
+Measurements on the GPU server's host processor: single-thread FFHT
+comparisons, an 8-worker CPU versus OpenMP sweep, and a batched sboxU
+comparison. The sboxU run also records LibFWHT's kernel time on the server's
+NVIDIA H200.
 
 | item | value |
 |---|---|
@@ -16,13 +18,17 @@ single-thread CPU path; this folder holds no GPU data.
 | CPU | 2 x AMD EPYC 9554 64-Core (x86_64), 128 cores, 1 thread per core |
 | CPU family | 25, model 17 |
 | LibFWHT path | CPU backend, AVX2 vector path active |
-| compiler | `cc -O3 -std=c11 -march=native`, single-threaded |
+| compiler (FFHT runs) | `cc -O3 -std=c11 -march=native`, single-threaded |
 | date | 2026-08-30 |
 
-This is the same host recorded in `../h200_epyc9554_20260829/`, measured here for
-its processor rather than its graphics processor.
+This is the same host recorded in `../h200_epyc9554_20260829/`, measured here
+mainly for its processor rather than its graphics processor.
 
 ## Files
+
+`fwht_cpu_openmp_epyc9554_8workers.csv` — paired CPU versus OpenMP sweep,
+\(2^{10}\) to \(2^{30}\), 21 rows, 20 balanced paired samples per size, 8 OpenMP
+workers. Every size passed its check. The table is in `../benchmarks.md`.
 
 `sboxu_host_parallel.csv` and `sboxu_gpu_kernel.csv` — batched Boolean
 Walsh-spectrum sweep against upstream sboxU, \(2^{10}\) to \(2^{27}\), 18 rows
@@ -58,3 +64,7 @@ mkdir -p bench/epyc9554_linux_20260830
 ./bench/compare_ffht_fwht      --csv bench/epyc9554_linux_20260830/ffht_int32_vs_libfwht.csv
 ./bench/compare_ffht_fwht_fp64 --csv bench/epyc9554_linux_20260830/ffht_fp64_vs_libfwht.csv
 ```
+
+The FFHT commands need an upstream FFHT checkout in `otherlibs/FFHT`, which is
+not part of this repository. The OpenMP and sboxU commands are in
+`../benchmarks.md`.

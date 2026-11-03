@@ -25,7 +25,7 @@ When working with Boolean truth tables we map `0 → +1` and `1 → −1` before
 
 ## 2. Matrix View and a Tiny Example
 
-The order-1 Hadamard matrix is:
+The order-2 Hadamard matrix is:
 
 ```
 H2 = [[ 1,  1],
@@ -112,7 +112,7 @@ Creating CUDA buffers and streams inside every API call adds overhead. libfwht e
 
 ## 7. Tensor Core Path
 
-The FP16 device API accepts IEEE-754 binary16 buffers. For CUDA devices with compute capability 7.0 or later and supported sizes ($256$ through $32768$), it attempts the optimized FP16 path; otherwise it falls back to conversion through the FP32 CUDA transform. There is no public bfloat16 path.
+The FP16 device API accepts IEEE-754 binary16 buffers. For CUDA devices with compute capability 8.0 through 9.x and supported sizes ($256$ through $32768$), it attempts the optimized FP16 path; otherwise it falls back to conversion through the FP32 CUDA transform. There is no public bfloat16 path.
 
 - **Precision:** FP16 values have limited range and precision. Use `int32_t` or `double` when exact coefficients are required.
 - **Fallback:** Unsupported architectures, sizes, or optimized-kernel failures use the FP16-to-FP32 conversion path instead of failing solely because the optimized path is unavailable.

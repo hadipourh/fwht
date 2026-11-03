@@ -9,6 +9,8 @@ Core files:
 - `simon32_gpu.cu`: CUDA one-mask and cube/integral backends
 - `simon32_gpu_sweep.cu`: native CUDA linear, differential-linear, and boomerang-linear sweeps
 - `test_simon32_exact.c`: self-test
+- `simon32_linear_sweep.py`: sweep fixed input and output masks
+- `simon32_dl_sweep.py`: sweep fixed input differences
 
 Tools and focused tests are in the repository-level `tools/` and `tests/`
 directories:
@@ -18,8 +20,6 @@ directories:
   `tools/simon32_boomerang_linear_sweep.c`: shared-process sweeps
 - `tools/simon32_integral.c`: cube/integral parity discovery
 - `tests/test_simon32_integral.c`: constant-sum and divisibility reducer self-test
-- `simon32_linear_sweep.py`: sweep fixed input and output masks
-- `simon32_dl_sweep.py`: sweep fixed input differences
 
 ## Cipher
 
@@ -184,10 +184,11 @@ The differential-linear sweep accepts the same `--discovery-mode lower-tail`
 and `--tail-fraction` options. Its device reducer continues to exclude the
 trivial zero output mask.
 
-For a single exact differential-linear selector, use
-`--input-difference <hex32>` instead of `--selector-weight`. The pinned selector
-uses the same CPU/OpenMP and device-resident GPU paths as the sweep. It cannot be
-combined with `--selector-weight`.
+For a single exact differential-linear selector, pass a `--selectors-file` that
+contains one input difference instead of `--selector-weight`. That selector
+uses the same CPU/OpenMP and device-resident GPU paths as the sweep. The two
+options cannot be combined. The one-mask tool
+`build/simon32_dl --input-difference <hex32>` also evaluates one input difference.
 
 ## Discovery-Selected Distribution Figures
 
@@ -199,17 +200,18 @@ filename, and lower-tail $q/m$ provenance when applicable. The plotted key
 distribution is always the new sample; the discovery objective only chooses the
 pinned pair.
 
-For example, create a 10,000-key figure from the r12 stable linear sweep:
+For example, create a 10,000-key figure from the 11-round stable linear sweep
+above:
 
 ```bash
 python3 ciphers/simon/simon32_pinned_distribution.py \
-  --sweep-csv ciphers/simon/results/stable/simon32_linear_r12_k20_gpu_stable_fixed_input_masks_hw1-2.csv \
+  --sweep-csv build/simon32_runs/linear_r11_stable_k6_gpu.csv \
   --selection-mode stable \
   --num-keys 10000 \
   --seed 0x20260817 \
   --gpu-device 0 \
-  --csv-out build/simon32_runs/linear_r12_stable_distribution_k10000.csv \
-  --figure-out build/simon32_runs/linear_r12_stable_distribution_k10000
+  --csv-out build/simon32_runs/linear_r11_stable_distribution_k10000.csv \
+  --figure-out build/simon32_runs/linear_r11_stable_distribution_k10000
 ```
 
 For a lower-tail sweep CSV, pass `--selection-mode lower-tail`; the figure
@@ -487,8 +489,8 @@ are independent consumers; request only the result required for the experiment.
 - `build/simon32_dl`, `build/simon32_linear_sweep`,
   `build/simon32_dl_sweep`, and `build/simon32_integral` accept
   `--backend auto|cpu|openmp|gpu`.
-- The linear and DL tools use CUDA device 0. Set `CUDA_VISIBLE_DEVICES` before
-  launch to select a different physical GPU.
+- The linear, DL, and boomerang-linear tools accept `--gpu-device N` (default 0).
+  Setting `CUDA_VISIBLE_DEVICES` before launch also selects a physical GPU.
 - Integral parity and count divisibility use `--gpu-device N` for their direct
   CUDA kernels.
 - Pinned-pair queries do not allocate a codebook or invoke the FWHT.

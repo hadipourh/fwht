@@ -1,6 +1,3 @@
-instead ranks mean absolute correlation or coefficient minus its sample
-them with `--v2-csv-output`. A zero count is displayed as `v2=infinity`.
-device before copying their result to the host. The selector sweeps use those
 # RC5-16 Exact Full-Block Analysis
 
 This module implements RC5-16/r/b: two 16-bit words per block, for a 32-bit
@@ -83,7 +80,7 @@ the selected round window and allocation plan without running it.
 ## Build And Test
 
 ```sh
-make test-rc532 test-rc532-sweep-csv test-rc532-dl-pinned test-rc532-integral NO_CUDA=1
+make test-rc532 test-rc532-sweep-csv test-rc532-dl-pinned test-rc532-linear-pinned test-rc532-integral NO_CUDA=1
 make rc532-linear rc532-dl rc532-integral NO_CUDA=1
 ```
 
@@ -106,9 +103,11 @@ enable `--backend gpu`.
   --backend openmp --dry-run
 ```
 
-`rc532_linear` accepts exactly one of `--input-mask` and `--output-mask`. A
-fixed input mask computes all 32-bit output-mask correlations, while a fixed
-output mask computes all 32-bit input-mask correlations. `rc532_dl` computes
+`rc532_linear` accepts `--input-mask`, `--output-mask`, or both. A fixed input
+mask computes all 32-bit output-mask correlations, while a fixed output mask
+computes all 32-bit input-mask correlations. With both masks, it evaluates that
+pinned pair directly, without a spectrum or an FWHT, and supports
+`--num-keys`/`--seed` sampling and `--csv-out`. `rc532_dl` computes
 all 32-bit output-mask coefficients for its whole-block input difference.
 
 For a known DL pair, combine `--input-difference` and `--output-mask`. This

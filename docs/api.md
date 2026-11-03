@@ -194,10 +194,10 @@ import numpy as np
 import pyfwht as fwht
 
 truth = np.array([0, 1, 1, 0, 1, 0, 0, 1], dtype=np.uint8)
-spectrum = fwht.from_bool(truth, signed=True)
+spectrum = fwht.fwht_from_bool(truth, signed_rep=True)
 
 vec = np.random.randint(-50, 50, size=1024, dtype=np.int32)
-fwht.transform(vec, backend="auto")  # in-place
+fwht.fwht_i32_backend(vec, fwht.Backend.AUTO)  # in-place
 ```
 
 Highlights:
@@ -221,7 +221,7 @@ Install locally with `pip install -e python/` or build a wheel via `python -m bu
 
 ### Customizing backend thresholds
 
-`fwht_recommend_backend()` and `fwht_recommend_batch_backend()` read `meta/backend_threshold.json` when it exists. `make tune-backend` benchmarks CPU versus OpenMP and writes the selected OpenMP threshold to that file; it preserves the default GPU threshold rather than tuning GPU selection. Without a readable configuration file, the defaults are CPU-to-OpenMP at $2^{13}$ and CPU-to-GPU at $2^{20}$.
+`fwht_recommend_backend()` and `fwht_recommend_batch_backend()` read `meta/backend_threshold.json` when it exists. The path is relative to the current working directory of the process. `make tune-backend` benchmarks CPU versus OpenMP and writes the selected OpenMP threshold to that file; it preserves the default GPU threshold rather than tuning GPU selection. Without a readable configuration file, the defaults are CPU-to-OpenMP at $2^{13}$ and CPU-to-GPU at $2^{20}$.
 
 ---
 

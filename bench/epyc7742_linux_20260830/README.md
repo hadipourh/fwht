@@ -13,10 +13,18 @@ reports.
 | LibFWHT | 2.0.1 |
 | date | 2026-08-30 |
 
-## File
+## Files
 
 `fwht_cpu_openmp_epyc7742.csv` — paired sweep, \(2^{10}\) to \(2^{30}\), 21
 rows, 20 balanced paired samples per size. Every size passed its check.
+
+`ffht_int32_vs_libfwht.csv` — LibFWHT `int32_t` against FFHT `float`,
+single-threaded, 18 rows, \(2^{8}\) to \(2^{25}\), 30 iterations per size. Not
+datatype-matched.
+
+`ffht_fp64_vs_libfwht.csv` — LibFWHT `double` against FFHT `double`, same sizes
+and iteration count. This is the datatype-matched comparison. Both FFHT tables
+are in `../benchmarks.md`.
 
 ## Result
 
@@ -37,3 +45,22 @@ table. That table currently names an **AMD EPYC 9254**, a machine for which no
 data exists anywhere in this repository; the hosts actually measured are this
 7742, an EPYC 9554, an EPYC 9534, and an Apple M4. Using this run means naming
 the 7742 in the paper.
+
+## Reproduce
+
+```bash
+export OMP_PLACES=threads OMP_PROC_BIND=spread
+make NO_CUDA=1 thread-bench
+./build/compare_fwht_cpu_openmp \
+  --threads "$(nproc)" --min-exp 10 --max-exp 30 \
+  --samples 20 --min-sample-ms 100 \
+  --check-max-exp 20 --check-trials 2 \
+  --csv bench/epyc7742_linux_20260830/fwht_cpu_openmp_epyc7742.csv
+
+make -B -C bench ffht
+./bench/compare_ffht_fwht      --csv bench/epyc7742_linux_20260830/ffht_int32_vs_libfwht.csv
+./bench/compare_ffht_fwht_fp64 --csv bench/epyc7742_linux_20260830/ffht_fp64_vs_libfwht.csv
+```
+
+The FFHT commands need an upstream FFHT checkout in `otherlibs/FFHT`, which is
+not part of this repository.

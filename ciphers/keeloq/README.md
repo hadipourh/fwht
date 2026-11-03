@@ -48,4 +48,5 @@ The strict sub-`2^16` structural and cube analysis is implemented by
 The full-domain FP64 spectrum is 32 GiB. Stable ranking plus zero-correlation
 and Walsh-v2 tracking uses about 72.5 GiB with `--chunk-size 1`, so one attack
 job is assigned wholly to one H100. Independent KeeLoq and other-cipher jobs
-can run concurrently on separate GPUs, selected with `CUDA_VISIBLE_DEVICES`.
+can run concurrently on separate GPUs, selected with `--gpu-device` or
+`CUDA_VISIBLE_DEVICES`.

@@ -7,11 +7,11 @@ and the ChiLow-40 variant are outside this exact adapter.
 
 The $2^{32}$ domain requires a 32 GiB `double` spectrum. Multi-key RMS uses a
 second 32 GiB accumulator. ChiLow-40 would need an 8 TiB spectrum, so it is
-not an exact-FWHT target; use the maintained blackbox tools for that variant.
+not an exact-FWHT target. ChiLow-40 is not supported by these tools.
 
 ## Build
 
-From `code/libfwht`:
+From the repository root:
 
 ```bash
 make test-chilow32 NO_CUDA=1
@@ -19,7 +19,8 @@ make test-chilow32-sweep-csv NO_CUDA=1
 make chilow32-linear chilow32-dl chilow32-integral NO_CUDA=1
 ```
 
-Build with `USE_CUDA=1` to enable the `gpu` libfwht transform backend. The
+When `nvcc` is installed and usable, libfwht enables CUDA and the `gpu`
+transform backend automatically; pass `NO_CUDA=1` for a CPU-only build. The
 linear and differential-linear tools accept `--backend auto|cpu|openmp|gpu`
 and `--gpu-device N`. The linear and differential-linear build targets also
 produce `build/chilow32_linear_sweep` and `build/chilow32_dl_sweep`.
@@ -34,9 +35,9 @@ Single-triple analyses require all three values:
 
 In `--num-keys N` mode, each sample derives a new 128-bit key and a new 64-bit
 tweak from the seed. The same deterministic set of $N$ triples is used within
-one command, and `--seed` makes the experiment reproducible. Add `--zero-tweak`
-to sample only new 128-bit keys while fixing every tweak to zero; this mode
-consumes two SplitMix64 values per configuration.
+one command, and `--seed` makes the experiment reproducible. `chilow32_integral`
+also accepts `--zero-tweak`, which samples only new 128-bit keys and fixes every
+tweak to zero; this mode consumes two SplitMix64 values per configuration.
 
 Pinned multi-configuration linear and differential-linear runs accept
 `--csv-out PATH`. Their rows retain `key_high_hex`, `key_low_hex`, and
@@ -152,8 +153,7 @@ The integral runner XORs all decryption outputs over a selected input cube:
 ./build/chilow32_integral \
   --rounds 4 \
   --num-keys 16 --seed 0x1234 \
-  --cube-mask 0x0000ffff \
-  --verbose
+  --cube-mask 0x0000ffff
 ```
 
 The integral command also accepts `--v2-csv-output`, `--zero-csv-output`, and

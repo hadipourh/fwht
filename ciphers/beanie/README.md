@@ -108,7 +108,7 @@ Ciphertext: ca02d424
 
 ## Build
 
-From `code/libfwht`:
+From the repository root:
 
 ```bash
 make test-beanie NO_CUDA=1
@@ -313,10 +313,10 @@ than the post-FWHT coefficient spectrum: `--ddt-v2-csv-output` ranks the top
 `--ddt-top` nonzero histogram cells (default 256) by minimum 2-adic valuation
 across tested keys, and `--ddt-zero-csv-output` records up to `--ddt-top`
 cells that are exactly zero for every tested key, plus the true, uncapped
-total. Both exclude the structurally trivial output difference 0. Like
-`--discovery-mode stable` and the ZC/v2 CSVs, these DDT outputs run on
-`--backend cpu` or `--backend openmp` only, since the GPU sweep pipeline never
-retains the pre-FWHT histogram on host; `--ddt-v2-csv-output` shares the
+total. Both exclude the structurally trivial output difference 0. Unlike
+`--discovery-mode stable` and the ZC/v2 CSVs, which also run on the GPU, these
+DDT outputs require `--backend cpu` or `--backend openmp`, since the GPU sweep
+pipeline never retains the pre-FWHT histogram on host; `--ddt-v2-csv-output` shares the
 255-tested-key limit with `--v2-csv-output` for the same `uint8_t`
 counter-overflow reason. At least one of `--csv-output`, `--zc-csv-output`,
 `--v2-csv-output`, `--ddt-v2-csv-output`, or `--ddt-zero-csv-output` must be

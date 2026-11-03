@@ -2,6 +2,8 @@
 
 This document records reproducible benchmark runs, including system configuration, command output, and a short description of each experiment.
 
+The FFHT, sboxU, and Hadamard.jl comparisons expect upstream checkouts of [FFHT](https://github.com/FALCONN-LIB/FFHT), [sboxU](https://github.com/lpp-crypto/sboxU), and [Hadamard.jl](https://github.com/JuliaMath/Hadamard.jl) in `otherlibs/FFHT`, `otherlibs/sboxU`, and `otherlibs/Hadamard.jl`. That folder is not part of this repository, so clone them there first. FFTW is found through `pkg-config`.
+
 ## 2026-07-17 — LibFWHT CPU vs OpenMP (Apple M4)
 
 > **This is the sweep the paper cites.** A second Apple M4 sweep on 2026-08-30
@@ -313,9 +315,12 @@ every column gives about 26 GB/s, which is pageable PCIe bandwidth rather than a
 property of the transform.
 
 Every verification line reported exact agreement with the CPU `int32_t`
-reference, fp16 included, because the inputs are Boolean and the transform of a
-Boolean vector stays inside the fp16-exact range for n up to 32768. This does
-not generalise to the larger coefficients of a full-codebook sweep.
+reference, fp16 included. This is weaker evidence than it looks. fp16 has an
+11-bit significand, so exactness is guaranteed only for n <= 4096. The larger
+sizes pass because the test uses random Boolean inputs, whose coefficients sit
+near sqrt(n), far inside the exactly representable range. A large coefficient
+that is not a multiple of the local spacing (16, at n = 32768) would round, and
+nothing would report it.
 
 **Artifact:** `h200_epyc9554_20260831/`, console transcript with a README. This
 is a correctness test that also prints timings, not a benchmark harness, so it
@@ -640,7 +645,7 @@ rows a statement about thread overhead rather than transform speed.
 
 ## 2026-07-17 — LibFWHT vs sboxU, single-threaded Boolean spectrum (Apple M4)
 
-The vendored checkout is upstream `main` at `7066b825c979ceefa901e7be3b2afcc63f587bcf`. The fair comparison is `cpp_walsh_transform` on one Boolean `cpp_S_box` versus LibFWHT's `FWHT_BACKEND_CPU` path with the same $0 \mapsto +1$, $1 \mapsto -1$ convention. `bench/compare_sboxu_fwht.cpp` verifies exact spectrum equality before timing, records the sboxU commit in the CSV, and intentionally rejects thread counts other than one because upstream's parallel API aggregates a different vectorial S-box workload.
+The comparison uses an upstream sboxU checkout of `main` at `7066b825c979ceefa901e7be3b2afcc63f587bcf` in `otherlibs/sboxU`, which is not part of this repository. The fair comparison is `cpp_walsh_transform` on one Boolean `cpp_S_box` versus LibFWHT's `FWHT_BACKEND_CPU` path with the same $0 \mapsto +1$, $1 \mapsto -1$ convention. `bench/compare_sboxu_fwht.cpp` verifies exact spectrum equality before timing, records the sboxU commit in the CSV, and intentionally rejects thread counts other than one because upstream's parallel API aggregates a different vectorial S-box workload.
 
 **System configuration (scalar run):**
 - macOS, Apple M4 (arm64), 10 cores; the same laptop as the 2026-07-17 CPU versus OpenMP run.
@@ -696,7 +701,7 @@ The GPU column is not a speedup against sboxU.
 **Re-run on 2026-08-30.** The original batched run recorded neither its host
 nor its GPU, so its numbers could not be tied to specific hardware. This one was
 measured on `h200gpu001`, and its GPU rows carry the device identity in every
-row of the artifact: NVIDIA H200, compute capability 9.0, CUDA driver 13.0,
+row of the artifact: NVIDIA H200, compute capability 9.0, CUDA driver 13.2,
 runtime 12.6.
 
 > **sboxU revision confirmed by content, not by metadata.** Both artifacts
@@ -763,7 +768,7 @@ The device-resident kernel column is a different measurement and must not be rea
 as a speedup over sboxU, which has no GPU backend at all. For scale, at
 $2^{27}$ the LibFWHT host path takes 588.7 ms per transform against 2.0 ms for
 the kernel alone, a factor of 295, but that figure excludes the transfers that
-\autoref{} the GPU characterizations above measure separately.
+the GPU characterizations above measure separately.
 
 
 ## 2026-08-30 — libfwht AVX2 vs FFHT (single-threaded x86_64 CPU, EPYC 7742)

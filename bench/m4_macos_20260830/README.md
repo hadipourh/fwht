@@ -1,6 +1,7 @@
 # Cross-library benchmark environment: Apple M4
 
-Python-level comparisons against other Walsh-Hadamard implementations, measured
+Comparisons against other Walsh-Hadamard implementations, from Python (SymPy,
+Hadamard.jl) and from C (FFTW), plus a second CPU versus OpenMP sweep, measured
 on the development laptop. Backend is the host CPU path; this folder holds no
 GPU data.
 
@@ -20,6 +21,14 @@ to \(2^{19}\), 14 rows, all `PASS` with exact agreement. pyfwht is 579x to
 `pyfwht_vs_hadamardjl.csv` — pyfwht's AUTO backend against Julia's Hadamard.jl,
 \(2^{6}\) to \(2^{30}\), 25 rows, 5 repetitions each, Julia given 10 threads,
 all `PASS` with max abs diff 0.
+
+`fwht_cpu_openmp_m4.csv` — paired CPU versus OpenMP sweep, \(2^{10}\) to
+\(2^{30}\), 21 rows, 20 balanced paired samples per size, 10 OpenMP workers.
+Every size passed its check. Same tool and settings as
+`../m4_macos_20260717/`, so it is a second sample of that sweep; the table is in
+`../benchmarks.md`.
+
+The FFTW files are described with their results below.
 
 ## Result that changed
 
@@ -61,4 +70,19 @@ python bench/compare_sympy_fwht.py \
 python bench/compare_pyfwht_vs_hadamardjl.py \
   --min-power 6 --max-power 30 --repeat 5 --julia-threads 10 \
   --csv bench/m4_macos_20260830/pyfwht_vs_hadamardjl.csv
+
+make thread-bench
+./build/compare_fwht_cpu_openmp \
+  --threads 10 --min-exp 10 --max-exp 30 \
+  --samples 20 --min-sample-ms 100 \
+  --check-max-exp 20 --check-trials 2 \
+  --csv bench/m4_macos_20260830/fwht_cpu_openmp_m4.csv
+
+make -C bench fftw
+./bench/compare_fftw_fwht --csv bench/m4_macos_20260830/fftw_vs_libfwht.csv
 ```
+
+The Hadamard.jl command needs an upstream Hadamard.jl checkout, by default in
+`otherlibs/Hadamard.jl`, which is not part of this repository. Pass
+`--julia-project <path>` to use another location. The FFTW command needs FFTW
+installed where `pkg-config` can find it.

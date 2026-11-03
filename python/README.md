@@ -11,13 +11,12 @@ Python bindings for the high-performance libfwht library, providing Fast Walsh-H
 - **Multi-precision GPU**: fp64 (cryptographic), fp32 (balanced), fp16 (maximum speed on supported Tensor Core GPUs; measured gains are workload-dependent)
 - **All data types**: Support for `int8`, `int32`, and `float64` with overflow protection
 - **Boolean function analysis**: Convenience functions for cryptographic applications
-- **Bit-packed Boolean WHT**: Compute WHT directly from `uint64`-packed truth tables via `fwht.boolean_packed()` (set `backend=fwht.Backend.GPU` to expand on the device for n ≤ 65536)
-- **GPU-resident Boolean contexts**: repeated `fwht.boolean_packed(..., backend=fwht.Backend.GPU)` calls automatically reuse the CUDA buffers via `fwht_gpu_boolean_context_*`, eliminating per-call allocations on S-box workloads
+- **Bit-packed Boolean WHT**: Compute WHT directly from `uint64`-packed truth tables via `fwht.fwht_boolean_packed()` (use `fwht.fwht_boolean_packed_backend(..., fwht.Backend.GPU)` to expand on the device for n ≤ 65536)
+- **GPU-resident Boolean contexts**: repeated `fwht.fwht_boolean_packed_backend(..., fwht.Backend.GPU)` calls automatically reuse the CUDA buffers via `fwht_gpu_boolean_context_*`, eliminating per-call allocations on S-box workloads
 - **High performance**: 
-  - GPU fp16: Benchmarked up to **1115 GOps/s** on RTX 4090 with PyTorch DLPack (zero-copy)
-  - GPU fp32: Benchmarked up to **625 GOps/s** in the same test environment
+  - GPU fp16 and fp32 on GPU-resident PyTorch tensors through DLPack (zero-copy); measured GOps/s for each GPU are recorded in [`bench/benchmarks.md`](../bench/benchmarks.md)
   - Tensor Core kernels: n=256, 512, 1024, 2048, 4096, 8192, 16384, **32768** (Meta-inspired implementation)
-  - DLPack support: benchmarked up to 81× faster than the NumPy copy-based path for fp16 batch operations
+  - DLPack support: avoids the host-to-device and device-to-host copies of the NumPy path
   - Recursive cache-efficient algorithm (512-element L1-optimized base case)
   - Task-based OpenMP parallelism (2-3× speedup on 4-8 cores)
   - Software prefetching and cache-aligned memory allocation
@@ -30,7 +29,7 @@ Python bindings for the high-performance libfwht library, providing Fast Walsh-H
 
 - Python 3.8+
 - NumPy >= 1.20.0
-- C99 compiler (gcc, clang, msvc)
+- C++17 compiler (gcc or clang)
 - Optional: OpenMP-capable compiler for multi-threading
 - Optional: CUDA toolkit (nvcc) for GPU support
 
@@ -58,7 +57,7 @@ pip install -e .  # Auto-detects CUDA if nvcc is available
 pip install -e ".[gpu]"  # Installs torch for DLPack GPU support
 
 # Force CUDA on/off
-USE_CUDA=1 pip install -e .  # Force enable (fails if nvcc not found)
+USE_CUDA=1 pip install -e .  # Request CUDA (falls back to CPU-only if nvcc is not found)
 USE_CUDA=0 pip install -e .  # Force disable
 ```
 
@@ -74,33 +73,26 @@ import pyfwht as fwht
 data = np.array([1, -1, -1, 1, -1, 1, 1, -1], dtype=np.int32)
 
 # In-place transform
-fwht.transform(data)
+fwht.fwht_i32(data)
 print(data)  # Transformed coefficients
 ```
 
 ### Backend tuning (optional)
 
-`pyfwht` inherits the libfwht dispatcher thresholds. Run `make tune-backend` in the repository root to benchmark CPU vs OpenMP on your host and produce `meta/backend_threshold.json`; when the file exists, `Backend.AUTO` automatically uses the calibrated crossover sizes (otherwise it falls back to the default 2^13 / 2^20 heuristic).
+`pyfwht` inherits the libfwht dispatcher thresholds. Run `make tune-backend` in the repository root to benchmark CPU vs OpenMP on your host and produce `meta/backend_threshold.json`. Only the OpenMP threshold is calibrated; the GPU threshold keeps its default. The library looks for this file relative to the current working directory, so `Backend.AUTO` uses it only when Python runs from the repository root. Without the file, it falls back to the default 2^13 / 2^20 heuristic.
 
 ### Boolean Function Analysis
 
 ```python
-## Performance & Precision Reference
-
-Detailed benchmark tables, GPU multi-precision comparisons, and FP16 precision guidelines live in the top-level `README.md`. The Python README focuses on installation and API usage—consult the root documentation whenever you need:
-
-- GOps/s numbers for each backend or hardware platform
-- Tensor Core coverage, runtime warnings, and accuracy graphs for fp16/fp32/fp64
-- End-to-end benchmarking instructions (CLI, C harnesses, and Python runners)
-
-All measurements and architectural notes are kept in a single place to avoid divergence between the C and Python docs.
+import numpy as np
+import pyfwht as fwht
 
 # Example: f(x) for x in {0,1}^4
 truth_table = np.array([0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1, 0], dtype=np.uint8)
 
 # Compute Walsh-Hadamard coefficients
 # For signed convention: 0 → +1, 1 → -1
-wht = fwht.from_bool(truth_table, signed=True)
+wht = fwht.fwht_from_bool(truth_table, signed_rep=True)
 
 # Find best linear approximation
 n = int(np.log2(len(truth_table)))  # Number of input bits
@@ -136,8 +128,8 @@ functions = np.random.randint(0, 2, size=(num_functions, 2**num_vars), dtype=np.
 # Compute nonlinearity for all functions
 nonlinearities = []
 for func in functions:
-    # from_bool computes WHT coefficients with signed convention
-    wht = fwht.from_bool(func, signed=True)
+    # fwht_from_bool computes WHT coefficients with signed convention
+    wht = fwht.fwht_from_bool(func, signed_rep=True)
     
     # Nonlinearity: NL(f) = 2^(n-1) - (1/2)·max|W_f(u)|
     # For n-variable function, length of truth table is 2^n
@@ -153,7 +145,7 @@ print(f"Theoretical max for {num_vars}-bit functions: {2**(num_vars-1) - 2**(num
 
 ### Vectorial S-box Analysis
 
-Use the high-level helper to compute Boolean component spectra and full LAT metrics:
+Use the S-box helpers to compute Boolean component spectra and full LAT metrics. Each returns a tuple of a metrics dict and a NumPy array (or `None` when the array is not requested):
 
 ```python
 import numpy as np
@@ -162,23 +154,26 @@ import pyfwht as fwht
 # 3-bit identity S-box
 table = np.arange(8, dtype=np.uint32)
 
-analysis = fwht.analyze_sbox(
+components, spectra = fwht.sbox_analyze_components(
   table,
   backend=fwht.Backend.CPU,
   profile_timings=True,
   return_spectra=True,
+)
+lat_metrics, lat_matrix = fwht.sbox_analyze_lat(
+  table,
+  backend=fwht.Backend.CPU,
+  profile_timings=True,
   return_lat=True,
 )
 
-print("m_bits", analysis.components.m_bits)
-print("n_bits", analysis.components.n_bits)
-print("max_walsh", analysis.components.max_walsh)
-print("lat_max", analysis.lat.lat_max if analysis.lat else None)
+print("m_bits", components["m_bits"])
+print("n_bits", components["n_bits"])
+print("max_walsh", components["max_walsh"])
+print("lat_max", lat_metrics["lat_max"])
 
 # Spectra shape: (n_bits, 2^m)
-spectra = analysis.components.spectra
 # LAT matrix shape: (2^m, 2^n)
-lat_matrix = analysis.lat.lat if analysis.lat else None
 ```
 
 ### Performance Comparison: Backend Selection
@@ -207,13 +202,13 @@ def benchmark_backends(size, num_repeats=10, num_warmup=2):
         # Warmup runs to stabilize cache and CPU frequency
         for _ in range(num_warmup):
             test_data = data.copy()
-            fwht.transform(test_data, backend=backend)
+            fwht.fwht_f64_backend(test_data, backend)
         
         # Benchmark runs
         for _ in range(num_repeats):
             test_data = data.copy()
             start = time.perf_counter()
-            fwht.transform(test_data, backend=backend)
+            fwht.fwht_f64_backend(test_data, backend)
             elapsed = time.perf_counter() - start
             timings.append(elapsed * 1000)  # Convert to ms
         
@@ -271,10 +266,10 @@ def test_orthogonality(n):
     x = np.random.randn(n)
     
     # Forward transform
-    y = fwht.compute(x)
+    y = fwht.fwht_compute_f64(x)
     
     # Inverse transform (forward again, then divide by n)
-    x_reconstructed = fwht.compute(y) / n
+    x_reconstructed = fwht.fwht_compute_f64(y) / n
     
     # Check reconstruction error
     error = np.linalg.norm(x - x_reconstructed)
@@ -289,6 +284,16 @@ for k in range(4, 16):
 
 print("All orthogonality tests passed!")
 ```
+
+## Performance & Precision Reference
+
+Current benchmark tables live in [`bench/benchmarks.md`](../bench/benchmarks.md). The Python README focuses on installation and API usage. Consult the benchmark record whenever you need:
+
+- GOps/s numbers for each backend or hardware platform
+- GPU data-type comparisons (int32, fp64, fp32, fp16)
+- The command, environment, and method behind each measurement
+
+The benchmark sections below are older records, labelled with the pyfwht version that produced them.
 
 ## Benchmark Results
 
@@ -355,12 +360,7 @@ Size: 268,435,456 (2^28)
   - GPU vs OpenMP: **2.8x** for small sizes, up to **4.4x** for large sizes
 - **Python Overhead**: Negligible - performance matches C library within measurement variance
 
-**Run your own benchmark:**
-```bash
-cd python
-# Use the improved benchmark from README examples section
-python3 -c "$(sed -n '/def benchmark_backends/,/GOps\/s\]\")$/p' README.md)"
-```
+**Run your own benchmark:** copy the `benchmark_backends` example from the Quick Start section above into a script and run it.
 
 ### Multi-Precision GPU Performance (fp64/fp32/fp16)
 
@@ -381,7 +381,7 @@ pyfwht fp32          0.00e+00        PASS
 pyfwht fp16          1.25e-01        PASS               
 ```
 
-Boolean ±1 test vectors now match CPU exactly for fp16, fp32, and fp64. The fp16 number above comes from a Gaussian floating-point workload (`benchmark_all_precisions_fixed.py`) and reflects intrinsic fp16 rounding.
+Boolean ±1 test vectors match CPU exactly for fp32 and fp64, and for fp16 only when n ≤ 4096. The fp16 number above comes from a Gaussian floating-point workload (`benchmark_all_precisions_fixed.py`) and reflects intrinsic fp16 rounding.
 
 #### Performance Results
 
@@ -404,7 +404,7 @@ Boolean ±1 test vectors now match CPU exactly for fp16, fp32, and fp64. The fp1
 **Key Highlights:**
 - Tests run on NVIDIA RTX 4090 (driver 560.35.03, CUDA 12.6.85) using PyTorch tensors (zero-copy DLPack path).
 - pyfwht beats Meta's CUDA kernel by 1.4–1.6× at every measured size and batch depth.
-- Boolean workloads are now bit-exact on fp16; Gaussian floats exhibit max error ≈1.3e-1 (mean ≈2.5e-2, relative <6e-4).
+- Boolean workloads are bit-exact on fp16 only for n ≤ 4096; Gaussian floats exhibit max error ≈1.3e-1 (mean ≈2.5e-2, relative <6e-4).
 - fp32 stays the balanced option (~1e-6 error) if you do not need fp16's throughput.
 - Tensor Core kernels cover power-of-two sizes 256–32768; larger sizes fall back to the general CUDA backend.
 
@@ -412,6 +412,7 @@ Boolean ±1 test vectors now match CPU exactly for fp16, fp32, and fp64. The fp1
 
 ```python
 import torch
+from torch.utils.dlpack import to_dlpack
 import pyfwht
 
 # For maximum performance: use PyTorch tensors with DLPack (zero-copy)
@@ -419,15 +420,17 @@ data_fp64 = torch.randn(100, 4096, dtype=torch.float64, device='cuda')  # Max pr
 data_fp32 = torch.randn(100, 4096, dtype=torch.float32, device='cuda')  # Balanced
 data_fp16 = torch.randn(100, 4096, dtype=torch.float16, device='cuda')  # Max speed
 
-# DLPack API (recommended): zero-copy, eliminates H2D/D2H overhead
-pyfwht.gpu.batch_transform_dlpack(data_fp64)  # Uses fp64 kernel
-pyfwht.gpu.batch_transform_dlpack(data_fp32)  # Uses fp32 kernel (balanced speed/accuracy)
-pyfwht.gpu.batch_transform_dlpack(data_fp16)  # Uses fp16 kernel (maximum Tensor Core throughput)
+# DLPack API (recommended): zero-copy, in-place, eliminates H2D/D2H overhead
+# Arguments: DLPack capsule of a (batch_size, n) CUDA tensor, n, batch_size
+pyfwht.gpu.batch_f64_dlpack(to_dlpack(data_fp64), 4096, 100)  # Uses fp64 kernel
+pyfwht.gpu.batch_f32_dlpack(to_dlpack(data_fp32), 4096, 100)  # Uses fp32 kernel (balanced speed/accuracy)
+pyfwht.gpu.batch_f16_dlpack(to_dlpack(data_fp16), 4096, 100)  # Uses fp16 kernel (maximum Tensor Core throughput)
 
 # NumPy API (convenience): includes H2D/D2H transfers
 import numpy as np
 data_np = np.random.randn(100, 4096).astype(np.float16)
-result = pyfwht.fwht(data_np, backend='cuda')  # Transfers to GPU, computes, transfers back
+# fp16 data is passed as its raw uint16 bit pattern; the result is written back in place
+pyfwht.gpu.batch_f16(data_np.view(np.uint16), 4096, 100)  # Transfers to GPU, computes, transfers back
 ```
 
 **Performance Comparison:**
@@ -447,10 +450,10 @@ python benchmark_all_precisions_fixed.py
 
 #### **Measured Accuracy (RTX 4090, CUDA 12.6):**
 
-- **Boolean truth tables** (`±1` inputs): `max|error| = 0` (fp16 == CPU)
+- **Boolean truth tables** (`±1` inputs): `max|error| = 0` (fp16 == CPU) in this run; exactness is guaranteed only for n ≤ 4096
 - **Gaussian fp32 inputs** (`n=1024`, `batch=10`): `max|error| = 1.25e-01`, `mean = 2.47e-02`, `relative < 6e-4`
 
-FP16 roundoff is therefore inconsequential for Boolean cryptanalysis yet still bounded and predictable for ML workloads.
+FP16 is therefore exact for Boolean inputs only up to n = 4096. For larger n, or whenever an exact spectrum is required, use int32, fp32, or fp64.
 
 #### **When to Use Each Precision:**
 
@@ -458,45 +461,43 @@ FP16 roundoff is therefore inconsequential for Boolean cryptanalysis yet still b
 |-----------|------------------|-------------------|----------|
 | **fp64**  | 1× (baseline)    | Bit-exact         | Cryptanalysis, validation |
 | **fp32**  | benchmark-dependent, often far faster than fp64 | ~1e-6 error       | Balanced workloads |
-| **fp16**  | benchmark-dependent, up to ~35× in measured DLPack runs | Boolean exact, ≤1.3e-1 abs. err on floats | ML/AI with PyTorch DLPack |
+| **fp16**  | benchmark-dependent, up to ~35× in measured DLPack runs | Boolean exact for n ≤ 4096, ≤1.3e-1 abs. err on floats | ML/AI with PyTorch DLPack |
 
 **Important**: For fp16 throughput, keep data on the GPU (PyTorch DLPack). The NumPy path includes H2D/D2H copies and is orders of magnitude slower.
 
 #### **Supported Tensor Core Sizes:**
 
-All power-of-2 sizes from **256 to 32768** use optimized Tensor Core kernels:
-- n=256: Meta-inspired kernel (chunks_per_warp=1, 8 warps/block)
-- n=512: Meta-inspired kernel (chunks_per_warp=1, 8 warps/block)
-- n=1024: Meta-inspired kernel (chunks_per_warp=1, 8 warps/block)
-- n=2048: Meta-inspired kernel (chunks_per_warp=1, 8 warps/block)
+All power-of-2 sizes from **256 to 32768** use optimized Tensor Core kernels on GPUs with compute capability 8.0 through 9.x:
+- n=256: Meta-inspired kernel (chunks_per_warp=1, 1 warp/block)
+- n=512: Meta-inspired kernel (chunks_per_warp=2, 1 warp/block)
+- n=1024: Meta-inspired kernel (chunks_per_warp=2, 2 warps/block)
+- n=2048: Meta-inspired kernel (chunks_per_warp=2, 4 warps/block)
 - n=4096: Meta-inspired kernel (chunks_per_warp=2, 8 warps/block)
-- n=8192: Meta-inspired kernel (chunks_per_warp=2, 8 warps/block)
-- n=16384: Meta-inspired kernel (chunks_per_warp=4, 8 warps/block)
-- n=32768: Meta-inspired kernel (chunks_per_warp=8, 8 warps/block)
+- n=8192: Meta-inspired kernel (chunks_per_warp=2, 16 warps/block)
+- n=16384: Meta-inspired kernel (chunks_per_warp=4, 16 warps/block)
+- n=32768: Meta-inspired kernel (chunks_per_warp=8, 16 warps/block)
 
 Sizes outside this range fall back to standard GPU kernels (slower but still faster than CPU).
 
 #### **Runtime Warning:**
 
-When you first use fp16, you'll see a one-time warning:
+When the fp16 Tensor Core path first runs, the library prints a one-time warning to stderr:
 
 ```
 ╔═══════════════════════════════════════════════════════════════════════════╗
-║ FP16 Tensor Core Precision Notice                                         ║
+║ FP16 Tensor Core Precision Warning                                        ║
 ╠═══════════════════════════════════════════════════════════════════════════╣
-║ Using float16 Tensor Cores can provide very large speedups                ║
+║ • FP16 provides 25-36× speedup but sacrifices integer exactness           ║
+║ • Expected behavior: ~12% of results differ by ±1 to ±4 from exact        ║
+║ • Maximum error: ±4 integers (typically ±1)                               ║
+║ • Relative error: < 0.1% for values in typical range                      ║
 ║                                                                           ║
-║ Observed behavior (RTX 4090, CUDA 12.6):                                  ║
-║   • Boolean {-1,+1} inputs remain bit-exact                               ║
-║   • Random fp32/fp64 data: max|error| ≈ 1.3e-1, mean ≈ 2.5e-2             ║
-║   • Relative error stays < 6e-4 for values in the ±4k range               ║
+║ Use cases:                                                                ║
+║   ✓ Machine learning (inference/training)                                 ║
+║   ✓ Signal processing (approximate transforms)                            ║
+║   ✗ Cryptanalysis (use fp32 or fp64 for bit-exact results)                ║
 ║                                                                           ║
-║ Recommended use cases:                                                    ║
-║   • Machine learning / signal processing (PyTorch DLPack)                 ║
-║   • Boolean cryptanalysis                                                 ║
-║   • High-precision floating workloads (use fp32/fp64 instead)             ║
-║                                                                           ║
-║ To suppress this warning: set FWHT_SILENCE_FP16_WARNING=1                 ║
+║ To suppress: set FWHT_SILENCE_FP16_WARNING=1 environment variable         ║
 ╚═══════════════════════════════════════════════════════════════════════════╝
 ```
 
@@ -515,7 +516,7 @@ python your_script.py
 
 #### **Verification:**
 
-GPU fp32 results are **always bit-exact** with CPU int32, proving the differences are purely from FP16 quantization, not algorithmic bugs.
+For Boolean ±1 inputs, GPU fp32 results are **bit-exact** with CPU int32 (up to n = 2^24), which shows that the fp16 differences come from FP16 rounding, not from algorithmic bugs.
 
 ## Examples
 

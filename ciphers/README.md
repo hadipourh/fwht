@@ -144,7 +144,7 @@ $$
 The stable score favors correlations that persist across keys and penalizes candidates driven by a small number of outlier keys.
 The current sweep binaries expose this policy as `--discovery-mode stable`.
 They retain `--discovery-mode rms` for RMS-based ranking compatibility.
-`SIMON-32` additionally offers `--discovery-mode lower-tail`, which ranks by the mean absolute correlation over the weakest `--tail-fraction` of the sampled keys, for finding pairs that stay usable on the worst keys rather than on average.
+The SIMON-32, SPECK-32, KATAN32, and RC5-16 linear and differential-linear sweeps additionally offer `--discovery-mode lower-tail`, which ranks by the mean absolute correlation over the weakest `--tail-fraction` of the sampled keys, for finding pairs that stay usable on the worst keys rather than on average.
 
 Confirm selected pairs on a new, independent key sample rather than reusing discovery keys.
 For confirmation coefficients $d_i$, report
@@ -190,8 +190,8 @@ Integral frontends evaluate the XOR of selected output words over this cube and 
 Such a kernel is exact for the tested keys only.
 Adding independent keys can only shrink it.
 
-Cube-sweep support is target-specific. BEANIE, KATAN32, RC5-16, SIMON32, and
-ChiLow-32 expose `--cube-mask-sweep`. This mode fixes `cube_base` to zero and
+Cube-sweep support is target-specific. BEANIE, KATAN32, KeeLoq, RC5-16, SIMON32,
+SPECK32, and ChiLow-32 expose `--cube-mask-sweep`. This mode fixes `cube_base` to zero and
 evaluates the 32 cubes
 
 $$
