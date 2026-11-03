@@ -19,7 +19,6 @@ with every binary LibFWHT produces.
 |---|---|
 | Upstream | `meta-pytorch/applied-ai`, `hadamard_transform_cuda.cu` |
 | Used in | `src/fwht_cuda_fp16.cuh` (adapted), `src/fwht_cuda.cu` (small-N warp-shuffle kernels) |
-| Verbatim copies | `meta/hadamard_transform_cuda.cu`, `meta/hadamard_transform.cpp`, `meta/setup.py`, `meta/test.py` |
 | License | BSD 3-Clause |
 
 `src/fwht_cuda_fp16.cuh` is derived from Meta's implementation. The Hadamard
@@ -28,14 +27,9 @@ with every binary LibFWHT produces.
 coalescing strategy all come from that source. The chunked launchers for sizes
 256 through 32768 follow its structure.
 
-`meta/` additionally carries near-verbatim copies of the upstream files, kept as
-a reference implementation for benchmarking. Those are tracked and published
-with this repository, so they are redistributed too, and the upstream files
-carry no copyright header of their own.
-
 The BSD 3-Clause license requires that redistributions in source form retain the
 copyright notice, the list of conditions, and the disclaimer below. That
-requirement covers both the adapted code in `src/` and the copies in `meta/`.
+requirement covers the adapted code in `src/`.
 
 <!--
   Verified against https://github.com/meta-pytorch/applied-ai (LICENSE) on
