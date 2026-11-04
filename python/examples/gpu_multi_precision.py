@@ -13,8 +13,20 @@ import time
 
 import numpy as np
 import torch
+from torch.utils.dlpack import to_dlpack
 
 import pyfwht
+
+
+def _transform_dlpack(data: torch.Tensor) -> None:
+    """Transform each row of a (batch, n) CUDA tensor in place over DLPack."""
+    kernels = {
+        torch.float64: pyfwht.gpu.batch_f64_dlpack,
+        torch.float32: pyfwht.gpu.batch_f32_dlpack,
+        torch.float16: pyfwht.gpu.batch_f16_dlpack,
+    }
+    batch, n = data.shape
+    kernels[data.dtype](to_dlpack(data), n, batch)
 
 
 def _fwht_ops(n: int) -> int:
@@ -27,12 +39,12 @@ def _measure_fp16_throughput(n: int, batch_sizes: list[int], repeats: int = 20) 
     stats: dict[int, float] = {}
     for batch in batch_sizes:
         data = torch.randn(batch, n, dtype=torch.float16, device="cuda")
-        pyfwht.gpu.batch_transform_dlpack(data)  # warmup
+        _transform_dlpack(data)  # warmup
         torch.cuda.synchronize()
 
         start = time.perf_counter()
         for _ in range(max(1, repeats)):
-            pyfwht.gpu.batch_transform_dlpack(data)
+            _transform_dlpack(data)
         torch.cuda.synchronize()
         elapsed = (time.perf_counter() - start) / max(1, repeats)
         if elapsed <= 0:
@@ -79,7 +91,7 @@ def main():
         data_gpu = torch.tensor(data_ref, dtype=dtype, device='cuda')
         
         # Transform
-        pyfwht.gpu.batch_transform_dlpack(data_gpu)
+        _transform_dlpack(data_gpu)
         
         # Move result back to CPU for inspection
         result = data_gpu.cpu().numpy()

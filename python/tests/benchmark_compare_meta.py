@@ -172,16 +172,62 @@ def _timeit(fn: Callable[[], None], sync: Optional[Callable[[], None]] = None,
     return sum(times) / len(times)
 
 
+def _transform_row(row: Any, backend: Any) -> None:
+    """Transform a 1-D int32 or float64 array in place on the given backend."""
+    import numpy as np
+    import pyfwht  # type: ignore
+
+    if row.dtype == np.int32:
+        pyfwht.fwht_i32_backend(row, backend)
+    elif row.dtype == np.float64:
+        pyfwht.fwht_f64_backend(row, backend)
+    else:
+        raise TypeError(f"no pyfwht transform for {row.dtype}")
+
+
+def _cpu_fwht(x: Any) -> Any:
+    """
+    Return the CPU-backend transform of every row of a (B, N) or (N,) array.
+    The input is not modified.
+
+    The CPU kernels cover int32 and float64; float16/float32 input is
+    transformed in float64 and cast back.
+    """
+    import numpy as np
+    import pyfwht  # type: ignore
+
+    work_dtype = np.float64 if x.dtype in (np.float16, np.float32) else x.dtype
+    work = np.array(x, dtype=work_dtype, order="C")  # always a fresh copy
+    for row in work.reshape(-1, work.shape[-1]):
+        _transform_row(row, pyfwht.Backend.CPU)
+    return work.astype(x.dtype, copy=False)
+
+
+def _gpu_dlpack(tensor: Any) -> None:
+    """Transform each row of a (B, N) CUDA tensor in place over DLPack."""
+    import pyfwht  # type: ignore
+    import torch
+    from torch.utils.dlpack import to_dlpack
+
+    kernels = {
+        torch.int32: pyfwht.gpu.batch_i32_dlpack,
+        torch.float64: pyfwht.gpu.batch_f64_dlpack,
+        torch.float32: pyfwht.gpu.batch_f32_dlpack,
+        torch.float16: pyfwht.gpu.batch_f16_dlpack,
+    }
+    batch, n = tensor.shape
+    kernels[tensor.dtype](to_dlpack(tensor), n, batch)
+
+
 def _numpy_reference(x: Any) -> Any:
     """
     CPU reference using pyfwht CPU backend.
     Accepts numpy array shaped (B, N) or (N,).
     Returns numpy array of same shape/dtype.
-    
+
     Note: CPU backend only supports int32/float64, so fp16/fp32 are converted to fp64 for reference.
     """
     import numpy as np
-    import pyfwht  # type: ignore
 
     arr = x
     if isinstance(x, list):
@@ -189,24 +235,16 @@ def _numpy_reference(x: Any) -> Any:
     if not isinstance(arr, np.ndarray):
         arr = np.asarray(arr)
 
-    # Convert fp16/fp32 to fp64 for CPU reference (CPU doesn't support fp16/fp32)
-    if arr.dtype == np.float16 or arr.dtype == np.float32:
-        arr_cpu = arr.astype(np.float64)
-        result = pyfwht.fwht(arr_cpu.copy(), backend='cpu')
-        return result.astype(arr.dtype)  # Convert back to original dtype
-    else:
-        result = pyfwht.fwht(arr.copy(), backend='cpu')
-        return result
+    return _cpu_fwht(arr)
 
 
 def bench_pyfwht_cpu(n: int, batch: int, dtype: str,
                      warmup: int, repeats: int) -> BenchResult:
     """
-    Benchmark pyfwht CPU backend using the new unified fwht() API.
-    Supports int32/fp16/fp32/fp64 dtypes.
+    Benchmark pyfwht CPU backend through _cpu_fwht().
+    Supports int32/fp16/fp32/fp64 dtypes (fp16/fp32 run in fp64).
     """
     import numpy as np
-    import pyfwht  # type: ignore
 
     # Use native dtypes for CPU too
     if dtype == "int32":
@@ -236,9 +274,9 @@ def bench_pyfwht_cpu(n: int, batch: int, dtype: str,
         x = (np.random.randn(batch, n).astype(np_dtype)
              if batch > 1 else np.random.randn(n).astype(np_dtype))
 
-    # Use fwht() API which automatically handles all dtypes
+    # _cpu_fwht() transforms a copy, so every run sees the same input
     def run_once():
-        _ = pyfwht.fwht(x, backend='cpu')
+        _ = _cpu_fwht(x)
 
     mean_secs = _timeit(run_once, sync=None, warmup=warmup, repeats=repeats)
     butterflies, ops = _ops_for_fwht(n)
@@ -246,7 +284,7 @@ def bench_pyfwht_cpu(n: int, batch: int, dtype: str,
 
     # Correctness against reference
     ref = _numpy_reference(x)
-    out_arr = pyfwht.fwht(x.copy(), backend='cpu')
+    out_arr = _cpu_fwht(x)
     max_err = float(np.max(np.abs(out_arr - ref))) if hasattr(out_arr, "__array__") else None
 
     return BenchResult(
@@ -332,7 +370,7 @@ def bench_pyfwht_gpu(n: int, batch: int, dtype: str,
     def run_once_include():
         """Includes H2D transfer overhead"""
         work = host_torch.to(device='cuda', non_blocking=False)
-        pyfwht.gpu.batch_transform_dlpack(work)
+        _gpu_dlpack(work)
         torch.cuda.synchronize()
 
     # Pre-allocate buffers on GPU for exclude path (matches Meta's approach)
@@ -342,7 +380,7 @@ def bench_pyfwht_gpu(n: int, batch: int, dtype: str,
     def run_once_exclude():
         """Excludes H2D transfer - only measures kernel execution time"""
         dev_work.copy_(dev_host)  # GPU→GPU copy to reset buffer (stays on device)
-        pyfwht.gpu.batch_transform_dlpack(dev_work)
+        _gpu_dlpack(dev_work)
         torch.cuda.synchronize()
     
     fn = run_once_include if include_transfer else run_once_exclude
@@ -358,7 +396,7 @@ def bench_pyfwht_gpu(n: int, batch: int, dtype: str,
     
     # Compute using GPU via DLPack API
     out_tensor = torch.tensor(test_input.reshape(1, -1), dtype=torch_dtype, device='cuda')
-    pyfwht.gpu.batch_transform_dlpack(out_tensor)
+    _gpu_dlpack(out_tensor)
     out_arr = out_tensor.cpu().numpy()[0]
     
     try:
@@ -515,11 +553,7 @@ def bench_meta_torch(n: int, batch: int, dtype: str, device: str,
         test_input = np.random.randn(batch, n).astype(np.float64)
         
         # Compute reference with pyfwht CPU (unnormalized)
-        ref_out = np.empty_like(test_input)
-        for i in range(batch):
-            row_copy = test_input[i].copy()
-            pyfwht.transform(row_copy, backend=pyfwht.Backend.CPU)
-            ref_out[i] = row_copy
+        ref_out = _cpu_fwht(test_input)
         
         # Normalize reference by 1/sqrt(N) to match Meta convention
         ref_out = ref_out / np.sqrt(n)
@@ -573,8 +607,7 @@ def _print_output_comparison(n: int, args) -> None:
     print(f"Input (Boolean 0/1): {x_np}")
     
     # pyfwht CPU (unnormalized)
-    x_pyfwht = x_np.astype(np.float64).copy()
-    x_pyfwht = pyfwht.fwht(x_pyfwht, backend='cpu')
+    x_pyfwht = _cpu_fwht(x_np.astype(np.float64))
     print(f"\npyfwht output (unnormalized):\n{x_pyfwht}")
     
     # pyfwht normalized
@@ -724,9 +757,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 test_input = np.random.choice([-1, 1], size=(batch, n)).astype(np.int32).astype(np.float64)
                 
                 # Compute reference using CPU FP64 (most accurate)
-                ref_output = test_input.copy()
-                for i in range(batch):
-                    pyfwht.transform(ref_output[i], backend=pyfwht.Backend.CPU)
+                ref_output = _cpu_fwht(test_input)
                 
                 # Now test each implementation
                 for r in config_results:
@@ -756,7 +787,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     test_tensor = torch.tensor(test_input, dtype=torch_dtype, device='cuda')
                                     
                                     # Use DLPack API for batch transform
-                                    pyfwht.gpu.batch_transform_dlpack(test_tensor)
+                                    _gpu_dlpack(test_tensor)
                                     
                                     # Convert back to numpy fp64 for comparison
                                     test_output = test_tensor.cpu().numpy().astype(np.float64)
@@ -768,8 +799,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                     # else keep fp64
                                     
                                     for i in range(batch):
-                                        pyfwht.transform(test_data[i], backend=backend)
-                                    
+                                        _transform_row(test_data[i], backend)
+
                                     test_output = test_data.astype(np.float64)
                             else:
                                 # CPU backend: only supports fp64, int32, int8
@@ -781,8 +812,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 # else keep fp64 (CPU doesn't support fp16/fp32)
                                 
                                 for i in range(batch):
-                                    pyfwht.transform(test_data[i], backend=backend)
-                                
+                                    _transform_row(test_data[i], backend)
+
                                 test_output = test_data.astype(np.float64)
                             
                         elif "META" in r.impl or "meta" in r.impl:

@@ -164,7 +164,7 @@ def verify_boolean_exactness(n: int = 16, dtype_name: str = 'fp16', torch_dtype=
         
         # Compute CPU reference (int32 for exact arithmetic)
         input_i32 = bool_input.astype(np.int32)
-        fwht.transform(input_i32)
+        fwht.fwht_i32(input_i32)
         output_cpu = input_i32.astype(np.float32)
         
         # Compare
@@ -363,12 +363,12 @@ def main():
                 print(f'  {dtype_name} n={n:5d}: {status} (max_diff={max_diff:.2e}, mean_diff={mean_diff:.2e})')
         print()
     
-    # First, test Boolean {-1,+1} exactness for fp16 and bf16
-    print('Boolean {-1,+1} Exactness Test (fp16/bf16 Tensor Cores):')
+    # Test Boolean {-1,+1} exactness for fp16 (pyfwht has no bf16 entry point)
+    print('Boolean {-1,+1} Exactness Test (fp16 Tensor Cores):')
     print('─' * 80)
     test_size = 16
     if torch is not None and dao_fht is not None:
-        for dtype_name, torch_dtype in [('fp16', torch.float16), ('bf16', torch.bfloat16)]:
+        for dtype_name, torch_dtype in [('fp16', torch.float16)]:
             passed, max_diff, out_dao, out_pyfwht, out_cpu = verify_boolean_exactness(
                 n=test_size, dtype_name=dtype_name, torch_dtype=torch_dtype
             )
@@ -462,7 +462,7 @@ def main():
         avg_fp16 = np.mean([r['GOps/s'] for r in fp16_results])
         print(f'✓ FP16 Tensor Cores: Average {avg_fp16:.1f} GOps/s across all sizes')
         print(f'  → Best for ML/AI workloads, 10-100× faster than fp64')
-        print(f'  → Bit-exact for Boolean {-1,+1} inputs')
+        print(f'  → Bit-exact for Boolean {-1,+1} inputs up to n = 4096')
     
     # Find fp32 comparison
     pyfwht_fp32 = [r for r in all_results if r['lib'] == 'pyfwht' and r['dtype'] == 'fp32']
@@ -475,8 +475,7 @@ def main():
         print(f'✓ FP32 comparison: {winner} {abs(ratio):.2f}× faster (avg)')
     
     print()
-    print('Note: pyfwht also supports fp64 and int32 for cryptography.')
-    print('      (fp64 requires NumPy API: fwht.gpu.batch_transform_f64)')
+    print('Note: pyfwht also supports int32 for cryptography (fwht.gpu.batch_i32_dlpack).')
 
 
 if __name__ == '__main__':

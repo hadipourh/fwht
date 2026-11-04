@@ -3,8 +3,8 @@ Bit-packed Boolean WHT example using pyfwht.
 
 Demonstrates:
 - Packing a Boolean truth table into uint64 words
-- Computing WHT via fwht.boolean_packed
-- Verifying against fwht.from_bool (unpacked)
+- Computing WHT via fwht.fwht_boolean_packed
+- Verifying against fwht.fwht_from_bool (unpacked)
 """
 
 import numpy as np
@@ -28,8 +28,8 @@ def main():
     truth = np.array([0, 1, 1, 0, 1, 0, 0, 1], dtype=np.uint8)
     packed = pack_bits(truth)
 
-    wht_ref = fwht.from_bool(truth, signed=True)
-    wht_pk = fwht.boolean_packed(packed, n=truth.size)
+    wht_ref = fwht.fwht_from_bool(truth, signed_rep=True)
+    wht_pk = fwht.fwht_boolean_packed(packed, n=truth.size)
 
     print("Truth:", truth.tolist())
     print("Packed (hex):", [hex(int(x)) for x in packed])
@@ -44,8 +44,8 @@ def main():
     truth = rng.integers(0, 2, size=n, dtype=np.uint8)
     packed = pack_bits(truth)
 
-    wht_ref = fwht.from_bool(truth, signed=True)
-    wht_pk = fwht.boolean_packed(packed, n=n)
+    wht_ref = fwht.fwht_from_bool(truth, signed_rep=True)
+    wht_pk = fwht.fwht_boolean_packed(packed, n=n)
     assert np.array_equal(wht_ref, wht_pk)
     print("✓ Match for n=256")
 

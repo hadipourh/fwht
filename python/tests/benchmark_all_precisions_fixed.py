@@ -12,6 +12,7 @@ Results show speedup and precision tradeoffs.
 """
 
 import torch
+from torch.utils.dlpack import to_dlpack
 import numpy as np
 import time
 import sys
@@ -28,6 +29,17 @@ try:
 except ImportError:
     print("WARNING: Meta library not installed. Comparing pyfwht kernels only.")
     HAS_META = False
+
+
+def pyfwht_dlpack(data):
+    """Transform each row of a (batch, n) CUDA tensor in place over DLPack."""
+    kernels = {
+        torch.float64: pyfwht.gpu.batch_f64_dlpack,
+        torch.float32: pyfwht.gpu.batch_f32_dlpack,
+        torch.float16: pyfwht.gpu.batch_f16_dlpack,
+    }
+    batch_size, n = data.shape
+    kernels[data.dtype](to_dlpack(data), n, batch_size)
 
 
 def benchmark_kernel(name, transform_fn, data, num_trials=100):
@@ -90,19 +102,19 @@ def verify_correctness(n=1024, batch_size=10, tolerance_fp32=1e-6, tolerance_fp1
     
     # Test fp64 GPU
     data_f64 = torch.tensor(data_original, dtype=torch.float64, device='cuda')
-    pyfwht.gpu.batch_transform_dlpack(data_f64)
+    pyfwht_dlpack(data_f64)
     result_f64 = data_f64.cpu().numpy()
     error_f64 = np.abs(result_f64 - data_ref_f64).max()
     
     # Test fp32 GPU
     data_f32 = torch.tensor(data_original, dtype=torch.float32, device='cuda')
-    pyfwht.gpu.batch_transform_dlpack(data_f32)
+    pyfwht_dlpack(data_f32)
     result_f32 = data_f32.cpu().numpy()
     error_f32 = np.abs(result_f32 - data_ref_f32).max()
     
     # Test fp16 GPU
     data_f16 = torch.tensor(data_original, dtype=torch.float16, device='cuda')
-    pyfwht.gpu.batch_transform_dlpack(data_f16)
+    pyfwht_dlpack(data_f16)
     result_f16 = data_f16.cpu().numpy()
     error_f16 = np.abs(result_f16 - data_ref_f16).max()
     
@@ -168,7 +180,7 @@ def benchmark_all(configs, num_trials=100):
         # Benchmark fp64
         time_f64, gops_f64 = benchmark_kernel(
             "pyfwht fp64",
-            pyfwht.gpu.batch_transform_dlpack,
+            pyfwht_dlpack,
             data_f64.clone(),
             num_trials
         )
@@ -176,7 +188,7 @@ def benchmark_all(configs, num_trials=100):
         # Benchmark fp32
         time_f32, gops_f32 = benchmark_kernel(
             "pyfwht fp32",
-            pyfwht.gpu.batch_transform_dlpack,
+            pyfwht_dlpack,
             data_f32.clone(),
             num_trials
         )
@@ -184,7 +196,7 @@ def benchmark_all(configs, num_trials=100):
         # Benchmark fp16
         time_f16, gops_f16 = benchmark_kernel(
             "pyfwht fp16",
-            pyfwht.gpu.batch_transform_dlpack,
+            pyfwht_dlpack,
             data_f16.clone(),
             num_trials
         )
