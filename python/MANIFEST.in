@@ -21,4 +21,3 @@ global-exclude .DS_Store
 prune build
 prune dist
 prune *.egg-info
-prune c_src

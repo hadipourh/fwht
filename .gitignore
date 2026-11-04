@@ -21,17 +21,12 @@ python/dist/
 python/*.egg-info/
 python/__pycache__/
 python/build_env/
-python/c_src/
-python/include/
 python/venv/
 
 # Example binaries
 examples/example_basic
 examples/example_boolean_packed
 bench/compare_fftw_fwht
-
-# Temporary benchmark files
-bench/tmp/
 
 # LaTeX build artifacts
 *.aux

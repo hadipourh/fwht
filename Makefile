@@ -1135,25 +1135,11 @@ else
 	@echo "Skipping BEANIE GPU U-shape identity test (USE_CUDA=0)."
 endif
 
-# Build and run GPU callback tests
-test-gpu-callbacks: directories lib
-	@echo "Building GPU callback test suite..."
-ifeq ($(USE_CUDA),1)
-	$(CXX) $(CXXFLAGS) $(TEST_DIR)/test_gpu_callbacks.c -L$(LIB_DIR) -lfwht $(CUDA_LDFLAGS) -o $(BUILD_DIR)/test_gpu_callbacks $(LDFLAGS) -lm -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
-	@echo "Running GPU callback tests..."
-	@$(BUILD_DIR)/test_gpu_callbacks
-else
-	$(CC) $(CFLAGS) $(TEST_DIR)/test_gpu_callbacks.c -L$(LIB_DIR) -lfwht -o $(BUILD_DIR)/test_gpu_callbacks $(LDFLAGS) -lm -Wl,-rpath,$(CURDIR)/$(LIB_DIR)
-	@echo "Running GPU callback tests (CUDA features disabled)..."
-	@$(BUILD_DIR)/test_gpu_callbacks
-endif
-
 # Clean build artifacts
 clean:
 	@echo "Cleaning build artifacts..."
 	rm -rf $(BUILD_DIR) $(LIB_DIR)
 	rm -f $(EXAMPLE_BIN) $(EXAMPLE2_BIN) $(EXAMPLE3_BIN) $(EXAMPLE4_BIN)
-	rm -f $(BENCH_DIR)/tmp/*.bin || true
 
 # Install library (requires sudo on most systems)
 install: lib
