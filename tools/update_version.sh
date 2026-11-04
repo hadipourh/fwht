@@ -51,11 +51,6 @@ echo "  → python/pyproject.toml"
 sed -i.bak "s/^version = .*/version = \"$NEW_VERSION\"/" python/pyproject.toml
 rm python/pyproject.toml.bak
 
-# Update test file
-echo "  → tests/test_correctness.c"
-sed -i.bak "s/strcmp(version, \"[^\"]*\")/strcmp(version, \"$NEW_VERSION\")/" tests/test_correctness.c
-rm tests/test_correctness.c.bak
-
 # Python bindings build directly against src/, so no sync step is required.
 echo ""
 echo "Python bindings already include src/ sources (no sync step needed)."
