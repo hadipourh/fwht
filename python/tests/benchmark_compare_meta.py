@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 """
-Benchmark comparing pyfwht with meta-pytorch hadamard kernel.
+Benchmark comparing pyfwht with another Hadamard transform CUDA kernel.
 
 This benchmark compares:
-    - pyfwht (CPU, GPU backends with FP16/FP32/FP64 support)
-    - meta-pytorch/applied-ai hadamard CUDA kernel (PyTorch extension)
+    - pyfwht (CPU, GPU backends with INT32/FP16/FP32/FP64 support)
+    - one PyTorch extension, chosen with --meta-module:
+        fast_hadamard_transform    Dao-AILab/fast-hadamard-transform (default)
+        faster_hadamard_transform  meta-pytorch/applied-ai hadamard kernel
 
 Features:
     - Measures latency and throughput across sizes and batch counts
     - Includes warmup and multiple repeats for accurate timing
-    - Correctness checking against reference implementation
+    - Optional timing of host-device copies (--include-transfer)
+    - Correctness checking against the pyfwht CPU backend
     - CSV export for detailed analysis
-    - Tests new pyfwht features: transform_safe(), vectorized batch, boolean batch
 
 Notes:
-- Meta kernel supports only fp16/bf16 tensors (power-of-2 up to 2^15)
-- pyfwht supports int32, fp64, fp32, fp16 with Tensor Cores (sm_70+)
-- Meta kernels output NORMALIZED values (÷√n); pyfwht emits unnormalized coefficients directly
-- pyfwht FP16 provides up to 54× speedup on RTX 4090 with Tensor Cores (via DLPack)
+- Dao-AILab supports fp32/fp16/bf16, the Meta kernel only fp16/bf16 (both up to 2^15)
+- pyfwht supports int32, fp64, fp32, fp16; its fp16 Tensor Core path needs
+  compute capability 8.0-9.x and 256 <= n <= 32768
+- The Meta kernel outputs NORMALIZED values (÷√n), Dao-AILab and pyfwht do not;
+  the other library's output is rescaled to the unnormalized convention before comparison
 """
 
 from __future__ import annotations
@@ -115,11 +118,11 @@ def _cuda_available(torch: Any, want_device: str) -> bool:
 
 def _ops_for_fwht(n: int) -> Tuple[int, int]:
     """
-    Returns (butterflies, ops) where butterflies = n*log2(n) and ops = 2*butterflies
+    Returns (butterflies, ops) where butterflies = (n/2)*log2(n) and ops = 2*butterflies
     counting one add + one sub per butterfly.
     """
     log2n = int(math.log2(n))
-    butterflies = n * log2n
+    butterflies = (n // 2) * log2n
     ops = 2 * butterflies
     return butterflies, ops
 
@@ -219,6 +222,28 @@ def _gpu_dlpack(tensor: Any) -> None:
     kernels[tensor.dtype](to_dlpack(tensor), n, batch)
 
 
+def _output_scale(fn: Callable[[Any], Any], n: int, dtype: Any, device: str) -> float:
+    """
+    Return the factor by which fn scales the unnormalized transform: 1.0 for
+    Dao-AILab, 1/sqrt(n) for the Meta kernel. It is measured on a unit vector,
+    whose unnormalized transform is all ones.
+    """
+    import torch
+
+    x = torch.zeros((1, n), dtype=dtype, device=device)
+    x[0, 0] = 1
+    y = fn(x)
+    if y is None:  # in-place kernel
+        y = x
+    measured = float(y[0, 0])
+    if measured == 0.0:
+        raise ValueError("unit vector transformed to zero")
+    for exact in (1.0, 1.0 / math.sqrt(n)):
+        if abs(measured - exact) <= 1e-2 * exact:
+            return exact
+    return measured
+
+
 def _numpy_reference(x: Any) -> Any:
     """
     CPU reference using pyfwht CPU backend.
@@ -248,9 +273,10 @@ def bench_pyfwht_cpu(n: int, batch: int, dtype: str,
 
     # Use native dtypes for CPU too
     if dtype == "int32":
+        # Boolean {-1, +1} input, so no coefficient can overflow int32
         np_dtype = np.int32
-        x = (np.random.randint(-2**31, 2**31 - 1, size=(batch, n), dtype=np_dtype)
-             if batch > 1 else np.random.randint(-2**31, 2**31 - 1, size=(n,), dtype=np_dtype))
+        x = np.random.choice(np.array([-1, 1], dtype=np_dtype),
+                             size=(batch, n) if batch > 1 else (n,))
     elif dtype == "float64":
         np_dtype = np.float64
         x = (np.random.randn(batch, n).astype(np_dtype)
@@ -307,7 +333,7 @@ def bench_pyfwht_gpu(n: int, batch: int, dtype: str,
                      warmup: int, repeats: int, include_transfer: bool) -> Optional[BenchResult]:
     """
     Benchmark pyfwht GPU backend using the DLPack API with torch tensors.
-    Supports int32/fp16/fp32/fp64 dtypes with automatic Tensor Core usage.
+    Supports int32/fp16/fp32/fp64 dtypes; fp16 uses Tensor Cores where supported.
     """
     import numpy as np
     import pyfwht  # type: ignore
@@ -317,21 +343,21 @@ def bench_pyfwht_gpu(n: int, batch: int, dtype: str,
         return None
 
     note = ""
-    # Prepare host input with native dtype (uses Tensor Cores for fp16/fp32!)
+    # Prepare host input with native dtype
     if dtype == "int32":
+        # Boolean {-1, +1} input, so no coefficient can overflow int32
         np_dtype = np.int32
-        host = np.random.randint(-2**31, 2**31 - 1, size=(n,), dtype=np_dtype)
+        host = np.random.choice(np.array([-1, 1], dtype=np_dtype), size=(n,))
     elif dtype == "float64":
         np_dtype = np.float64
         host = np.random.randn(n).astype(np_dtype)
     elif dtype in ("float32", "fp32"):
         np_dtype = np.float32
         host = np.random.randn(n).astype(np_dtype)
-        note = "uses Tensor Cores (sm_70+)"
     elif dtype in ("float16", "fp16"):
         np_dtype = np.float16
         host = np.random.randn(n).astype(np_dtype)
-        note = "uses Tensor Cores (sm_70+) - maximum speed"
+        note = "Tensor Cores need CC 8.0-9.x and 256 <= n <= 32768"
     elif dtype == "bfloat16":
         # NumPy doesn't have native bfloat16, use float16 as proxy
         np_dtype = np.float16
@@ -357,7 +383,7 @@ def bench_pyfwht_gpu(n: int, batch: int, dtype: str,
         host_batch = host.reshape(1, n)
     else:
         if dtype == "int32":
-            host_batch = np.random.randint(-2**31, 2**31 - 1, size=(batch, n), dtype=np_dtype)
+            host_batch = np.random.choice(np.array([-1, 1], dtype=np_dtype), size=(batch, n))
         else:
             host_batch = np.random.randn(batch, n).astype(np_dtype)
     
@@ -368,9 +394,10 @@ def bench_pyfwht_gpu(n: int, batch: int, dtype: str,
     host_torch = torch.from_numpy(host_batch.copy()).to(dtype=torch_dtype)
     
     def run_once_include():
-        """Includes H2D transfer overhead"""
+        """Includes H2D and D2H transfers, as the other library's timing does"""
         work = host_torch.to(device='cuda', non_blocking=False)
         _gpu_dlpack(work)
+        _ = work.to('cpu')
         torch.cuda.synchronize()
 
     # Pre-allocate buffers on GPU for exclude path (matches Meta's approach)
@@ -460,22 +487,6 @@ def bench_meta_torch(n: int, batch: int, dtype: str, device: str,
             print(f"[DEBUG] Available attributes: {dir(mod)}")
         return None
 
-    # Inputs
-    # Meta kernel supports only fp16 / bf16. Cast unsupported requests.
-    orig_dtype = dtype
-    if dtype in ("float16", "fp16"):
-        dt = torch.float16
-        dtype = "float16"
-    elif dtype in ("bfloat16", "bf16"):
-        dt = torch.bfloat16
-        dtype = "bfloat16"
-    else:
-        # Fallback: use float16
-        dt = torch.float16
-        dtype = "float16"
-
-    host = torch.randn((batch, n), dtype=dt)
-
     # Prepare device tensors
     use_gpu = device == "gpu"
     if use_gpu:
@@ -485,6 +496,28 @@ def bench_meta_torch(n: int, batch: int, dtype: str, device: str,
             _ = torch.empty((1,), device=dev)
         except Exception:
             return None
+    dev_str = "cuda" if use_gpu else "cpu"
+
+    # Inputs
+    # Use the requested precision if the library accepts it (Dao-AILab takes
+    # fp32/fp16/bf16, the Meta kernel only fp16/bf16), else cast to fp16.
+    orig_dtype = dtype
+    wanted = {"float16": torch.float16, "bfloat16": torch.bfloat16, "float32": torch.float32}
+    names = {v: k for k, v in wanted.items()}
+    dt = wanted.get(dtype, torch.float16)
+    try:
+        out_scale = _output_scale(fn, n, dt, dev_str)
+    except Exception:
+        if dt == torch.float16:
+            return None
+        dt = torch.float16
+        try:
+            out_scale = _output_scale(fn, n, dt, dev_str)
+        except Exception:
+            return None
+    dtype = names[dt]
+
+    host = torch.randn((batch, n), dtype=dt)
 
     def sync():
         if use_gpu:
@@ -495,7 +528,7 @@ def bench_meta_torch(n: int, batch: int, dtype: str, device: str,
         if use_gpu:
             x = host.to("cuda", non_blocking=False)
             y = fn(x)
-            y_cpu = y.to("cpu")
+            y_cpu = (x if y is None else y).to("cpu")
             _ = y_cpu
         else:
             _ = fn(host)
@@ -541,32 +574,28 @@ def bench_meta_torch(n: int, batch: int, dtype: str, device: str,
     gops = _format_gops(ops * batch, mean_secs)
 
     # Correctness vs CPU reference
-    # Correctness: Meta kernel normalizes by 1/sqrt(N), pyfwht doesn't.
-    # Compute reference with pyfwht and scale by sqrt(N) to match Meta's convention.
+    # The library's output is divided by out_scale (1/sqrt(N) for the Meta
+    # kernel) to bring it to pyfwht's unnormalized convention.
     max_err = None
     try:
         import numpy as np
-        import pyfwht
-        
-        # Create fresh random input matching host tensor
+
+        # Create fresh random input
         np.random.seed(123)
-        test_input = np.random.randn(batch, n).astype(np.float64)
-        
-        # Compute reference with pyfwht CPU (unnormalized)
-        ref_out = _cpu_fwht(test_input)
-        
-        # Normalize reference by 1/sqrt(N) to match Meta convention
-        ref_out = ref_out / np.sqrt(n)
-        
-        # Get meta output on same input
-        test_tensor = torch.tensor(test_input, dtype=dt, device=('cuda' if use_gpu else 'cpu'))
+        test_tensor = torch.tensor(np.random.randn(batch, n), dtype=dt, device=dev_str)
+
+        # Compute reference with pyfwht CPU (unnormalized) on the same rounded input
+        ref_out = _cpu_fwht(test_tensor.to(torch.float64).cpu().numpy())
+
         meta_result = fn(test_tensor)
-        meta_out = meta_result.cpu().numpy() if use_gpu else meta_result.numpy()
-        
+        if meta_result is None:  # in-place kernel
+            meta_result = test_tensor
+        meta_out = meta_result.to(torch.float64).cpu().numpy() / out_scale
+
         # Compute error
         diff = np.abs(meta_out - ref_out)
         max_err = float(np.max(diff))
-    except Exception as e:
+    except Exception:
         max_err = None
 
     impl_name = f"meta-{module_name}.{func_name}"
@@ -596,7 +625,7 @@ def parse_sizes(powers: List[int], sizes: List[int]) -> List[int]:
     return out
 
 
-def _print_output_comparison(n: int, args) -> None:
+def _print_output_comparison(n: int, args, device: str) -> None:
     """Print side-by-side output comparison for visual verification."""
     import numpy as np
     import pyfwht
@@ -622,14 +651,20 @@ def _print_output_comparison(n: int, args) -> None:
             fn = getattr(mod, args.meta_func, None)
             if fn is not None:
                 try:
-                    x_meta = torch.tensor(x_np, dtype=torch.float16, device='cuda').unsqueeze(0)
-                    y_meta = fn(x_meta, inplace=False)
-                    meta_out = y_meta.cpu().squeeze().numpy()
-                    print(f"\nMeta kernel output:\n{meta_out}")
-                    
-                    diff = np.abs(x_pyfwht_norm - meta_out)
+                    dev_str = "cuda" if device == "gpu" else "cpu"
+                    scale = _output_scale(fn, n, torch.float16, dev_str)
+                    x_meta = torch.tensor(x_np, dtype=torch.float16, device=dev_str).unsqueeze(0)
+                    y_meta = fn(x_meta)
+                    if y_meta is None:  # in-place kernel
+                        y_meta = x_meta
+                    meta_out = y_meta.to(torch.float64).cpu().squeeze().numpy()
+                    print(f"\n{args.meta_module} output (scale {scale:g}):\n{meta_out}")
+
+                    # Compare in the library's own convention
+                    expected = x_pyfwht * scale
+                    diff = np.abs(expected - meta_out)
                     print(f"\nMax absolute error: {np.max(diff):.6e}")
-                    print(f"Outputs match: {np.allclose(x_pyfwht_norm, meta_out, atol=1e-2)}")
+                    print(f"Outputs match: {np.allclose(expected, meta_out, atol=1e-2)}")
                 except Exception as e:
                     print(f"\nMeta kernel failed: {e}")
 
@@ -637,7 +672,7 @@ def _print_output_comparison(n: int, args) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     _ensure_pyfwht_importable()
 
-    parser = argparse.ArgumentParser(description="Compare pyfwht with meta-pytorch hadamard CUDA kernel")
+    parser = argparse.ArgumentParser(description="Compare pyfwht with another Hadamard transform CUDA kernel")
     parser.add_argument("--powers", type=int, nargs="*", default=[10, 11, 12],
                         help="Powers of two to test (e.g., 10 11 12 for 1k, 2k, 4k)")
     parser.add_argument("--sizes", type=int, nargs="*", default=[],
@@ -646,21 +681,22 @@ def main(argv: Optional[List[str]] = None) -> int:
                         help="Batch sizes to test")
     parser.add_argument("--dtype", type=str, default="float16",
                         choices=["float16", "bfloat16", "float32", "float64", "int32"],
-                        help="Primary dtype for the run (meta kernel supports only float16/bfloat16)")
+                        help="Primary dtype for the run (the Meta kernel supports only float16/bfloat16)")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "gpu"],
-                        help="Target device for meta kernel; pyfwht runs both CPU and GPU if available")
+                        help="Target device for the other kernel; pyfwht runs both CPU and GPU if available")
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--warmup", type=int, default=3)
     parser.add_argument("--include-transfer", action="store_true",
                         help="Include H2D/D2H in timing for GPU implementations")
     parser.add_argument("--csv", type=str, default=None, help="Write results to CSV file path")
-    parser.add_argument("--skip-meta", action="store_true", help="Skip meta-pytorch hadamard kernel")
+    parser.add_argument("--skip-meta", action="store_true", help="Skip the other kernel")
     parser.add_argument("--skip-pyfwht-gpu", action="store_true")
     parser.add_argument("--skip-pyfwht-cpu", action="store_true")
     parser.add_argument("--meta-module", type=str, default="fast_hadamard_transform",
-                        help="Module name to import for meta kernel extension")
+                        help="Module of the other kernel: fast_hadamard_transform (Dao-AILab) "
+                             "or faster_hadamard_transform (Meta)")
     parser.add_argument("--meta-func", type=str, default="hadamard_transform",
-                        help="Function name to call from meta kernel module")
+                        help="Function name to call from that module")
     parser.add_argument("--print-outputs", action="store_true",
                         help="Print actual output vectors for visual comparison (only for small sizes)")
 
@@ -687,7 +723,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 print(f"\n{'='*70}")
                 print(f"OUTPUT COMPARISON: Size={n}, Batch={b}")
                 print('='*70)
-                _print_output_comparison(n, args)
+                _print_output_comparison(n, args, device)
                 print('='*70)
             
             # pyfwht CPU
@@ -714,7 +750,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 except Exception as e:
                     print(f"pyfwht GPU n={n} b={b} failed: {e}")
 
-            # meta-pytorch hadamard kernel
+            # The other kernel (Dao-AILab or Meta)
             if not args.skip_meta:
                 try:
                     mres = bench_meta_torch(n=n, batch=b, dtype=args.dtype,
@@ -833,66 +869,56 @@ def main(argv: Optional[List[str]] = None) -> int:
                                 print(f"{'META':<20} {n:<8} {batch:<8} {'SKIP':<15} (no function)")
                                 continue
                             
-                            # Convert to appropriate dtype for Meta
-                            if r.dtype == "bfloat16":
-                                torch_dtype = torch.bfloat16
-                            else:
-                                torch_dtype = torch.float16
-                            
+                            # Use the precision the benchmark ran with
+                            torch_dtype = {"bfloat16": torch.bfloat16,
+                                           "float32": torch.float32}.get(r.dtype, torch.float16)
+
                             # Meta uses 'cuda' not 'gpu' as device string
                             device_str = 'cuda' if r.device == 'gpu' else r.device
-                            test_tensor = torch.tensor(test_input.astype(np.float32), 
+                            scale = _output_scale(meta_fn, n, torch_dtype, device_str)
+                            test_tensor = torch.tensor(test_input.astype(np.float32),
                                                       dtype=torch_dtype, device=device_str)
-                            
+
                             # Apply Meta's transform - it returns a new tensor!
                             result_tensor = meta_fn(test_tensor)
-                            
+
                             # Use result if returned, otherwise assume in-place
                             if result_tensor is not None:
                                 test_tensor = result_tensor
-                            
-                            # Convert to fp64 for comparison
-                            test_output = test_tensor.cpu().numpy().astype(np.float64)
+
+                            # Convert to fp64 in the unnormalized convention for comparison
+                            test_output = test_tensor.to(torch.float64).cpu().numpy() / scale
                         else:
                             continue
-                        
+
                         # Compute max absolute error
                         max_error = np.max(np.abs(test_output - ref_output))
-                        
-                        # For Meta: flag if transform appears to be fundamentally different
-                        # (not just a scaling/normalization issue)
+
+                        # For Meta: flag if the transform appears to be fundamentally
+                        # different (scaling is already corrected above)
                         is_meta = "META" in r.impl or "meta" in r.impl
-                        if is_meta and max_error > 10.0:
-                            # Check if it's just a scaling issue or completely different
-                            # Try to find a scaling factor that minimizes error
-                            if np.std(test_output) > 0 and np.std(ref_output) > 0:
-                                # Correlation test: if outputs are linearly related, correlation will be high
-                                correlation = np.corrcoef(test_output.flatten(), ref_output.flatten())[0, 1]
-                                if abs(correlation) < 0.5:
-                                    status = "⚠ DIFFERENT TRANSFORM?"
-                                    max_error = float('inf')  # Mark as incomparable
-                                else:
-                                    # Find optimal scaling
-                                    scale = np.dot(test_output.flatten(), ref_output.flatten()) / np.dot(test_output.flatten(), test_output.flatten())
-                                    scaled_error = np.max(np.abs(test_output * scale - ref_output))
-                                    if scaled_error < max_error / 2:
-                                        status = f"⚠ SCALING? (corr={correlation:.3f})"
-                                    else:
-                                        status = "✗ POOR"
+                        status = None
+                        if (is_meta and max_error > 10.0
+                                and np.std(test_output) > 0 and np.std(ref_output) > 0):
+                            # Correlation test: if outputs are linearly related, correlation will be high
+                            correlation = np.corrcoef(test_output.flatten(), ref_output.flatten())[0, 1]
+                            if abs(correlation) < 0.5:
+                                status = "⚠ DIFFERENT TRANSFORM?"
+                                max_error = float('inf')  # Mark as incomparable
+                        if status is None:
+                            # Same grading for every implementation
+                            if max_error == float('inf'):
+                                status = "⚠ INCOMPARABLE"
+                            elif max_error < 1e-10:
+                                status = "✓ EXCELLENT"
+                            elif max_error < 1.0:
+                                status = "✓ GOOD"
+                            elif max_error < 10.0:
+                                status = "✓ ACCEPTABLE"
+                            elif max_error < 100.0:
+                                status = "⚠ MARGINAL"
                             else:
                                 status = "✗ POOR"
-                        elif max_error == float('inf'):
-                            status = "⚠ INCOMPARABLE"
-                        elif max_error < 1e-10:
-                            status = "✓ EXCELLENT"
-                        elif max_error < 1.0:
-                            status = "✓ GOOD"
-                        elif max_error < 10.0:
-                            status = "✓ ACCEPTABLE"
-                        elif max_error < 100.0:
-                            status = "⚠ MARGINAL"
-                        else:
-                            status = "✗ POOR"
                         
                         # Format max_error for display
                         if max_error == float('inf'):
@@ -912,9 +938,9 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("Notes:")
         print("  - CPU FP64 used as reference (most accurate)")
         print("  - Test input: Boolean {-1, +1} values (cryptanalysis-typical)")
-        print("  - Meta kernels output NORMALIZED values (÷√n)")
+        print("  - The Meta kernel outputs NORMALIZED values (÷√n); they are rescaled before comparison")
         print("  - pyfwht emits unnormalized FWHT coefficients (no post-scaling)")
-        print("  - FP16 errors are bounded by the FP16 mantissa (≤1 ULP for the coefficient magnitude)")
+        print("  - pyfwht FP16 is exact for Boolean {-1, +1} input only up to n = 4096")
         print('='*80)
 
     if args.csv:

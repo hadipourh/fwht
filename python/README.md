@@ -568,7 +568,7 @@ python tests/benchmark_compare_meta.py             # Compare vs Dao-AILab implem
 - `test_correctness.py` - Core API validation (transforms, Boolean functions, backends, batch processing)
 - `test_gpu.py` - GPU-specific tests (Tensor Cores, fp16/fp32/fp64, batch operations, DLPack)
 - `benchmark_all_precisions_fixed.py` - Multi-precision performance benchmarks
-- `benchmark_compare_meta.py` - Comparative benchmarks against fast-hadamard-transform
+- `benchmark_compare_meta.py` - Comparative benchmarks against fast-hadamard-transform (Dao-AILab), or Meta's kernel with `--meta-module faster_hadamard_transform`
 
 **GPU Tests:** Tests in `test_gpu.py` automatically skip if CUDA is not available. Build with `USE_CUDA=1 pip install -e .` to enable GPU support.
 
