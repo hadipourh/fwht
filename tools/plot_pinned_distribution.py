@@ -437,8 +437,8 @@ def plot(csv_path, out_base=None, bins=45, kde=True, x_scale="log",
             ax.set_xticks([v for v, _ in ticks])
             ax.set_xticklabels([lbl for _, lbl in ticks], fontsize=9)
         else:
-            # Linear x-axis: keep the power-of-two labelling used everywhere
-            # else in the paper. Powers of two bunch up towards zero on a
+            # Linear x-axis: keep the power-of-two labelling used by the other
+            # plots. Powers of two bunch up towards zero on a
             # linear axis, so candidates are taken every half bit and any that
             # would sit too close to its neighbour to read is dropped.
             span = x_max - x_min

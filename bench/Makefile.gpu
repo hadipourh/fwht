@@ -1,6 +1,6 @@
 # Standalone GPU benchmark for LibFWHT.
 #
-# Figure 3 of the paper is a LibFWHT-only CUDA characterization: GPU mode
+# The GPU figure of the LibFWHT paper is a LibFWHT-only CUDA run: GPU mode
 # validates each size against LibFWHT's own forced-CPU result and never calls
 # sboxU. This build therefore needs no sboxU checkout.
 #

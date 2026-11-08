@@ -2,7 +2,8 @@
 
 Every measurement run lives in its own folder named for the hardware it ran on,
 with a `README.md` recording the machine, the command, and which paper claims it
-supports. Nothing measured should sit loose in `bench/`.
+supports. Nothing measured should sit loose in `bench/`. "The paper" in these
+files is the LibFWHT paper, [ePrint 2026/1997](https://eprint.iacr.org/2026/1997).
 
 Naming is `<device>_<host-cpu>_<date>` for GPU runs and `<cpu>_<os>_<date>` for
 host runs.
