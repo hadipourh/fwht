@@ -4,7 +4,10 @@ Build configuration for pyfwht Python package.
 This setup.py compiles the C library and creates Python bindings via pybind11.
 Note: C files (.c) are compiled as C++ to avoid flag conflicts.
 """
+from __future__ import annotations
+
 import os
+import platform
 import sys
 import subprocess
 from pathlib import Path
@@ -148,7 +151,10 @@ if sys.platform == 'darwin':  # macOS
         # On CI, use conservative flags
         extra_compile_args.append('-mtune=generic')
     else:
-        # Local builds can use aggressive optimization
+        # Local builds can use aggressive optimization. Apple's own Python
+        # builds for arm64 and x86_64 at once, which -march=native and an
+        # arm64-only libomp do not support, so build for this machine only.
+        os.environ.setdefault('ARCHFLAGS', f'-arch {platform.machine()}')
         extra_compile_args.append('-march=native')
     extra_compile_args.append('-stdlib=libc++')
 elif sys.platform.startswith('linux'):  # Linux
