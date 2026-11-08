@@ -1015,7 +1015,7 @@ void py_fwht_batch_i32_dlpack(py::capsule dlpack_tensor, size_t n, size_t batch_
     check_status(status, "fwht_batch_i32_cuda_device");
 }
 
-// FP32 DLPack support (Meta-inspired high-speed kernel)
+// FP32 DLPack support
 void py_fwht_batch_f32_dlpack(py::capsule dlpack_tensor, size_t n, size_t batch_size) {
     auto dlm_tensor = dlpack_tensor.get_pointer<DLManagedTensor>();
     
@@ -1036,7 +1036,7 @@ void py_fwht_batch_f32_dlpack(py::capsule dlpack_tensor, size_t n, size_t batch_
     
     float* d_ptr = static_cast<float*>(dlm_tensor->dl_tensor.data);
     
-    // Call Meta-inspired fp32 kernel using device pointer
+    // Run the fp32 transform on the device pointer
     fwht_status_t status = fwht_batch_f32_cuda_device(d_ptr, n, batch_size);
     
     // Consume capsule first to avoid SystemError if check_status throws
@@ -1044,7 +1044,7 @@ void py_fwht_batch_f32_dlpack(py::capsule dlpack_tensor, size_t n, size_t batch_
     check_status(status, "fwht_batch_f32_cuda_device");
 }
 
-// FP16 DLPack support (Meta-inspired maximum speed)
+// FP16 DLPack support (Tensor Core kernel adapted from Meta's HadaCore)
 // Note: Uses void* to match C API signature, performs in-place transform
 void py_fwht_batch_f16_dlpack(py::capsule dlpack_tensor, size_t n, size_t batch_size) {
     auto dlm_tensor = dlpack_tensor.get_pointer<DLManagedTensor>();
@@ -1287,10 +1287,12 @@ with the entire LAT; otherwise None.)pbdoc");
             "Batch WHT for float64 on GPU (data must be flat array of n * batch_size)");
     gpu.def("batch_f32", &py_fwht_batch_f32_cuda,
             py::arg("data"), py::arg("n"), py::arg("batch_size"),
-            "Batch WHT for float32 on GPU (uses Tensor Cores on sm_70+, ~2× faster than fp64)");
+            "Batch WHT for float32 on GPU (data must be flat array of n * batch_size)");
     gpu.def("batch_f16", &py_fwht_batch_f16_cuda,
             py::arg("data"), py::arg("n"), py::arg("batch_size"),
-            "Batch WHT for float16 on GPU (uses Tensor Cores on sm_70+, achieves 1115 GOps/s @ n=4096 with PyTorch DLPack)");
+            "Batch WHT for float16 on GPU (data must be flat array of n * batch_size). "
+            "Uses Tensor Cores on compute capability 8.0 to 9.x for n = 256 to 32768; "
+            "otherwise it runs in float32 and converts back");
     
     #if defined(PYFWHT_HAS_DLPACK)
     // DLPack-based zero-copy batch processing
@@ -1302,10 +1304,12 @@ with the entire LAT; otherwise None.)pbdoc");
             "Zero-copy batch WHT for int32 via DLPack (PyTorch/CuPy/JAX tensors on GPU)");
     gpu.def("batch_f32_dlpack", &py_fwht_batch_f32_dlpack,
             py::arg("dlpack_tensor"), py::arg("n"), py::arg("batch_size"),
-            "Zero-copy batch WHT for float32 via DLPack (Meta-inspired high-speed kernel, 30× faster than fp64)");
+            "Zero-copy batch WHT for float32 via DLPack (PyTorch/CuPy/JAX tensors on GPU)");
     gpu.def("batch_f16_dlpack", &py_fwht_batch_f16_dlpack,
             py::arg("dlpack_tensor"), py::arg("n"), py::arg("batch_size"),
-            "Zero-copy batch WHT for float16 via DLPack (Meta-inspired maximum-speed kernel, up to 54× faster than fp64, 1115 GOps/s)");
+            "Zero-copy batch WHT for float16 via DLPack (PyTorch/CuPy/JAX tensors on GPU). "
+            "Uses Tensor Cores on compute capability 8.0 to 9.x for n = 256 to 32768; "
+            "otherwise it runs in float32 and converts back");
     #endif
     
     // GPU Context

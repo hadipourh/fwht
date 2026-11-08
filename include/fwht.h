@@ -317,10 +317,12 @@ fwht_status_t fwht_batch_f64_cuda_device_async(double* d_data,
                                                cudaStream_t stream);
 
 /* 
- * FP16 Tensor Core accelerated batch transform (SM 7.0+ required).
- * Uses CUDA Tensor Cores for 2-3× speedup on sizes 256-32K.
+ * FP16 batch transform on device buffers.
+ * Uses the Tensor Core kernel on compute capability 8.0 to 9.x for
+ * power-of-two n from 256 to 32768. Other GPUs and sizes fall back to
+ * converting to fp32, transforming and converting back.
  * Input/output: fp16 format (uint16_t representation).
- * Returns FWHT_ERROR_NOT_SUPPORTED if Tensor Cores unavailable.
+ * Returns 0 on success and a negative value on error.
  */
 int fwht_batch_f16_cuda_device(const void* d_in, void* d_out, 
                                 unsigned int n, unsigned int batch_size);

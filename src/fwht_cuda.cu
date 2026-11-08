@@ -3467,9 +3467,9 @@ int fwht_batch_f16_cuda_device_fallback(const void* d_in, void* d_out,
 /* Smart dispatcher: tries Tensor Core, falls back to conversion wrapper
  * 
  * Decision logic:
- *   1. Check if Tensor Cores available (SM >= 7.0)
- *   2. Check if size suitable for Tensor Core (n >= 256, n % 256 == 0)
- *   3. If both true → use Tensor Core path (2-3× faster)
+ *   1. Check if Tensor Cores are supported (SM 8.0 to 9.x)
+ *   2. Check if size suits the Tensor Core kernel (power of two, 256 to 32768)
+ *   3. If both true → use Tensor Core path
  *   4. Otherwise → use conversion wrapper (safe, always works)
  */
 int fwht_batch_f16_cuda_device(const void* d_in, void* d_out, 
