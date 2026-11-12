@@ -127,10 +127,10 @@ __device__ __forceinline__ void matrix_transpose_m8_n8_b16_inplace(b32& a0) {
 }
 
 // Hadamard value encoding macros
-#define p_p(i) ((val_1p[i] & 0x0000FFFF) | val_1p[i] << 16)
-#define p_n(i) ((val_1p[i] & 0x0000FFFF) | val_1n[i] << 16)
-#define n_p(i) ((val_1n[i] & 0x0000FFFF) | val_1p[i] << 16)
-#define n_n(i) ((val_1n[i] & 0x0000FFFF) | val_1n[i] << 16)
+#define p_p(i) ((val_1p[i] & 0x0000FFFF) | static_cast<b32>(val_1p[i]) << 16)
+#define p_n(i) ((val_1p[i] & 0x0000FFFF) | static_cast<b32>(val_1n[i]) << 16)
+#define n_p(i) ((val_1n[i] & 0x0000FFFF) | static_cast<b32>(val_1p[i]) << 16)
+#define n_n(i) ((val_1n[i] & 0x0000FFFF) | static_cast<b32>(val_1n[i]) << 16)
 
 // Meta's Tensor Core Hadamard Transform Kernel (adapted)
 template<int num_chunks, int warps_per_block, int log_had_size, int blocks_per_sm, bool enable_mask, bool is_fp16>
@@ -140,10 +140,13 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
 
     b32 b_frag_all[num_chunks][4]; // for all chunks, holds matrix fragment (which takes 4 regs of b16x2 * 32 threads)
 
-    uint blockid = blockIdx.x * warps_per_block + threadIdx.x / 32;
-    uint threadid = threadIdx.x % 32;
+    size_t blockid = static_cast<size_t>(blockIdx.x) * warps_per_block + threadIdx.x / 32;
+    unsigned int threadid = threadIdx.x % 32;
     extern __shared__ b32 bfrag_arr[]; // num_chunks * warps_per_block * 128
-    int real_num_chunks = ((blockid + 1) * num_chunks) > total_num_chunks ? (total_num_chunks - (blockid * num_chunks)) : num_chunks;
+    const size_t first_chunk = blockid * num_chunks;
+    const int remaining = first_chunk < static_cast<size_t>(total_num_chunks)
+        ? static_cast<int>(total_num_chunks - first_chunk) : 0;
+    int real_num_chunks = remaining < num_chunks ? remaining : num_chunks;
     int diff_num_chunks = real_num_chunks - num_chunks;
 
     b32* a_start_ptr = (b32*) (a + blockid * num_chunks * 256); // offset a to where this warp starts
@@ -736,10 +739,8 @@ __forceinline__ __host__ void run_kernel(b16* a_mat, b16* out, int num_chunks, c
         kernel<<<dim3(grid_size), dim3(block_size), shared_size, stream>>>(a_mat, out, num_chunks);
     }
     
-    cudaError_t err = cudaGetLastError();
-    if (err != cudaSuccess) {
-        fprintf(stderr, "Kernel launch failed: %s\n", cudaGetErrorString(err));
-    }
+    /* Leave launch errors for the public caller to report. */
+    (void)cudaPeekAtLastError();
 }
 
 // Simple launcher functions for common sizes

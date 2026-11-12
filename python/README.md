@@ -6,7 +6,7 @@ Python bindings for the high-performance libfwht library, providing Fast Walsh-H
 
 ## Features
 
-- **Zero-copy NumPy integration**: Direct operation on NumPy arrays without data copying
+- **NumPy integration**: In-place operations use the supplied array; allocating operations may copy inputs
 - **Multiple backends**: Automatic selection or explicit choice of CPU (SIMD), OpenMP, or GPU (CUDA)
 - **Multi-precision GPU**: fp64 (cryptographic), fp32 (balanced), fp16 (maximum speed on supported Tensor Core GPUs; measured gains are workload-dependent)
 - **All data types**: Support for `int8`, `int32`, and `float64` with overflow protection
@@ -20,7 +20,7 @@ Python bindings for the high-performance libfwht library, providing Fast Walsh-H
   - Recursive cache-efficient algorithm (512-element L1-optimized base case)
   - Task-based OpenMP parallelism (2-3× speedup on 4-8 cores)
   - Software prefetching and cache-aligned memory allocation
-  - SIMD optimization (AVX2/SSE2/NEON auto-detection)
+  - SIMD optimization (AVX2/SSE2/NEON selected at build time)
 - **Easy to use**: Pythonic API with comprehensive error handling and numerical documentation
 
 ## Installation
@@ -29,7 +29,7 @@ Python bindings for the high-performance libfwht library, providing Fast Walsh-H
 
 - Python 3.8+
 - NumPy >= 1.20.0
-- C++17 compiler (gcc or clang)
+- C99 and C++17 compilers (gcc or clang)
 - Optional: OpenMP-capable compiler for multi-threading
 - Optional: CUDA toolkit (nvcc) for GPU support
 
@@ -53,13 +53,54 @@ git clone https://github.com/hadipourh/fwht libfwht
 cd libfwht/python
 pip install -e .  # Auto-detects CUDA if nvcc is available
 
-# To enable GPU features with PyTorch (required for GPU DLPack API):
+# To install PyTorch as a DLPack producer (other CUDA producers also work):
 pip install -e ".[gpu]"  # Installs torch for DLPack GPU support
 
 # Force CUDA on/off
-USE_CUDA=1 pip install -e .  # Request CUDA (falls back to CPU-only if nvcc is not found)
+USE_CUDA=1 pip install -e .  # Require CUDA; fails if nvcc is unavailable
 USE_CUDA=0 pip install -e .  # Force disable
 ```
+
+The extension compiles the library sources as C99 and links them into the C++17
+binding. Source distributions include the library sources and build independently
+of the repository. Builds use baseline CPU instructions; opt into a local machine's
+instruction set with `FWHT_NATIVE=1`. `USE_OPENMP=1` requires a successful compiler
+and runtime probe; `USE_OPENMP=0` or `NO_OPENMP=1` disables OpenMP. Automatic mode
+falls back to a serial CPU build if OpenMP is unavailable.
+
+### Array and concurrency contracts
+
+In-place transforms require a NumPy array with the exact native dtype, writable
+C-contiguous storage, and alignment suitable for that dtype. Wrong dtypes,
+strided or reversed views, read-only arrays and misaligned buffers raise an
+exception before computation. Batch arrays must not overlap. FP16 GPU calls
+accept native `float16` arrays or `uint16` arrays containing raw binary16 bits.
+
+Allocating transforms and read-only Boolean/S-box inputs may copy or convert
+their inputs, including strided views. The returned output owns its storage.
+Native computation releases the GIL: callers must not mutate, resize or free
+participating arrays concurrently. Python context methods serialize access to
+the same context, and using a closed context raises an exception.
+
+`Context(normalize=True)` applies `1/sqrt(n)` scaling to double transforms and
+rejects integer transforms. Errors during computation may leave partially
+modified data; only a successful call guarantees a complete result.
+
+`has_cuda_support()` reports compiled support and `has_gpu()` checks current
+runtime availability. `set_backend_thresholds(openmp_elements, gpu_elements)`
+and `get_backend_thresholds()` configure automatic dispatch explicitly. The
+library reads no threshold file implicitly and is quiet unless
+`FWHT_LOG_DISPATCH=1` is set.
+
+The DLPack adapters accept an unconsumed legacy `dltensor` capsule with a
+two-dimensional, C-contiguous CUDA tensor and one lane per element. They honor
+`byte_offset` and the declared device, validate before taking ownership, and
+consume each capsule once. The caller grants writable access; legacy capsules
+cannot describe read-only tensors. These synchronous adapters wait for producer
+work on that device and for the transform to finish. They avoid data copies but
+do not provide asynchronous stream overlap. Versioned capsules are not supported.
+Call `gpu_release_caches()` before resetting the CUDA runtime when convenience
+GPU APIs have been used.
 
 ## Quick Start
 
@@ -79,7 +120,12 @@ print(data)  # Transformed coefficients
 
 ### Backend tuning (optional)
 
-`pyfwht` inherits the libfwht dispatcher thresholds. Run `make tune-backend` in the repository root to benchmark CPU vs OpenMP on your host and produce `meta/backend_threshold.json`. Only the OpenMP threshold is calibrated; the GPU threshold keeps its default. The library looks for this file relative to the current working directory, so `Backend.AUTO` uses it only when Python runs from the repository root. Without the file, it falls back to the default 2^13 / 2^20 heuristic.
+AUTO defaults to 8192 elements for OpenMP and 1048576 for GPU. For batches,
+these thresholds apply to the total element count. Set them explicitly with
+`fwht.set_backend_thresholds(openmp_elements=8192, gpu_elements=1048576)` and
+inspect them with `fwht.get_backend_thresholds()`. The library does not read
+configuration files from the working directory. `make tune-backend` produces
+measurement data that applications may use when choosing explicit thresholds.
 
 ### Boolean Function Analysis
 
@@ -175,6 +221,11 @@ print("lat_max", lat_metrics["lat_max"])
 # Spectra shape: (n_bits, 2^m)
 # LAT matrix shape: (2^m, 2^n)
 ```
+
+Pass `output_bits=1..32` to either S-box helper to specify the codomain width.
+For example, a constant four-entry table with `output_bits=3` has three coordinate
+spectra and an LAT of shape `(4, 8)`. The default `output_bits=0` preserves legacy
+inference from the largest table value. Every value must fit the chosen width.
 
 ### Performance Comparison: Backend Selection
 
@@ -444,79 +495,27 @@ cd python/tests
 python benchmark_all_precisions_fixed.py
 ```
 
-### FP16 Precision Characteristics (Important!)
+### FP16 precision and performance
 
-**FP16 provides large speedups in the best GPU-resident workflows** (benchmarked up to ~35× with PyTorch DLPack) but uses limited precision. This is the expected tradeoff for Tensor Core acceleration.
+For Boolean inputs in {-1, +1}, FP16 is exact for transform sizes up to 4096.
+Above that size, representable values become more widely spaced, so coefficients
+can round. General floating-point inputs can accumulate rounding error at every
+size, and sufficiently large values can overflow. Use an integer transform with
+an appropriate overflow bound when exact spectra are required.
 
-#### **Measured Accuracy (RTX 4090, CUDA 12.6):**
+The optimized FP16 path supports power-of-two sizes from 256 through 32768 on
+compute capabilities 8.0 through 9.x. Other supported devices and sizes use
+FP16-to-FP32 conversion, a transform, and conversion back to FP16. Conversion
+uses round-to-nearest-even and preserves representable subnormal values.
 
-- **Boolean truth tables** (`±1` inputs): `max|error| = 0` (fp16 == CPU) in this run; exactness is guaranteed only for n ≤ 4096
-- **Gaussian fp32 inputs** (`n=1024`, `batch=10`): `max|error| = 1.25e-01`, `mean = 2.47e-02`, `relative < 6e-4`
+Measure throughput with representative inputs on the target GPU. Device-resident
+DLPack calls avoid host transfers; NumPy calls include those transfers. Kernel-only
+and end-to-end measurements answer different questions and should be compared
+separately. The library does not promise a fixed speedup or error percentage.
 
-FP16 is therefore exact for Boolean inputs only up to n = 4096. For larger n, or whenever an exact spectrum is required, use int32, fp32, or fp64.
-
-#### **When to Use Each Precision:**
-
-| Precision | Speed (relative) | Accuracy snapshot | Best For |
-|-----------|------------------|-------------------|----------|
-| **fp64**  | 1× (baseline)    | Bit-exact         | Cryptanalysis, validation |
-| **fp32**  | benchmark-dependent, often far faster than fp64 | ~1e-6 error       | Balanced workloads |
-| **fp16**  | benchmark-dependent, up to ~35× in measured DLPack runs | Boolean exact for n ≤ 4096, ≤1.3e-1 abs. err on floats | ML/AI with PyTorch DLPack |
-
-**Important**: For fp16 throughput, keep data on the GPU (PyTorch DLPack). The NumPy path includes H2D/D2H copies and is orders of magnitude slower.
-
-#### **Supported Tensor Core Sizes:**
-
-All power-of-2 sizes from **256 to 32768** use optimized Tensor Core kernels on GPUs with compute capability 8.0 through 9.x:
-- n=256: Meta-inspired kernel (chunks_per_warp=1, 1 warp/block)
-- n=512: Meta-inspired kernel (chunks_per_warp=2, 1 warp/block)
-- n=1024: Meta-inspired kernel (chunks_per_warp=2, 2 warps/block)
-- n=2048: Meta-inspired kernel (chunks_per_warp=2, 4 warps/block)
-- n=4096: Meta-inspired kernel (chunks_per_warp=2, 8 warps/block)
-- n=8192: Meta-inspired kernel (chunks_per_warp=2, 16 warps/block)
-- n=16384: Meta-inspired kernel (chunks_per_warp=4, 16 warps/block)
-- n=32768: Meta-inspired kernel (chunks_per_warp=8, 16 warps/block)
-
-Sizes outside this range fall back to standard GPU kernels (slower but still faster than CPU).
-
-#### **Runtime Warning:**
-
-When the fp16 Tensor Core path first runs, the library prints a one-time warning to stderr:
-
-```
-╔═══════════════════════════════════════════════════════════════════════════╗
-║ FP16 Tensor Core Precision Warning                                        ║
-╠═══════════════════════════════════════════════════════════════════════════╣
-║ • FP16 provides 25-36× speedup but sacrifices integer exactness           ║
-║ • Expected behavior: ~12% of results differ by ±1 to ±4 from exact        ║
-║ • Maximum error: ±4 integers (typically ±1)                               ║
-║ • Relative error: < 0.1% for values in typical range                      ║
-║                                                                           ║
-║ Use cases:                                                                ║
-║   ✓ Machine learning (inference/training)                                 ║
-║   ✓ Signal processing (approximate transforms)                            ║
-║   ✗ Cryptanalysis (use fp32 or fp64 for bit-exact results)                ║
-║                                                                           ║
-║ To suppress: set FWHT_SILENCE_FP16_WARNING=1 environment variable         ║
-╚═══════════════════════════════════════════════════════════════════════════╝
-```
-
-**To suppress:**
-```python
-import os
-os.environ['FWHT_SILENCE_FP16_WARNING'] = '1'
-import pyfwht
-```
-
-Or in bash:
-```bash
-export FWHT_SILENCE_FP16_WARNING=1
-python your_script.py
-```
-
-#### **Verification:**
-
-For Boolean ±1 inputs, GPU fp32 results are **bit-exact** with CPU int32 (up to n = 2^24), which shows that the fp16 differences come from FP16 rounding, not from algorithmic bugs.
+The default library produces no precision warning. With `FWHT_LOG_DISPATCH=1`,
+it prints an FP16 diagnostic once per calling thread. The optional
+`FWHT_SILENCE_FP16_WARNING=1` setting suppresses that diagnostic.
 
 ## Examples
 

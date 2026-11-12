@@ -4,7 +4,7 @@
 #define USE_CUDA
 #endif
 
-#include "../../src/fwht_internal.h"
+#include "fwht_cuda.h"
 #include "simon32_exact.h"
 
 #include <cuda_runtime.h>
@@ -306,7 +306,7 @@ static fwht_status_t simon32_gpu_build_codebook(const simon32_exact_key_t* sched
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -394,7 +394,7 @@ static fwht_status_t simon32_gpu_dl_output_spectrum_from_input_difference(
         (use_codebook != 0 && use_codebook != 1)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -521,7 +521,7 @@ static fwht_status_t simon32_gpu_cube_output_xor(const simon32_exact_key_t* sche
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -638,7 +638,7 @@ static fwht_status_t simon32_gpu_cube_divisibility(
         }
     }
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -796,14 +796,14 @@ cleanup:
 
 extern "C" {
 
-fwht_status_t fwht_simon32_gpu_build_forward_codebook(const simon32_exact_key_t* schedule,
+fwht_status_t fwhtc_simon32_gpu_build_forward_codebook(const simon32_exact_key_t* schedule,
                                                        uint32_t* codebook,
                                                        size_t codebook_length,
                                                        int gpu_device) {
     return simon32_gpu_build_codebook(schedule, codebook, codebook_length, gpu_device, false);
 }
 
-fwht_status_t fwht_simon32_gpu_dl_output_spectrum_from_input_difference(
+fwht_status_t fwhtc_simon32_gpu_dl_output_spectrum_from_input_difference(
     const simon32_exact_key_t* schedule,
     uint32_t input_difference,
     int use_codebook,
@@ -818,14 +818,14 @@ fwht_status_t fwht_simon32_gpu_dl_output_spectrum_from_input_difference(
                                                                  gpu_device);
 }
 
-fwht_status_t fwht_simon32_gpu_build_inverse_codebook(const simon32_exact_key_t* schedule,
+fwht_status_t fwhtc_simon32_gpu_build_inverse_codebook(const simon32_exact_key_t* schedule,
                                                        uint32_t* codebook,
                                                        size_t codebook_length,
                                                        int gpu_device) {
     return simon32_gpu_build_codebook(schedule, codebook, codebook_length, gpu_device, true);
 }
 
-fwht_status_t fwht_simon32_gpu_cube_output_xor(const simon32_exact_key_t* schedule,
+fwht_status_t fwhtc_simon32_gpu_cube_output_xor(const simon32_exact_key_t* schedule,
                                                 uint32_t cube_base,
                                                 uint32_t cube_mask,
                                                 uint32_t* out_output_xor,
@@ -837,7 +837,7 @@ fwht_status_t fwht_simon32_gpu_cube_output_xor(const simon32_exact_key_t* schedu
                                        gpu_device);
 }
 
-fwht_status_t fwht_simon32_gpu_cube_divisibility(
+fwht_status_t fwhtc_simon32_gpu_cube_divisibility(
     const simon32_exact_key_t* schedules,
     size_t key_count,
     uint32_t cube_base,

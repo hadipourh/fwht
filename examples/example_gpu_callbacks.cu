@@ -5,14 +5,17 @@
  * on the GPU using callbacks. This eliminates redundant memory transfers
  * and separate kernel launches.
  *
- * Compile with:
- *   nvcc -O3 -I../include example_gpu_callbacks.cu -L../lib -lfwht -o example_gpu_callbacks
+ * Build from the repository root with:
+ *   make example-gpu-callbacks
+ *   ./build/example_gpu_callbacks
+ * This links the callback and library kernels together through the relocatable
+ * libfwht_callbacks.a archive. Linking against libfwht.so cannot do this.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <cuda_runtime.h>
-#include "../include/fwht.h"
+#include "fwht_cuda.h"
 
 /* Example: XOR preprocessing - apply mask before transform */
 __device__ int32_t preprocess_xor(int32_t value, size_t index, void* params) {
@@ -140,7 +143,6 @@ int main(void) {
     printf("Summary:\n");
     printf("  - Callbacks allow fusing custom ops with FWHT on GPU\n");
     printf("  - Eliminates separate kernel launches and memory transfers\n");
-    printf("  - Expected performance gain: 10-20%% for fused operations\n");
     printf("=============================================================\n");
     
     /* Cleanup */

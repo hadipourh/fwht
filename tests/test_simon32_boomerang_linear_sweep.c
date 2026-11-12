@@ -78,7 +78,7 @@ int main(void) {
     options.key_is_set = true;
     options.key = UINT64_C(0x1918111009080100);
     options.top_k = 1u;
-    options.discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+    options.discovery_mode = SWEEP_DISCOVERY_RMS;
     entries[0].mask = UINT32_C(0x00000004);
     entries[0].value = 0.25;
     entries[0].score = 0.25;

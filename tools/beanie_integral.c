@@ -57,36 +57,36 @@ static int beanie_integral_init_key_le64(beanie_exact_ushape_key_t* schedule,
                                         beanie_integral_rounds_r2);
 }
 
-#define SIMON32_INTEGRAL_CIPHER_HEADER "../ciphers/beanie/beanie_exact.h"
-#define SIMON32_INTEGRAL_CIPHER_NAME "BEANIE U-shape"
-#define SIMON32_INTEGRAL_ROUNDS_RANGE "[1, 9]"
-#define SIMON32_INTEGRAL_CSV_EXTRA_HEADER "rounds_r1,rounds_r2,total_rounds,round_window,"
-#define SIMON32_INTEGRAL_CSV_SAMPLE_HEADER \
+#define INTEGRAL_CIPHER_HEADER "../ciphers/beanie/beanie_exact.h"
+#define INTEGRAL_CIPHER_NAME "BEANIE U-shape"
+#define INTEGRAL_ROUNDS_RANGE "[1, 9]"
+#define INTEGRAL_CSV_EXTRA_HEADER "rounds_r1,rounds_r2,total_rounds,round_window,"
+#define INTEGRAL_CSV_SAMPLE_HEADER \
     "key_tweak_mode,key_tweak_tuple_seed,num_configurations"
-#define SIMON32_INTEGRAL_SINGLE_SAMPLE_MODE "single_configuration"
-#define SIMON32_INTEGRAL_RANDOM_SAMPLE_MODE(options) \
+#define INTEGRAL_SINGLE_SAMPLE_MODE "single_configuration"
+#define INTEGRAL_RANDOM_SAMPLE_MODE(options) \
     ((void)(options), "sampled_configurations")
-#define SIMON32_INTEGRAL_SAMPLE_SINGULAR "configuration"
-#define SIMON32_INTEGRAL_SAMPLE_PLURAL "configurations"
-#define SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options) \
+#define INTEGRAL_SAMPLE_SINGULAR "configuration"
+#define INTEGRAL_SAMPLE_PLURAL "configurations"
+#define INTEGRAL_CSV_EXTRA_FIELDS(output, options) \
     fprintf((output), "%u,%u,%u,bottom_suffix_v1,", beanie_integral_rounds_r1, \
             beanie_integral_rounds_r2, beanie_integral_total_rounds)
-#define SIMON32_INTEGRAL_REPORT_EXTRA(output) \
+#define INTEGRAL_REPORT_EXTRA(output) \
     fprintf((output), "rounds-r1: %u\nrounds-r2: %u\ntotal-rounds: %u\nround-window: bottom_suffix_v1\n", \
             beanie_integral_rounds_r1, beanie_integral_rounds_r2, beanie_integral_total_rounds)
-#define SIMON32_EXACT_BLOCK_BITS BEANIE_EXACT_BLOCK_BITS
-#define simon32_exact_key_t beanie_exact_ushape_key_t
-#define simon32_exact_rounds_supported beanie_exact_rounds_supported
-#define simon32_exact_hamming_weight beanie_exact_hamming_weight
-#define simon32_exact_domain_size beanie_exact_domain_size
-#define simon32_exact_required_spectrum_bytes beanie_exact_required_spectrum_bytes
-#define simon32_exact_init_key_le64 beanie_integral_init_key_le64
-#define simon32_exact_cube_output_xor beanie_exact_ushape_cube_output_xor
-#define simon32_exact_cube_output_histogram beanie_exact_ushape_cube_output_histogram
-#define simon32_exact_gpu_cube_divisibility beanie_exact_ushape_gpu_cube_divisibility
-#define simon32_exact_gpu_cube_output_xor beanie_exact_ushape_gpu_cube_output_xor
+#define INTEGRAL_BLOCK_BITS BEANIE_EXACT_BLOCK_BITS
+#define INTEGRAL_OP_KEY_T beanie_exact_ushape_key_t
+#define INTEGRAL_OP_ROUNDS_SUPPORTED beanie_exact_rounds_supported
+#define INTEGRAL_OP_HAMMING_WEIGHT beanie_exact_hamming_weight
+#define INTEGRAL_OP_DOMAIN_SIZE beanie_exact_domain_size
+#define INTEGRAL_OP_REQUIRED_SPECTRUM_BYTES beanie_exact_required_spectrum_bytes
+#define INTEGRAL_OP_INIT_KEY_LE64 beanie_integral_init_key_le64
+#define INTEGRAL_OP_CUBE_OUTPUT_XOR beanie_exact_ushape_cube_output_xor
+#define INTEGRAL_OP_CUBE_OUTPUT_HISTOGRAM beanie_exact_ushape_cube_output_histogram
+#define INTEGRAL_OP_GPU_CUBE_DIVISIBILITY beanie_exact_ushape_gpu_cube_divisibility
+#define INTEGRAL_OP_GPU_CUBE_OUTPUT_XOR beanie_exact_ushape_gpu_cube_output_xor
 #define main beanie_integral_engine_main
-#include "simon32_integral.c"
+#include "integral_cli_template.h"
 #undef main
 
 static int beanie_integral_parse_rounds(const char* text, unsigned int* out_rounds) {

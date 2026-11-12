@@ -2,7 +2,7 @@
 #define USE_CUDA
 #endif
 
-#include "../../src/fwht_internal.h"
+#include "fwht_cuda.h"
 #include "rc532_exact.h"
 
 #include <cuda_runtime.h>
@@ -471,7 +471,7 @@ static fwht_status_t rc532_gpu_prepare(const rc532_exact_key_t* schedule,
     }
 
     *out_subkeys = NULL;
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         fprintf(stderr, "RC5-32 GPU: unable to select CUDA device %d (%s).\n",
                 gpu_device, fwht_error_string(status));
@@ -1258,31 +1258,31 @@ struct rc532_gpu_linear_state {
 
 extern "C" {
 
-void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state);
-void fwht_rc532_gpu_linear_state_destroy(rc532_gpu_linear_state_t* state);
+void fwhtc_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state);
+void fwhtc_rc532_gpu_linear_state_destroy(rc532_gpu_linear_state_t* state);
 
-fwht_status_t fwht_rc532_gpu_linear_input_spectrum_from_output_mask(
+fwht_status_t fwhtc_rc532_gpu_linear_input_spectrum_from_output_mask(
     const rc532_exact_key_t* schedule, uint32_t output_mask, double* spectrum,
     size_t spectrum_length, int gpu_device) {
     return rc532_gpu_spectrum(schedule, output_mask, spectrum, spectrum_length, gpu_device,
                               RC532_GPU_LINEAR_INPUT);
 }
 
-fwht_status_t fwht_rc532_gpu_linear_output_spectrum_from_input_mask(
+fwht_status_t fwhtc_rc532_gpu_linear_output_spectrum_from_input_mask(
     const rc532_exact_key_t* schedule, uint32_t input_mask, double* spectrum,
     size_t spectrum_length, int gpu_device) {
     return rc532_gpu_spectrum(schedule, input_mask, spectrum, spectrum_length, gpu_device,
                               RC532_GPU_LINEAR_OUTPUT);
 }
 
-fwht_status_t fwht_rc532_gpu_dl_output_spectrum_from_input_difference(
+fwht_status_t fwhtc_rc532_gpu_dl_output_spectrum_from_input_difference(
     const rc532_exact_key_t* schedule, uint32_t input_difference, double* spectrum,
     size_t spectrum_length, int gpu_device) {
     return rc532_gpu_spectrum(schedule, input_difference, spectrum, spectrum_length, gpu_device,
                               RC532_GPU_DL_OUTPUT);
 }
 
-rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t selector_count,
+rc532_gpu_ddt_state_t* fwhtc_rc532_gpu_ddt_state_create(size_t selector_count,
                                                         int track_zero,
                                                         int track_v2,
                                                         int gpu_device) {
@@ -1297,7 +1297,7 @@ rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t selector_count,
     if (selector_count == 0u || (track_zero == 0 && track_v2 == 0)) {
         return NULL;
     }
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return NULL;
     }
@@ -1320,13 +1320,13 @@ rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t selector_count,
     error = cudaMalloc(reinterpret_cast<void**>(&state->d_subkeys),
                        RC532_EXACT_SUBKEY_COUNT * sizeof(*state->d_subkeys));
     if (error != cudaSuccess) {
-        fwht_rc532_gpu_ddt_state_destroy(state);
+        fwhtc_rc532_gpu_ddt_state_destroy(state);
         return NULL;
     }
     error = cudaMalloc(reinterpret_cast<void**>(&state->d_pair_counts),
                        domain_size * sizeof(*state->d_pair_counts));
     if (error != cudaSuccess) {
-        fwht_rc532_gpu_ddt_state_destroy(state);
+        fwhtc_rc532_gpu_ddt_state_destroy(state);
         return NULL;
     }
 
@@ -1336,14 +1336,14 @@ rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t selector_count,
         error = cudaMalloc(reinterpret_cast<void**>(&state->d_zero_survivors),
                            total_words * sizeof(uint64_t));
         if (error != cudaSuccess) {
-            fwht_rc532_gpu_ddt_state_destroy(state);
+            fwhtc_rc532_gpu_ddt_state_destroy(state);
             return NULL;
         }
         init_blocks = rc532_gpu_grid_size(static_cast<uint64_t>(total_words), properties, 65535u);
         rc532_ddt_auxiliary_initialize_zero_kernel<<<init_blocks, kRc532Threads>>>(
             state->d_zero_survivors, static_cast<uint64_t>(total_words));
         if (cudaGetLastError() != cudaSuccess) {
-            fwht_rc532_gpu_ddt_state_destroy(state);
+            fwhtc_rc532_gpu_ddt_state_destroy(state);
             return NULL;
         }
     }
@@ -1356,25 +1356,25 @@ rc532_gpu_ddt_state_t* fwht_rc532_gpu_ddt_state_create(size_t selector_count,
                                total_elements * sizeof(uint8_t));
         }
         if (error != cudaSuccess) {
-            fwht_rc532_gpu_ddt_state_destroy(state);
+            fwhtc_rc532_gpu_ddt_state_destroy(state);
             return NULL;
         }
         init_blocks = rc532_gpu_grid_size(static_cast<uint64_t>(total_elements), properties, 65535u);
         rc532_ddt_auxiliary_initialize_v2_kernel<<<init_blocks, kRc532Threads>>>(
             state->d_min_v2, state->d_key_count_at_min_v2, static_cast<uint64_t>(total_elements));
         if (cudaGetLastError() != cudaSuccess) {
-            fwht_rc532_gpu_ddt_state_destroy(state);
+            fwhtc_rc532_gpu_ddt_state_destroy(state);
             return NULL;
         }
     }
     if (cudaDeviceSynchronize() != cudaSuccess) {
-        fwht_rc532_gpu_ddt_state_destroy(state);
+        fwhtc_rc532_gpu_ddt_state_destroy(state);
         return NULL;
     }
     return state;
 }
 
-void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
+void fwhtc_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
     if (state == NULL) {
         return;
     }
@@ -1387,7 +1387,7 @@ void fwht_rc532_gpu_ddt_state_destroy(rc532_gpu_ddt_state_t* state) {
     free(state);
 }
 
-void fwht_rc532_gpu_integral_v2_state_destroy(rc532_gpu_integral_v2_state_t* state) {
+void fwhtc_rc532_gpu_integral_v2_state_destroy(rc532_gpu_integral_v2_state_t* state) {
     if (state == NULL) {
         return;
     }
@@ -1398,7 +1398,7 @@ void fwht_rc532_gpu_integral_v2_state_destroy(rc532_gpu_integral_v2_state_t* sta
     free(state);
 }
 
-rc532_gpu_integral_v2_state_t* fwht_rc532_gpu_integral_v2_state_create(int gpu_device) {
+rc532_gpu_integral_v2_state_t* fwhtc_rc532_gpu_integral_v2_state_create(int gpu_device) {
     rc532_gpu_integral_v2_state_t* state;
     fwht_status_t status;
     cudaDeviceProp properties;
@@ -1406,7 +1406,7 @@ rc532_gpu_integral_v2_state_t* fwht_rc532_gpu_integral_v2_state_create(int gpu_d
     const size_t domain_size = static_cast<size_t>(kRc532DomainSize);
     unsigned int grid_size;
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS || cudaGetDeviceProperties(&properties, gpu_device) != cudaSuccess) {
         return NULL;
     }
@@ -1433,20 +1433,20 @@ rc532_gpu_integral_v2_state_t* fwht_rc532_gpu_integral_v2_state_create(int gpu_d
                            domain_size * sizeof(*state->d_key_count_at_min_v2));
     }
     if (error != cudaSuccess) {
-        fwht_rc532_gpu_integral_v2_state_destroy(state);
+        fwhtc_rc532_gpu_integral_v2_state_destroy(state);
         return NULL;
     }
     grid_size = rc532_gpu_grid_size(kRc532DomainSize, properties, 65535u);
     rc532_gpu_integral_v2_initialize_kernel<<<grid_size, kRc532Threads>>>(
         state->d_min_v2, state->d_key_count_at_min_v2, kRc532DomainSize);
     if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
-        fwht_rc532_gpu_integral_v2_state_destroy(state);
+        fwhtc_rc532_gpu_integral_v2_state_destroy(state);
         return NULL;
     }
     return state;
 }
 
-fwht_status_t fwht_rc532_gpu_integral_v2_state_update(
+fwht_status_t fwhtc_rc532_gpu_integral_v2_state_update(
     rc532_gpu_integral_v2_state_t* state,
     const rc532_exact_key_t* schedule,
     uint32_t cube_base,
@@ -1484,7 +1484,7 @@ cleanup:
     return status;
 }
 
-fwht_status_t fwht_rc532_gpu_integral_v2_state_finalize(
+fwht_status_t fwhtc_rc532_gpu_integral_v2_state_finalize(
     rc532_gpu_integral_v2_state_t* state,
     uint8_t* out_min_v2,
     uint8_t* out_key_count_at_min_v2) {
@@ -1504,7 +1504,7 @@ fwht_status_t fwht_rc532_gpu_integral_v2_state_finalize(
     return error == cudaSuccess ? FWHT_SUCCESS : rc532_gpu_report(error, __FILE__, __LINE__);
 }
 
-void fwht_rc532_gpu_linear_state_destroy(rc532_gpu_linear_state_t* state) {
+void fwhtc_rc532_gpu_linear_state_destroy(rc532_gpu_linear_state_t* state) {
     if (state == NULL) {
         return;
     }
@@ -1517,7 +1517,7 @@ void fwht_rc532_gpu_linear_state_destroy(rc532_gpu_linear_state_t* state) {
     free(state);
 }
 
-rc532_gpu_linear_state_t* fwht_rc532_gpu_linear_state_create(size_t selector_count,
+rc532_gpu_linear_state_t* fwhtc_rc532_gpu_linear_state_create(size_t selector_count,
                                                                int fixed_input_side,
                                                                int track_rms,
                                                                int track_zero,
@@ -1534,7 +1534,7 @@ rc532_gpu_linear_state_t* fwht_rc532_gpu_linear_state_create(size_t selector_cou
     if (selector_count == 0u || (track_rms == 0 && track_zero == 0 && track_v2 == 0)) {
         return NULL;
     }
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS || cudaGetDeviceProperties(&properties, gpu_device) != cudaSuccess) {
         return NULL;
     }
@@ -1592,13 +1592,13 @@ rc532_gpu_linear_state_t* fwht_rc532_gpu_linear_state_create(size_t selector_cou
         }
     }
     if (error != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
-        fwht_rc532_gpu_linear_state_destroy(state);
+        fwhtc_rc532_gpu_linear_state_destroy(state);
         return NULL;
     }
     return state;
 }
 
-fwht_status_t fwht_rc532_gpu_linear_state_update(rc532_gpu_linear_state_t* state,
+fwht_status_t fwhtc_rc532_gpu_linear_state_update(rc532_gpu_linear_state_t* state,
                                                   const rc532_exact_key_t* schedule,
                                                   uint32_t selector,
                                                   size_t local_index,
@@ -1650,7 +1650,7 @@ cleanup:
     return status;
 }
 
-fwht_status_t fwht_rc532_gpu_linear_state_finalize(
+fwht_status_t fwhtc_rc532_gpu_linear_state_finalize(
     rc532_gpu_linear_state_t* state,
     size_t key_count,
     double* out_rms_spectra,
@@ -1700,7 +1700,7 @@ fwht_status_t fwht_rc532_gpu_linear_state_finalize(
     return FWHT_SUCCESS;
 }
 
-fwht_status_t fwht_rc532_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,
+fwht_status_t fwhtc_rc532_gpu_ddt_state_update(rc532_gpu_ddt_state_t* state,
                                               const rc532_exact_key_t* schedule,
                                               uint32_t input_difference,
                                               size_t local_index,
@@ -1772,7 +1772,7 @@ cleanup:
     return status;
 }
 
-fwht_status_t fwht_rc532_gpu_ddt_state_finalize(rc532_gpu_ddt_state_t* state,
+fwht_status_t fwhtc_rc532_gpu_ddt_state_finalize(rc532_gpu_ddt_state_t* state,
                                                 uint64_t* out_zero_survivors,
                                                 uint8_t* out_min_v2,
                                                 uint8_t* out_key_count_at_min_v2) {
@@ -1806,7 +1806,7 @@ fwht_status_t fwht_rc532_gpu_ddt_state_finalize(rc532_gpu_ddt_state_t* state,
     return FWHT_SUCCESS;
 }
 
-fwht_status_t fwht_rc532_gpu_dl_pinned_coefficient(
+fwht_status_t fwhtc_rc532_gpu_dl_pinned_coefficient(
     const rc532_exact_key_t* schedule,
     uint32_t input_difference,
     uint32_t output_mask,
@@ -1816,7 +1816,7 @@ fwht_status_t fwht_rc532_gpu_dl_pinned_coefficient(
                                            out_coefficient, gpu_device);
 }
 
-fwht_status_t fwht_rc532_gpu_linear_pinned_correlation(
+fwht_status_t fwhtc_rc532_gpu_linear_pinned_correlation(
     const rc532_exact_key_t* schedule,
     uint32_t input_mask,
     uint32_t output_mask,
@@ -1826,13 +1826,13 @@ fwht_status_t fwht_rc532_gpu_linear_pinned_correlation(
                                                 out_correlation, gpu_device);
 }
 
-fwht_status_t fwht_rc532_gpu_cube_output_xor(const rc532_exact_key_t* schedule,
+fwht_status_t fwhtc_rc532_gpu_cube_output_xor(const rc532_exact_key_t* schedule,
                                               uint32_t cube_base, uint32_t cube_mask,
                                               uint32_t* out_output_xor, int gpu_device) {
     return rc532_gpu_cube_output_xor(schedule, cube_base, cube_mask, out_output_xor, gpu_device);
 }
 
-fwht_status_t fwht_rc532_gpu_cube_output_walsh(const rc532_exact_key_t* schedule,
+fwht_status_t fwhtc_rc532_gpu_cube_output_walsh(const rc532_exact_key_t* schedule,
                                                 uint32_t cube_base, uint32_t cube_mask,
                                                 double* out_walsh, size_t walsh_length,
                                                 int gpu_device) {
@@ -1895,7 +1895,7 @@ static fwht_status_t rc532_gpu_window_topk(rc532_gpu_window_kind kind,
         }
     }
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         fprintf(stderr, "RC5-16 GPU window-topk: unable to select CUDA device %d (%s).\n",
                 gpu_device, fwht_error_string(status));
@@ -2041,7 +2041,7 @@ cleanup:
     return status;
 }
 
-fwht_status_t fwht_rc532_gpu_dl_window_topk(const rc532_exact_key_t* schedules,
+fwht_status_t fwhtc_rc532_gpu_dl_window_topk(const rc532_exact_key_t* schedules,
                                             size_t key_count,
                                             uint32_t input_difference,
                                             rc532_exact_discovery_mode_t discovery_mode,
@@ -2056,7 +2056,7 @@ fwht_status_t fwht_rc532_gpu_dl_window_topk(const rc532_exact_key_t* schedules,
  * the largest RMS (or STABLE) correlation over the keys, for one fixed nonzero mask on the
  * other side. With fixed_input_side the input mask is fixed and the entries are output
  * masks; otherwise the output mask is fixed and the entries are input masks. */
-fwht_status_t fwht_rc532_gpu_linear_window_topk(const rc532_exact_key_t* schedules,
+fwht_status_t fwhtc_rc532_gpu_linear_window_topk(const rc532_exact_key_t* schedules,
                                                 size_t key_count,
                                                 uint32_t fixed_mask,
                                                 int fixed_input_side,

@@ -127,6 +127,7 @@ static void fwht_print_simd_banner(void) {
 }
 
 static void fwht_report_simd_mode(void) {
+    if (!fwht_logging_enabled()) return;
 #if defined(_WIN32)
     static LONG reported = 0;
     if (InterlockedCompareExchange(&reported, 1, 0) != 0) {
@@ -559,15 +560,8 @@ static void fwht_butterfly_f64(double* data, size_t n) {
 #define FWHT_OPENMP_DEFAULT_STAGE_THRESHOLD ((size_t)1 << 17)
 #define FWHT_OPENMP_DEFAULT_STAGE_CHUNK 0
 
-static size_t fwht_openmp_stage_threshold_cache = 0;
-static int fwht_openmp_stage_chunk_cache = 0;
 
 static size_t fwht_get_openmp_stage_threshold(void) {
-    size_t cached = fwht_openmp_stage_threshold_cache;
-    if (cached != 0) {
-        return cached;
-    }
-
     size_t threshold = FWHT_OPENMP_DEFAULT_STAGE_THRESHOLD;
     const char* env = getenv("FWHT_OMP_STAGE_THRESHOLD");
     if (env && *env) {
@@ -582,16 +576,10 @@ static size_t fwht_get_openmp_stage_threshold(void) {
         threshold = 2u;
     }
 
-    fwht_openmp_stage_threshold_cache = threshold;
     return threshold;
 }
 
 static int fwht_get_openmp_stage_chunk(void) {
-    int cached = fwht_openmp_stage_chunk_cache;
-    if (cached != 0) {
-        return cached;
-    }
-
     int chunk = FWHT_OPENMP_DEFAULT_STAGE_CHUNK;
     const char* env = getenv("FWHT_OMP_STAGE_CHUNK");
     if (env && *env) {
@@ -602,7 +590,6 @@ static int fwht_get_openmp_stage_chunk(void) {
         }
     }
 
-    fwht_openmp_stage_chunk_cache = chunk;
     return chunk;
 }
 
@@ -684,303 +671,13 @@ static int fwht_openmp_task_depth(int num_threads) {
     return log_threads + 2;
 }
 
-static void fwht_butterfly_i32_base(int32_t* data, size_t n) {
-    for (size_t h = 1; h < n; h *= 2) {
-        for (size_t i = 0; i < n; i += h * 2) {
-            size_t stride = h * 2;
-            if (i + stride < n) {
-#if defined(__GNUC__) || defined(__clang__)
-                __builtin_prefetch(data + i + stride, 1, 3);
-                __builtin_prefetch(data + i + stride + h, 1, 3);
-#endif
-            }
-            fwht_process_block_i32(data, i, h);
-        }
-    }
-}
+#define FWHT_SCALAR_T int32_t
+#define FWHT_SCALAR_SUFFIX i32
+#include "fwht_openmp_template.h"
 
-static void fwht_butterfly_i32_parallel_stage(int32_t* data, size_t n) {
-    #pragma omp parallel
-    {
-        int thread_count = omp_get_num_threads();
-        size_t tile_size = fwht_openmp_stage_tile_size(n, thread_count);
-        size_t tile_blocks = n / tile_size;
-        int tile_chunk = fwht_stage_chunk_for_blocks(tile_blocks, thread_count);
-
-        /* Bootstrap: each tile is a full WHT using the cache-oblivious
-         * recursive CPU kernel so that the per-tile work stays L2-resident. */
-        #pragma omp for schedule(static, tile_chunk)
-        for (size_t block = 0; block < tile_blocks; ++block) {
-            fwht_butterfly_i32_recursive_cpu(data + block * tile_size, tile_size);
-        }
-
-        /* Merge stages: butterfly between adjacent tiles, doubling each time. */
-        for (size_t stage_h = tile_size; stage_h < n; stage_h <<= 1) {
-            size_t stride = stage_h << 1;
-            size_t blocks = n / stride;
-
-            if (blocks >= (size_t)thread_count) {
-                int chunk = fwht_stage_chunk_for_blocks(blocks, thread_count);
-
-                #pragma omp for schedule(static, chunk)
-                for (size_t block = 0; block < blocks; ++block) {
-                    size_t base = block * stride;
-
-#if defined(__GNUC__) || defined(__clang__)
-                    if (block + 1 < blocks) {
-                        __builtin_prefetch(data + base + stride, 1, 3);
-                        __builtin_prefetch(data + base + stride + stage_h, 1, 3);
-                    }
-#endif
-                    fwht_process_range_i32(data + base, data + base + stage_h, stage_h);
-                }
-            } else {
-                size_t segments_per_block = fwht_stage_segments_per_block(stage_h,
-                                                                          blocks,
-                                                                          thread_count);
-                size_t segment_len = (stage_h + segments_per_block - 1u) / segments_per_block;
-                size_t total_segments = blocks * segments_per_block;
-
-                #pragma omp for schedule(static)
-                for (size_t segment = 0; segment < total_segments; ++segment) {
-                    size_t block = segment / segments_per_block;
-                    size_t segment_index = segment % segments_per_block;
-                    size_t offset = segment_index * segment_len;
-
-                    if (offset < stage_h) {
-                        size_t count = stage_h - offset;
-                        size_t base = block * stride + offset;
-
-                        if (count > segment_len) {
-                            count = segment_len;
-                        }
-                        fwht_process_range_i32(data + base,
-                                               data + base + stage_h,
-                                               count);
-                    }
-                }
-            }
-        }
-    }
-}
-
-static void fwht_combine_i32_parallel(int32_t* even,
-                                      int32_t* odd,
-                                      size_t count,
-                                      int depth,
-                                      int max_depth) {
-    if (count <= FWHT_RECURSIVE_CUTOFF || depth >= max_depth) {
-        fwht_process_range_i32(even, odd, count);
-        return;
-    }
-
-    size_t mid = count >> 1;
-
-    #pragma omp task shared(even, odd) if(depth < max_depth)
-    fwht_combine_i32_parallel(even, odd, mid, depth + 1, max_depth);
-
-    #pragma omp task shared(even, odd) if(depth < max_depth)
-    fwht_combine_i32_parallel(even + mid, odd + mid, count - mid, depth + 1, max_depth);
-
-    #pragma omp taskwait
-}
-
-static void fwht_butterfly_i32_recursive(int32_t* data, size_t n, int depth, int max_depth) {
-    if (n <= FWHT_RECURSIVE_CUTOFF) {
-        fwht_butterfly_i32_base(data, n);
-        return;
-    }
-
-    size_t half = n >> 1;
-
-    #pragma omp task shared(data) if(depth < max_depth)
-    fwht_butterfly_i32_recursive(data, half, depth + 1, max_depth);
-
-    #pragma omp task shared(data) if(depth < max_depth)
-    fwht_butterfly_i32_recursive(data + half, half, depth + 1, max_depth);
-
-    #pragma omp taskwait
-
-    fwht_combine_i32_parallel(data, data + half, half, depth, max_depth);
-}
-
-static void fwht_butterfly_i32_openmp(int32_t* data, size_t n) {
-    if (n < 2) {
-        return;
-    }
-
-#ifdef _OPENMP
-    if (omp_in_parallel()) {
-        fwht_butterfly_i32(data, n);
-        return;
-    }
-#endif
-
-    if (n >= fwht_get_openmp_stage_threshold()) {
-        fwht_butterfly_i32_parallel_stage(data, n);
-        return;
-    }
-
-    #pragma omp parallel
-    {
-        #pragma omp single
-        {
-            int num_threads = omp_get_num_threads();
-            int max_depth = fwht_openmp_task_depth(num_threads);
-
-            fwht_butterfly_i32_recursive(data, n, 0, max_depth);
-        }
-    }
-}
-
-static void fwht_butterfly_f64_base(double* data, size_t n) {
-    for (size_t h = 1; h < n; h <<= 1) {
-        for (size_t i = 0; i < n; i += h * 2) {
-            size_t stride = h * 2;
-            if (i + stride < n) {
-#if defined(__GNUC__) || defined(__clang__)
-                __builtin_prefetch(data + i + stride, 1, 3);
-                __builtin_prefetch(data + i + stride + h, 1, 3);
-#endif
-            }
-            fwht_process_block_f64(data, i, h);
-        }
-    }
-}
-
-static void fwht_butterfly_f64_parallel_stage(double* data, size_t n) {
-    #pragma omp parallel
-    {
-        int thread_count = omp_get_num_threads();
-        size_t tile_size = fwht_openmp_stage_tile_size(n, thread_count);
-        size_t tile_blocks = n / tile_size;
-        int tile_chunk = fwht_stage_chunk_for_blocks(tile_blocks, thread_count);
-
-        /* Bootstrap: each tile is a full WHT using the cache-oblivious
-         * recursive CPU kernel so that the per-tile work stays L2-resident. */
-        #pragma omp for schedule(static, tile_chunk)
-        for (size_t block = 0; block < tile_blocks; ++block) {
-            fwht_butterfly_f64_recursive_cpu(data + block * tile_size, tile_size);
-        }
-
-        /* Merge stages: butterfly between adjacent tiles, doubling each time. */
-        for (size_t stage_h = tile_size; stage_h < n; stage_h <<= 1) {
-            size_t stride = stage_h << 1;
-            size_t blocks = n / stride;
-
-            if (blocks >= (size_t)thread_count) {
-                int chunk = fwht_stage_chunk_for_blocks(blocks, thread_count);
-
-                #pragma omp for schedule(static, chunk)
-                for (size_t block = 0; block < blocks; ++block) {
-                    size_t base = block * stride;
-
-#if defined(__GNUC__) || defined(__clang__)
-                    if (block + 1 < blocks) {
-                        __builtin_prefetch(data + base + stride, 1, 3);
-                        __builtin_prefetch(data + base + stride + stage_h, 1, 3);
-                    }
-#endif
-                    fwht_process_range_f64(data + base, data + base + stage_h, stage_h);
-                }
-            } else {
-                size_t segments_per_block = fwht_stage_segments_per_block(stage_h,
-                                                                          blocks,
-                                                                          thread_count);
-                size_t segment_len = (stage_h + segments_per_block - 1u) / segments_per_block;
-                size_t total_segments = blocks * segments_per_block;
-
-                #pragma omp for schedule(static)
-                for (size_t segment = 0; segment < total_segments; ++segment) {
-                    size_t block = segment / segments_per_block;
-                    size_t segment_index = segment % segments_per_block;
-                    size_t offset = segment_index * segment_len;
-
-                    if (offset < stage_h) {
-                        size_t count = stage_h - offset;
-                        size_t base = block * stride + offset;
-
-                        if (count > segment_len) {
-                            count = segment_len;
-                        }
-                        fwht_process_range_f64(data + base,
-                                               data + base + stage_h,
-                                               count);
-                    }
-                }
-            }
-        }
-    }
-}
-
-static void fwht_combine_f64_parallel(double* even,
-                                      double* odd,
-                                      size_t count,
-                                      int depth,
-                                      int max_depth) {
-    if (count <= FWHT_RECURSIVE_CUTOFF || depth >= max_depth) {
-        fwht_process_range_f64(even, odd, count);
-        return;
-    }
-
-    size_t mid = count >> 1;
-
-    #pragma omp task shared(even, odd) if(depth < max_depth)
-    fwht_combine_f64_parallel(even, odd, mid, depth + 1, max_depth);
-
-    #pragma omp task shared(even, odd) if(depth < max_depth)
-    fwht_combine_f64_parallel(even + mid, odd + mid, count - mid, depth + 1, max_depth);
-
-    #pragma omp taskwait
-}
-
-static void fwht_butterfly_f64_recursive(double* data, size_t n, int depth, int max_depth) {
-    if (n <= FWHT_RECURSIVE_CUTOFF) {
-        fwht_butterfly_f64_base(data, n);
-        return;
-    }
-
-    size_t half = n >> 1;
-
-    #pragma omp task shared(data) if(depth < max_depth)
-    fwht_butterfly_f64_recursive(data, half, depth + 1, max_depth);
-
-    #pragma omp task shared(data) if(depth < max_depth)
-    fwht_butterfly_f64_recursive(data + half, half, depth + 1, max_depth);
-
-    #pragma omp taskwait
-
-    fwht_combine_f64_parallel(data, data + half, half, depth, max_depth);
-}
-
-static void fwht_butterfly_f64_openmp(double* data, size_t n) {
-    if (n < 2) {
-        return;
-    }
-
-#ifdef _OPENMP
-    if (omp_in_parallel()) {
-        fwht_butterfly_f64(data, n);
-        return;
-    }
-#endif
-
-    if (n >= fwht_get_openmp_stage_threshold()) {
-        fwht_butterfly_f64_parallel_stage(data, n);
-        return;
-    }
-
-    #pragma omp parallel
-    {
-        #pragma omp single
-        {
-            int num_threads = omp_get_num_threads();
-            int max_depth = fwht_openmp_task_depth(num_threads);
-
-            fwht_butterfly_f64_recursive(data, n, 0, max_depth);
-        }
-    }
-}
+#define FWHT_SCALAR_T double
+#define FWHT_SCALAR_SUFFIX f64
+#include "fwht_openmp_template.h"
 #endif /* _OPENMP */
 
 /* ============================================================================
@@ -1023,6 +720,7 @@ static void fwht_butterfly_i8(int8_t* data, size_t n) {
 fwht_status_t fwht_i32_cpu(int32_t* data, size_t n) {
     fwht_status_t status = validate_input(data, n);
     if (status != FWHT_SUCCESS) return status;
+    if (n > SIZE_MAX / sizeof(*data)) return FWHT_ERROR_INVALID_SIZE;
     
     fwht_butterfly_i32(data, n);
     return FWHT_SUCCESS;
@@ -1031,6 +729,7 @@ fwht_status_t fwht_i32_cpu(int32_t* data, size_t n) {
 fwht_status_t fwht_i32_cpu_safe(int32_t* data, size_t n) {
     fwht_status_t status = validate_input(data, n);
     if (status != FWHT_SUCCESS) return status;
+    if (n > SIZE_MAX / sizeof(*data)) return FWHT_ERROR_INVALID_SIZE;
     
     fwht_report_simd_mode();
     if (fwht_butterfly_i32_recursive_safe(data, n)) {
@@ -1042,6 +741,7 @@ fwht_status_t fwht_i32_cpu_safe(int32_t* data, size_t n) {
 fwht_status_t fwht_f64_cpu(double* data, size_t n) {
     fwht_status_t status = validate_input(data, n);
     if (status != FWHT_SUCCESS) return status;
+    if (n > SIZE_MAX / sizeof(*data)) return FWHT_ERROR_INVALID_SIZE;
 
     fwht_butterfly_f64(data, n);
     return FWHT_SUCCESS;
@@ -1064,6 +764,7 @@ fwht_status_t fwht_f64(double* data, size_t n) {
 fwht_status_t fwht_i8(int8_t* data, size_t n) {
     fwht_status_t status = validate_input(data, n);
     if (status != FWHT_SUCCESS) return status;
+    if (n > SIZE_MAX / sizeof(*data)) return FWHT_ERROR_INVALID_SIZE;
     
     fwht_butterfly_i8(data, n);
     return FWHT_SUCCESS;
@@ -1082,6 +783,7 @@ extern fwht_status_t fwht_f64_cuda(double* data, size_t n);
 fwht_status_t fwht_i32_backend(int32_t* data, size_t n, fwht_backend_t backend) {
     fwht_status_t status = validate_input(data, n);
     if (status != FWHT_SUCCESS) return status;
+    if (n > SIZE_MAX / sizeof(*data)) return FWHT_ERROR_INVALID_SIZE;
     
     /* Select backend */
     if (backend == FWHT_BACKEND_AUTO) {
@@ -1110,7 +812,7 @@ fwht_status_t fwht_i32_backend(int32_t* data, size_t n, fwht_backend_t backend) 
         case FWHT_BACKEND_OPENMP:
 #ifdef _OPENMP
             fwht_report_simd_mode();
-            fwht_butterfly_i32_openmp(data, n);
+            fwht_butterfly_i32_openmp(data, n, omp_get_max_threads());
             return FWHT_SUCCESS;
 #else
             return FWHT_ERROR_BACKEND_UNAVAILABLE;
@@ -1124,6 +826,7 @@ fwht_status_t fwht_i32_backend(int32_t* data, size_t n, fwht_backend_t backend) 
 fwht_status_t fwht_f64_backend(double* data, size_t n, fwht_backend_t backend) {
     fwht_status_t status = validate_input(data, n);
     if (status != FWHT_SUCCESS) return status;
+    if (n > SIZE_MAX / sizeof(*data)) return FWHT_ERROR_INVALID_SIZE;
     
     /* Select backend */
     if (backend == FWHT_BACKEND_AUTO) {
@@ -1145,7 +848,7 @@ fwht_status_t fwht_f64_backend(double* data, size_t n, fwht_backend_t backend) {
         case FWHT_BACKEND_OPENMP:
 #ifdef _OPENMP
             fwht_report_simd_mode();
-            fwht_butterfly_f64_openmp(data, n);
+            fwht_butterfly_f64_openmp(data, n, omp_get_max_threads());
             return FWHT_SUCCESS;
 #else
             return FWHT_ERROR_BACKEND_UNAVAILABLE;
@@ -1169,14 +872,12 @@ fwht_status_t fwht_f64_backend(double* data, size_t n, fwht_backend_t backend) {
 static inline void* fwht_aligned_alloc(size_t size) {
 #if defined(_WIN32)
     return _aligned_malloc(size, 64);
-#elif defined(__APPLE__) || defined(__FreeBSD__)
+#else
     void* ptr = NULL;
     if (posix_memalign(&ptr, 64, size) != 0) {
         return NULL;
     }
     return ptr;
-#else
-    return aligned_alloc(64, (size + 63) & ~63);
 #endif
 }
 
@@ -1189,7 +890,7 @@ static inline void fwht_aligned_free(void* ptr) {
 }
 
 int32_t* fwht_compute_i32(const int32_t* input, size_t n) {
-    if (validate_input(input, n) != FWHT_SUCCESS) return NULL;
+    if (validate_input(input, n) != FWHT_SUCCESS || n > SIZE_MAX / sizeof(int32_t)) return NULL;
     
     size_t bytes = n * sizeof(int32_t);
     int32_t* output = (int32_t*)fwht_aligned_alloc(bytes);
@@ -1202,7 +903,7 @@ int32_t* fwht_compute_i32(const int32_t* input, size_t n) {
 }
 
 double* fwht_compute_f64(const double* input, size_t n) {
-    if (validate_input(input, n) != FWHT_SUCCESS) return NULL;
+    if (validate_input(input, n) != FWHT_SUCCESS || n > SIZE_MAX / sizeof(double)) return NULL;
     
     size_t bytes = n * sizeof(double);
     double* output = (double*)fwht_aligned_alloc(bytes);
@@ -1215,13 +916,27 @@ double* fwht_compute_f64(const double* input, size_t n) {
 }
 
 int32_t* fwht_compute_i32_backend(const int32_t* input, size_t n, fwht_backend_t backend) {
-    (void)backend;
-    return fwht_compute_i32(input, n);
+    if (validate_input(input, n) != FWHT_SUCCESS || n > SIZE_MAX / sizeof(int32_t)) return NULL;
+    int32_t* output = (int32_t*)fwht_aligned_alloc(n * sizeof(int32_t));
+    if (output == NULL) return NULL;
+    memcpy(output, input, n * sizeof(int32_t));
+    if (fwht_i32_backend(output, n, backend) != FWHT_SUCCESS) {
+        fwht_aligned_free(output);
+        return NULL;
+    }
+    return output;
 }
 
 double* fwht_compute_f64_backend(const double* input, size_t n, fwht_backend_t backend) {
-    (void)backend;
-    return fwht_compute_f64(input, n);
+    if (validate_input(input, n) != FWHT_SUCCESS || n > SIZE_MAX / sizeof(double)) return NULL;
+    double* output = (double*)fwht_aligned_alloc(n * sizeof(double));
+    if (output == NULL) return NULL;
+    memcpy(output, input, n * sizeof(double));
+    if (fwht_f64_backend(output, n, backend) != FWHT_SUCCESS) {
+        fwht_aligned_free(output);
+        return NULL;
+    }
+    return output;
 }
 
 /*
@@ -1312,125 +1027,6 @@ fwht_status_t fwht_correlations(const uint8_t* bool_func, double* corr_out, size
  * ============================================================================ */
 
 /*
- * Helper: Compute WHT for bit-packed Boolean function (CPU, single-threaded)
- * NOTE: This is a reference implementation. Use fwht_boolean_packed_cpu_fast() for production.
- */
-__attribute__((unused))
-static fwht_status_t fwht_boolean_packed_cpu(const uint64_t* packed_bits, 
-                                               int32_t* wht_out, size_t n) {
-    if (packed_bits == NULL || wht_out == NULL) {
-        return FWHT_ERROR_NULL_POINTER;
-    }
-    if (!is_power_of_2(n) || n == 0) {
-        return FWHT_ERROR_INVALID_SIZE;
-    }
-    if (n > 65536) {
-        /* Limit to 64K elements (1024 uint64_t words) for reasonable memory */
-        return FWHT_ERROR_INVALID_SIZE;
-    }
-    
-    fwht_report_simd_mode();
-    
-    size_t n_words = (n + 63) / 64;  /* Number of uint64_t words needed */
-    
-    /*
-     * Bit-sliced WHT algorithm using popcount.
-     * 
-     * For each mask u, compute:
-     *   WHT[u] = Σ_{x=0}^{n-1} (-1)^{f(x) ⊕ popcount(u & x)}
-     * 
-     * Split into two sums based on f(x):
-     *   S_0 = Σ_{x:f(x)=0} (-1)^{popcount(u & x)}
-     *   S_1 = Σ_{x:f(x)=1} (-1)^{popcount(u & x)}
-     *   WHT[u] = S_0 - S_1
-     * 
-     * For efficient computation:
-     *   - Represent each sum as (count_even - count_odd)
-     *   - count_odd = popcount(u & f) for the bits where popcount is odd
-     *   - Use XOR to separate even/odd parity
-     */
-    for (size_t u = 0; u < n; ++u) {
-        int32_t correlation = 0;
-        
-        /* Process each 64-bit word of the packed truth table */
-        for (size_t w = 0; w < n_words; ++w) {
-            size_t word_offset = w * 64;
-            if (word_offset >= n) break;
-            
-            /* Create mask for this word's portion of u */
-            uint64_t u_mask = 0;
-            for (size_t b = 0; b < 64 && (word_offset + b) < n; ++b) {
-                size_t x = word_offset + b;
-                /* Set bit b if popcount(u & x) is odd */
-#if defined(__GNUC__) || defined(__clang__)
-                int parity = __builtin_popcountll(u & x) & 1;
-#else
-                /* Fallback popcount for MSVC */
-                uint64_t tmp = u & x;
-                int parity = 0;
-                while (tmp) {
-                    parity ^= 1;
-                    tmp &= tmp - 1;
-                }
-#endif
-                if (parity) {
-                    u_mask |= (1ULL << b);
-                }
-            }
-            
-            /* Count positions where f(x)=1 AND popcount(u&x) is odd */
-            uint64_t f_word = packed_bits[w];
-            uint64_t intersect = u_mask & f_word;
-            
-#if defined(__GNUC__) || defined(__clang__)
-            int count_f1_odd = __builtin_popcountll(intersect);
-            
-            /* Count positions where f(x)=0 AND popcount(u&x) is odd */
-            uint64_t intersect_f0 = u_mask & ~f_word;
-            int count_f0_odd = __builtin_popcountll(intersect_f0);
-#else
-            /* MSVC fallback */
-            int count_f1_odd = 0;
-            uint64_t tmp = intersect;
-            while (tmp) {
-                count_f1_odd++;
-                tmp &= tmp - 1;
-            }
-            
-            int count_f0_odd = 0;
-            tmp = u_mask & ~f_word;
-            while (tmp) {
-                count_f0_odd++;
-                tmp &= tmp - 1;
-            }
-#endif
-            
-            /* 
-             * For positions where popcount(u&x) is odd:
-             *   - If f(x)=0: contributes -1 to WHT
-             *   - If f(x)=1: contributes -1 to WHT
-             * For positions where popcount(u&x) is even:
-             *   - If f(x)=0: contributes +1 to WHT
-             *   - If f(x)=1: contributes -1 to WHT (from signed representation)
-             * 
-             * Simplifies to: WHT[u] = n - 2*(count_f0_odd + count_f1_odd) - 2*count_f1_even
-             *                       = n - 2*count_f1_total - 2*count_f0_odd
-             */
-            correlation -= count_f0_odd;
-            correlation -= count_f1_odd;
-        }
-        
-        /* Convert from correlation count to WHT value
-         * WHT[u] = (even_count - odd_count) for f(x)=0 minus (even_count - odd_count) for f(x)=1
-         * With signed representation: 0→+1, 1→-1
-         */
-        wht_out[u] = (int32_t)n - 2 * (correlation + (int32_t)n/2);
-    }
-    
-    return FWHT_SUCCESS;
-}
-
-/*
  * Optimized bit-sliced Boolean WHT using matrix transpose approach.
  * This achieves O(n log n) complexity instead of O(n²).
  * 
@@ -1488,60 +1084,41 @@ fwht_status_t fwht_boolean_packed(const uint64_t* packed_bits, int32_t* wht_out,
 
 fwht_status_t fwht_boolean_packed_backend(const uint64_t* packed_bits, int32_t* wht_out,
                                            size_t n, fwht_backend_t backend) {
-    /* For now, only CPU backend is implemented */
+    if (!packed_bits || !wht_out) return FWHT_ERROR_NULL_POINTER;
+    if (!fwht_is_power_of_2(n) || n > 65536) return FWHT_ERROR_INVALID_SIZE;
+    if (backend == FWHT_BACKEND_AUTO) backend = fwht_recommend_backend(n);
     if (backend == FWHT_BACKEND_GPU) {
 #ifdef USE_CUDA
-    return fwht_boolean_packed_cuda(packed_bits, wht_out, n);
+        return fwht_boolean_packed_cuda(packed_bits, wht_out, n);
 #else
         return FWHT_ERROR_BACKEND_UNAVAILABLE;
 #endif
     }
-    
-    return fwht_boolean_packed_cpu_fast(packed_bits, wht_out, n);
+    if (backend != FWHT_BACKEND_CPU && backend != FWHT_BACKEND_OPENMP &&
+        backend != FWHT_BACKEND_CPU_SAFE) return FWHT_ERROR_INVALID_ARGUMENT;
+    if (backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) return FWHT_ERROR_BACKEND_UNAVAILABLE;
+    for (size_t i = 0; i < n; ++i)
+        wht_out[i] = ((packed_bits[i / 64] >> (i % 64)) & 1u) ? -1 : 1;
+    return fwht_i32_backend(wht_out, n, backend);
 }
 
 fwht_status_t fwht_boolean_batch(const uint64_t** packed_batch, int32_t** wht_batch,
                                   size_t n, size_t batch_size) {
-    if (packed_batch == NULL || wht_batch == NULL) {
-        return FWHT_ERROR_NULL_POINTER;
-    }
-    if (batch_size == 0) {
-        return FWHT_ERROR_INVALID_ARGUMENT;
-    }
-    
-#ifdef FWHT_ENABLE_OPENMP
-    /* Parallelize batch processing with OpenMP */
-    int success = 1;
-    fwht_status_t first_error = FWHT_SUCCESS;
-    
-    #pragma omp parallel for if(batch_size > 1)
+    if (!packed_batch || !wht_batch) return FWHT_ERROR_NULL_POINTER;
+    if (batch_size == 0 || batch_size > PTRDIFF_MAX) return FWHT_ERROR_INVALID_ARGUMENT;
+    if (!fwht_is_power_of_2(n) || n > 65536u) return FWHT_ERROR_INVALID_SIZE;
     for (size_t i = 0; i < batch_size; ++i) {
-        if (success) {  /* Skip if another thread failed */
-            fwht_status_t status = fwht_boolean_packed(packed_batch[i], wht_batch[i], n);
-            if (status != FWHT_SUCCESS) {
-                #pragma omp critical
-                {
-                    if (success) {
-                        success = 0;
-                        first_error = status;
-                    }
-                }
-            }
-        }
+        if (!packed_batch[i] || !wht_batch[i]) return FWHT_ERROR_NULL_POINTER;
     }
-    
-    return first_error;
-#else
-    /* Sequential fallback */
-    for (size_t i = 0; i < batch_size; ++i) {
-        fwht_status_t status = fwht_boolean_packed(packed_batch[i], wht_batch[i], n);
-        if (status != FWHT_SUCCESS) {
-            return status;
-        }
-    }
-    
-    return FWHT_SUCCESS;
+    int result = FWHT_SUCCESS;
+#ifdef _OPENMP
+    #pragma omp parallel for reduction(max:result) if(batch_size > 1 && !omp_in_parallel())
 #endif
+    for (size_t i = 0; i < batch_size; ++i) {
+        int status = (int)fwht_boolean_packed(packed_batch[i], wht_batch[i], n);
+        if (status > result) result = status;
+    }
+    return (fwht_status_t)result;
 }
 
 /* ============================================================================
@@ -1569,54 +1146,6 @@ struct fwht_context {
 #endif
 };
 
-static int fwht_i32_views_are_contiguous(int32_t** data_array,
-                                         size_t n,
-                                         int batch_size,
-                                         int32_t** out_base) {
-    int32_t* base;
-    int i;
-
-    if (data_array == NULL || batch_size <= 0 || data_array[0] == NULL) {
-        return 0;
-    }
-
-    base = data_array[0];
-    for (i = 0; i < batch_size; ++i) {
-        if (data_array[i] != base + (size_t)i * n) {
-            return 0;
-        }
-    }
-
-    if (out_base != NULL) {
-        *out_base = base;
-    }
-    return 1;
-}
-
-static int fwht_f64_views_are_contiguous(double** data_array,
-                                         size_t n,
-                                         int batch_size,
-                                         double** out_base) {
-    double* base;
-    int i;
-
-    if (data_array == NULL || batch_size <= 0 || data_array[0] == NULL) {
-        return 0;
-    }
-
-    base = data_array[0];
-    for (i = 0; i < batch_size; ++i) {
-        if (data_array[i] != base + (size_t)i * n) {
-            return 0;
-        }
-    }
-
-    if (out_base != NULL) {
-        *out_base = base;
-    }
-    return 1;
-}
-
 #ifdef USE_CUDA
 static fwht_status_t fwht_context_ensure_gpu_capacity(fwht_context_t* ctx,
                                                       size_t n,
@@ -1631,11 +1160,6 @@ static fwht_status_t fwht_context_ensure_gpu_capacity(fwht_context_t* ctx,
 
     selected_device = ctx->config.gpu_device;
 
-    status = fwht_cuda_select_device(selected_device);
-    if (status != FWHT_SUCCESS) {
-        return status;
-    }
-
     if (ctx->gpu_ctx != NULL &&
         ctx->gpu_ctx_device == selected_device &&
         ctx->gpu_ctx_max_n >= n &&
@@ -1643,10 +1167,17 @@ static fwht_status_t fwht_context_ensure_gpu_capacity(fwht_context_t* ctx,
         return FWHT_SUCCESS;
     }
 
+    int previous_device;
+    if (cudaGetDevice(&previous_device) != cudaSuccess) return FWHT_ERROR_CUDA;
+    status = fwht_gpu_select_device(selected_device);
+    if (status != FWHT_SUCCESS) return status;
     next_ctx = fwht_gpu_context_create(n, batch_size);
-    if (next_ctx == NULL) {
-        return fwht_has_gpu() ? FWHT_ERROR_OUT_OF_MEMORY : FWHT_ERROR_BACKEND_UNAVAILABLE;
+    cudaError_t restore = cudaSetDevice(previous_device);
+    if (restore != cudaSuccess) {
+        fwht_gpu_context_destroy(next_ctx);
+        return FWHT_ERROR_CUDA;
     }
+    if (next_ctx == NULL) return FWHT_ERROR_OUT_OF_MEMORY;
 
     fwht_gpu_context_destroy(ctx->gpu_ctx);
     ctx->gpu_ctx = next_ctx;
@@ -1654,42 +1185,6 @@ static fwht_status_t fwht_context_ensure_gpu_capacity(fwht_context_t* ctx,
     ctx->gpu_ctx_max_batch_size = batch_size;
     ctx->gpu_ctx_device = selected_device;
     return FWHT_SUCCESS;
-}
-#endif
-
-#ifdef _OPENMP
-typedef struct {
-    bool active;
-    int old_dynamic;
-    int old_num_threads;
-} fwht_openmp_scope_t;
-
-static void fwht_openmp_scope_begin(fwht_openmp_scope_t* scope,
-                                    fwht_backend_t backend,
-                                    int num_threads) {
-    scope->active = false;
-    scope->old_dynamic = 0;
-    scope->old_num_threads = 0;
-
-    if (backend != FWHT_BACKEND_OPENMP || num_threads <= 0 || !fwht_has_openmp()) {
-        return;
-    }
-
-    scope->active = true;
-    scope->old_dynamic = omp_get_dynamic();
-    scope->old_num_threads = omp_get_max_threads();
-
-    omp_set_dynamic(0);
-    omp_set_num_threads(num_threads);
-}
-
-static void fwht_openmp_scope_end(const fwht_openmp_scope_t* scope) {
-    if (!scope->active) {
-        return;
-    }
-
-    omp_set_dynamic(scope->old_dynamic);
-    omp_set_num_threads(scope->old_num_threads);
 }
 #endif
 
@@ -1703,6 +1198,8 @@ fwht_config_t fwht_default_config(void) {
 }
 
 fwht_context_t* fwht_create_context(const fwht_config_t* config) {
+    if (config && (config->backend < FWHT_BACKEND_AUTO || config->backend > FWHT_BACKEND_GPU ||
+                   config->num_threads < 0 || config->gpu_device < 0)) return NULL;
     fwht_context_t* ctx = (fwht_context_t*)malloc(sizeof(fwht_context_t));
     if (ctx == NULL) return NULL;
 
@@ -1735,387 +1232,152 @@ void fwht_destroy_context(fwht_context_t* ctx) {
     }
 }
 
+/* Shared validation/dispatch for every context entry point. Pointer batches
+ * must contain disjoint arrays. A context requires external serialization. */
+static void* fwht_context_row(void* data, void* pointers, size_t row_bytes,
+                              size_t index, bool is_f64) {
+    if (pointers != NULL) {
+        return is_f64 ? (void*)((double**)pointers)[index]
+                      : (void*)((int32_t**)pointers)[index];
+    }
+    return (unsigned char*)data + (size_t)index * row_bytes;
+}
+
+static fwht_status_t fwht_context_batch(fwht_context_t* ctx, void* data,
+                                       void* pointers, size_t n,
+                                       size_t batch_size, bool is_f64) {
+    const size_t element_bytes = is_f64 ? sizeof(double) : sizeof(int32_t);
+    fwht_backend_t backend = ctx ? ctx->config.backend : FWHT_BACKEND_AUTO;
+    fwht_status_t status = FWHT_SUCCESS;
+    if (data == NULL && pointers == NULL) return FWHT_ERROR_NULL_POINTER;
+    if (batch_size == 0) return FWHT_ERROR_INVALID_ARGUMENT;
+    if ((pointers && batch_size > SIZE_MAX / sizeof(void*)) ||
+        !fwht_is_power_of_2(n) || n > SIZE_MAX / element_bytes / (size_t)batch_size)
+        return FWHT_ERROR_INVALID_SIZE;
+    if (ctx && ctx->config.normalize && !is_f64) return FWHT_ERROR_INVALID_ARGUMENT;
+    const size_t row_bytes = n * element_bytes;
+    for (size_t i = 0; i < batch_size; ++i) {
+        if (fwht_context_row(data, pointers, row_bytes, i, is_f64) == NULL)
+            return FWHT_ERROR_NULL_POINTER;
+    }
+    if (backend == FWHT_BACKEND_AUTO)
+        backend = fwht_recommend_batch_backend(n, (size_t)batch_size);
+    if (backend < FWHT_BACKEND_CPU || backend > FWHT_BACKEND_GPU ||
+        (backend == FWHT_BACKEND_CPU_SAFE && is_f64) ||
+        (backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) ||
+        (backend == FWHT_BACKEND_GPU && !fwht_has_gpu()))
+        return FWHT_ERROR_BACKEND_UNAVAILABLE;
+
+#ifdef USE_CUDA
+    if (backend == FWHT_BACKEND_GPU) {
+        void* buffer = data;
+        bool allocated = false;
+        if (pointers) {
+            /* Compare addresses, not out-of-bounds C pointer arithmetic. */
+            buffer = fwht_context_row(NULL, pointers, row_bytes, 0, is_f64);
+            bool contiguous = true;
+            for (size_t i = 1; i < batch_size; ++i) {
+                const size_t offset = (size_t)i * row_bytes;
+                if ((uintptr_t)buffer > UINTPTR_MAX - offset ||
+                    (uintptr_t)fwht_context_row(NULL, pointers, row_bytes, i, is_f64) !=
+                    (uintptr_t)buffer + offset) contiguous = false;
+            }
+            if (!contiguous) {
+                buffer = malloc(row_bytes * (size_t)batch_size);
+                if (!buffer) return FWHT_ERROR_OUT_OF_MEMORY;
+                allocated = true;
+                for (size_t i = 0; i < batch_size; ++i)
+                    memcpy((unsigned char*)buffer + (size_t)i * row_bytes,
+                           fwht_context_row(NULL, pointers, row_bytes, i, is_f64), row_bytes);
+            }
+        }
+        if (ctx) {
+            status = fwht_context_ensure_gpu_capacity(ctx, n, (size_t)batch_size);
+            if (status == FWHT_SUCCESS) {
+                status = is_f64 ? fwht_gpu_context_compute_f64(ctx->gpu_ctx, (double*)buffer, n, (size_t)batch_size)
+                                : fwht_gpu_context_compute_i32(ctx->gpu_ctx, (int32_t*)buffer, n, (size_t)batch_size);
+            }
+        } else {
+            status = is_f64 ? fwht_batch_f64_cuda((double*)buffer, n, (size_t)batch_size)
+                            : fwht_batch_i32_cuda((int32_t*)buffer, n, (size_t)batch_size);
+        }
+        if (allocated) {
+            if (status == FWHT_SUCCESS) {
+                for (size_t i = 0; i < batch_size; ++i)
+                    memcpy(fwht_context_row(NULL, pointers, row_bytes, i, is_f64),
+                           (unsigned char*)buffer + (size_t)i * row_bytes, row_bytes);
+            }
+            free(buffer);
+        }
+    } else
+#endif
+#ifdef _OPENMP
+    if (backend == FWHT_BACKEND_OPENMP) {
+        const int threads = ctx && ctx->config.num_threads > 0
+            ? ctx->config.num_threads : omp_get_max_threads();
+        if (batch_size == 1) {
+            void* row = fwht_context_row(data, pointers, row_bytes, 0, is_f64);
+            if (is_f64) fwht_butterfly_f64_openmp((double*)row, n, threads);
+            else fwht_butterfly_i32_openmp((int32_t*)row, n, threads);
+        } else {
+            #pragma omp parallel for schedule(static) num_threads(threads) if(!omp_in_parallel())
+            for (size_t i = 0; i < batch_size; ++i) {
+                void* row = fwht_context_row(data, pointers, row_bytes, i, is_f64);
+                if (is_f64) fwht_butterfly_f64((double*)row, n);
+                else fwht_butterfly_i32((int32_t*)row, n);
+            }
+        }
+    } else
+#endif
+    {
+        for (size_t i = 0; i < batch_size; ++i) {
+            void* row = fwht_context_row(data, pointers, row_bytes, i, is_f64);
+            status = is_f64 ? fwht_f64_backend((double*)row, n, backend)
+                            : fwht_i32_backend((int32_t*)row, n, backend);
+            if (status != FWHT_SUCCESS) return status;
+        }
+    }
+    if (status == FWHT_SUCCESS && is_f64 && ctx && ctx->config.normalize) {
+        const double scale = 1.0 / sqrt((double)n);
+        for (size_t i = 0; i < batch_size; ++i) {
+            double* row = (double*)fwht_context_row(data, pointers, row_bytes, i, true);
+            for (size_t j = 0; j < n; ++j) row[j] *= scale;
+        }
+    }
+    return status;
+}
+
 fwht_status_t fwht_transform_i32(fwht_context_t* ctx, int32_t* data, size_t n) {
-    if (ctx == NULL) {
-        return fwht_i32(data, n);
-    }
-
-    fwht_backend_t backend = ctx->config.backend;
-    if (backend == FWHT_BACKEND_AUTO) {
-        backend = fwht_recommend_backend(n);
-    }
-
-#ifdef _OPENMP
-    fwht_openmp_scope_t scope;
-    fwht_openmp_scope_begin(&scope, backend, ctx->config.num_threads);
-    fwht_status_t status = fwht_i32_backend(data, n, backend);
-    fwht_openmp_scope_end(&scope);
-    return status;
-#else
-    return fwht_i32_backend(data, n, backend);
-#endif
+    return fwht_context_batch(ctx, data, NULL, n, 1, false);
 }
-
 fwht_status_t fwht_transform_f64(fwht_context_t* ctx, double* data, size_t n) {
-    if (ctx == NULL) {
-        return fwht_f64(data, n);
-    }
-
-    fwht_backend_t backend = ctx->config.backend;
-    if (backend == FWHT_BACKEND_AUTO) {
-        backend = fwht_recommend_backend(n);
-    }
-
-#ifdef _OPENMP
-    fwht_openmp_scope_t scope;
-    fwht_openmp_scope_begin(&scope, backend, ctx->config.num_threads);
-    fwht_status_t status = fwht_f64_backend(data, n, backend);
-    fwht_openmp_scope_end(&scope);
-    return status;
-#else
-    return fwht_f64_backend(data, n, backend);
-#endif
+    return fwht_context_batch(ctx, data, NULL, n, 1, true);
 }
-
-fwht_status_t fwht_batch_i32_contiguous(fwht_context_t* ctx,
-                                        int32_t* data,
-                                        size_t n,
-                                        int batch_size) {
-    fwht_backend_t backend;
-
-    if (data == NULL) return FWHT_ERROR_NULL_POINTER;
+fwht_status_t fwht_context_batch_i32(fwht_context_t* ctx, int32_t** data, size_t n, size_t batch_size) {
+    return fwht_context_batch(ctx, NULL, data, n, batch_size, false);
+}
+fwht_status_t fwht_batch_i32(fwht_context_t* ctx, int32_t** data, size_t n, int batch_size) {
     if (batch_size <= 0) return FWHT_ERROR_INVALID_ARGUMENT;
-    if (n == 0 || (n & (n - 1)) != 0) return FWHT_ERROR_INVALID_SIZE;
-
-    backend = (ctx != NULL) ? ctx->config.backend : FWHT_BACKEND_AUTO;
-    if (backend == FWHT_BACKEND_AUTO) {
-        backend = fwht_recommend_batch_backend(n, (size_t)batch_size);
-    }
-
-#ifdef USE_CUDA
-    if (backend == FWHT_BACKEND_GPU) {
-        if (ctx != NULL) {
-            fwht_status_t status = fwht_context_ensure_gpu_capacity(ctx, n, (size_t)batch_size);
-            if (status != FWHT_SUCCESS) {
-                return status;
-            }
-            return fwht_gpu_context_compute_i32(ctx->gpu_ctx, data, n, (size_t)batch_size);
-        }
-        return fwht_batch_i32_cuda(data, n, (size_t)batch_size);
-    }
-#endif
-
-#ifdef _OPENMP
-    if (backend == FWHT_BACKEND_OPENMP) {
-        fwht_status_t first_error = FWHT_SUCCESS;
-        fwht_openmp_scope_t scope;
-        fwht_openmp_scope_begin(&scope, backend, (ctx != NULL) ? ctx->config.num_threads : 0);
-
-    #if _OPENMP >= 200805
-        int old_max_active_levels = omp_get_max_active_levels();
-        if (old_max_active_levels < 1) {
-            old_max_active_levels = 1;
-        }
-        omp_set_max_active_levels(1);
-    #else
-        int old_nested = omp_get_nested();
-        omp_set_nested(0);
-    #endif
-
-        #pragma omp parallel for schedule(static)
-        for (int i = 0; i < batch_size; ++i) {
-            fwht_status_t status = fwht_i32_backend(data + (size_t)i * n, n, FWHT_BACKEND_CPU);
-            if (status != FWHT_SUCCESS) {
-                #pragma omp critical
-                {
-                    if (first_error == FWHT_SUCCESS) {
-                        first_error = status;
-                    }
-                }
-            }
-        }
-
-    #if _OPENMP >= 200805
-        omp_set_max_active_levels(old_max_active_levels);
-    #else
-        omp_set_nested(old_nested);
-    #endif
-
-        fwht_openmp_scope_end(&scope);
-        return first_error;
-    }
-#endif
-
-    for (int i = 0; i < batch_size; ++i) {
-        fwht_status_t status = fwht_i32_backend(data + (size_t)i * n, n, backend);
-        if (status != FWHT_SUCCESS) return status;
-    }
-
-    return FWHT_SUCCESS;
+    return fwht_context_batch_i32(ctx, data, n, (size_t)batch_size);
 }
-
-fwht_status_t fwht_batch_f64_contiguous(fwht_context_t* ctx,
-                                        double* data,
-                                        size_t n,
-                                        int batch_size) {
-    fwht_backend_t backend;
-
-    if (data == NULL) return FWHT_ERROR_NULL_POINTER;
+fwht_status_t fwht_context_batch_i32_contiguous(fwht_context_t* ctx, int32_t* data, size_t n, size_t batch_size) {
+    return fwht_context_batch(ctx, data, NULL, n, batch_size, false);
+}
+fwht_status_t fwht_batch_i32_contiguous(fwht_context_t* ctx, int32_t* data, size_t n, int batch_size) {
     if (batch_size <= 0) return FWHT_ERROR_INVALID_ARGUMENT;
-    if (n == 0 || (n & (n - 1)) != 0) return FWHT_ERROR_INVALID_SIZE;
-
-    backend = (ctx != NULL) ? ctx->config.backend : FWHT_BACKEND_AUTO;
-    if (backend == FWHT_BACKEND_AUTO) {
-        backend = fwht_recommend_batch_backend(n, (size_t)batch_size);
-    }
-
-#ifdef USE_CUDA
-    if (backend == FWHT_BACKEND_GPU) {
-        if (ctx != NULL) {
-            fwht_status_t status = fwht_context_ensure_gpu_capacity(ctx, n, (size_t)batch_size);
-            if (status != FWHT_SUCCESS) {
-                return status;
-            }
-            return fwht_gpu_context_compute_f64(ctx->gpu_ctx, data, n, (size_t)batch_size);
-        }
-        return fwht_batch_f64_cuda(data, n, (size_t)batch_size);
-    }
-#endif
-
-#ifdef _OPENMP
-    if (backend == FWHT_BACKEND_OPENMP) {
-        fwht_status_t first_error = FWHT_SUCCESS;
-        fwht_openmp_scope_t scope;
-        fwht_openmp_scope_begin(&scope, backend, (ctx != NULL) ? ctx->config.num_threads : 0);
-
-    #if _OPENMP >= 200805
-        int old_max_active_levels = omp_get_max_active_levels();
-        if (old_max_active_levels < 1) {
-            old_max_active_levels = 1;
-        }
-        omp_set_max_active_levels(1);
-    #else
-        int old_nested = omp_get_nested();
-        omp_set_nested(0);
-    #endif
-
-        #pragma omp parallel for schedule(static)
-        for (int i = 0; i < batch_size; ++i) {
-            fwht_status_t status = fwht_f64_backend(data + (size_t)i * n, n, FWHT_BACKEND_CPU);
-            if (status != FWHT_SUCCESS) {
-                #pragma omp critical
-                {
-                    if (first_error == FWHT_SUCCESS) {
-                        first_error = status;
-                    }
-                }
-            }
-        }
-
-    #if _OPENMP >= 200805
-        omp_set_max_active_levels(old_max_active_levels);
-    #else
-        omp_set_nested(old_nested);
-    #endif
-
-        fwht_openmp_scope_end(&scope);
-        return first_error;
-    }
-#endif
-
-    for (int i = 0; i < batch_size; ++i) {
-        fwht_status_t status = fwht_f64_backend(data + (size_t)i * n, n, backend);
-        if (status != FWHT_SUCCESS) return status;
-    }
-
-    return FWHT_SUCCESS;
+    return fwht_context_batch_i32_contiguous(ctx, data, n, (size_t)batch_size);
 }
-
-fwht_status_t fwht_batch_i32(fwht_context_t* ctx, int32_t** data_array, 
-                             size_t n, int batch_size) {
-    int32_t* contiguous_data = NULL;
-
-    if (data_array == NULL) return FWHT_ERROR_NULL_POINTER;
-    if (batch_size == 0) return FWHT_ERROR_INVALID_ARGUMENT;
-    if (fwht_i32_views_are_contiguous(data_array, n, batch_size, &contiguous_data)) {
-        return fwht_batch_i32_contiguous(ctx, contiguous_data, n, batch_size);
-    }
-    
-    fwht_backend_t backend = (ctx != NULL) ? ctx->config.backend : FWHT_BACKEND_AUTO;
-    
-    /* Auto-select backend if needed */
-    if (backend == FWHT_BACKEND_AUTO) {
-        backend = fwht_recommend_batch_backend(n, (size_t)batch_size);
-    }
-    
-#ifdef USE_CUDA
-    /* GPU batch: use optimized CUDA function that handles packing/unpacking */
-    if (backend == FWHT_BACKEND_GPU) {
-        /* Forward declaration for CUDA function */
-        extern fwht_status_t fwht_batch_i32_cuda_from_pointers(int32_t** data_array, 
-                                                                size_t n, size_t batch_size);
-        return fwht_batch_i32_cuda_from_pointers(data_array, n, batch_size);
-    }
-#endif
-    
-    /* CPU batch: parallelize with OpenMP if available */
-#ifdef _OPENMP
-    if (backend == FWHT_BACKEND_OPENMP) {
-        fwht_status_t first_error = FWHT_SUCCESS;
-        fwht_openmp_scope_t scope;
-        fwht_openmp_scope_begin(&scope, backend, (ctx != NULL) ? ctx->config.num_threads : 0);
-        
-        /* Disable nested parallelism to prevent deadlocks */
-    #if _OPENMP >= 200805
-        int old_max_active_levels = omp_get_max_active_levels();
-        if (old_max_active_levels < 1) {
-            old_max_active_levels = 1;
-        }
-        omp_set_max_active_levels(1);
-    #else
-        int old_nested = omp_get_nested();
-        omp_set_nested(0);
-    #endif
-        
-        /* Use CPU backend inside parallel region to avoid nested OpenMP calls */
-        #pragma omp parallel for schedule(static)
-        for (int i = 0; i < batch_size; ++i) {
-            fwht_status_t status = fwht_i32_backend(data_array[i], n, FWHT_BACKEND_CPU);
-            if (status != FWHT_SUCCESS) {
-                #pragma omp critical
-                {
-                    if (first_error == FWHT_SUCCESS) {
-                        first_error = status;
-                    }
-                }
-            }
-        }
-        
-        /* Restore nested parallelism setting */
-    #if _OPENMP >= 200805
-        omp_set_max_active_levels(old_max_active_levels);
-    #else
-        omp_set_nested(old_nested);
-    #endif
-
-        fwht_openmp_scope_end(&scope);
-        
-        return first_error;
-    }
-#endif
-    
-    /* Sequential fallback */
-    for (int i = 0; i < batch_size; ++i) {
-        fwht_status_t status = fwht_i32_backend(data_array[i], n, backend);
-        if (status != FWHT_SUCCESS) return status;
-    }
-    
-    return FWHT_SUCCESS;
+fwht_status_t fwht_context_batch_f64(fwht_context_t* ctx, double** data, size_t n, size_t batch_size) {
+    return fwht_context_batch(ctx, NULL, data, n, batch_size, true);
 }
-
-fwht_status_t fwht_batch_f64(fwht_context_t* ctx, double** data_array,
-                             size_t n, int batch_size) {
-    double* contiguous_data = NULL;
-
-    if (data_array == NULL) return FWHT_ERROR_NULL_POINTER;
-    if (batch_size == 0) return FWHT_ERROR_INVALID_ARGUMENT;
-    if (fwht_f64_views_are_contiguous(data_array, n, batch_size, &contiguous_data)) {
-        return fwht_batch_f64_contiguous(ctx, contiguous_data, n, batch_size);
-    }
-    
-    fwht_backend_t backend = (ctx != NULL) ? ctx->config.backend : FWHT_BACKEND_AUTO;
-    
-    /* Auto-select backend if needed */
-    if (backend == FWHT_BACKEND_AUTO) {
-        backend = fwht_recommend_batch_backend(n, (size_t)batch_size);
-    }
-    
-#ifdef USE_CUDA
-    /* GPU batch: use optimized CUDA function that handles packing/unpacking */
-    if (backend == FWHT_BACKEND_GPU) {
-        /* Forward declaration for CUDA function */
-        extern fwht_status_t fwht_batch_f64_cuda_from_pointers(double** data_array,
-                                                                size_t n, size_t batch_size);
-        return fwht_batch_f64_cuda_from_pointers(data_array, n, batch_size);
-    }
-#endif
-    
-    /* CPU batch: parallelize with OpenMP if available */
-#ifdef _OPENMP
-    if (backend == FWHT_BACKEND_OPENMP) {
-        fwht_status_t first_error = FWHT_SUCCESS;
-        fwht_openmp_scope_t scope;
-        fwht_openmp_scope_begin(&scope, backend, (ctx != NULL) ? ctx->config.num_threads : 0);
-        
-        /* Disable nested parallelism to prevent deadlocks */
-    #if _OPENMP >= 200805
-        int old_max_active_levels = omp_get_max_active_levels();
-        if (old_max_active_levels < 1) {
-            old_max_active_levels = 1;
-        }
-        omp_set_max_active_levels(1);
-    #else
-        int old_nested = omp_get_nested();
-        omp_set_nested(0);
-    #endif
-        
-        /* Use CPU backend inside parallel region to avoid nested OpenMP calls */
-        #pragma omp parallel for schedule(static)
-        for (int i = 0; i < batch_size; ++i) {
-            fwht_status_t status = fwht_f64_backend(data_array[i], n, FWHT_BACKEND_CPU);
-            if (status != FWHT_SUCCESS) {
-                #pragma omp critical
-                {
-                    if (first_error == FWHT_SUCCESS) {
-                        first_error = status;
-                    }
-                }
-            }
-        }
-        
-        /* Restore nested parallelism setting */
-    #if _OPENMP >= 200805
-        omp_set_max_active_levels(old_max_active_levels);
-    #else
-        omp_set_nested(old_nested);
-    #endif
-
-        fwht_openmp_scope_end(&scope);
-        
-        return first_error;
-    }
-#endif
-    
-    /* Sequential fallback */
-    for (int i = 0; i < batch_size; ++i) {
-        fwht_status_t status = fwht_f64_backend(data_array[i], n, backend);
-        if (status != FWHT_SUCCESS) return status;
-    }
-    
-    return FWHT_SUCCESS;
+fwht_status_t fwht_batch_f64(fwht_context_t* ctx, double** data, size_t n, int batch_size) {
+    if (batch_size <= 0) return FWHT_ERROR_INVALID_ARGUMENT;
+    return fwht_context_batch_f64(ctx, data, n, (size_t)batch_size);
 }
-
-#ifndef USE_CUDA
-fwht_status_t fwht_gpu_mask_correlation_u8(const uint8_t* points,
-                                           size_t point_stride,
-                                           const uint8_t* oracle_bits,
-                                           const uint8_t* masks,
-                                           size_t mask_stride,
-                                           size_t mask_count,
-                                           size_t sample_count,
-                                           size_t mask_bytes,
-                                           uint8_t tail_mask,
-                                           int64_t* out_sums) {
-    (void)points;
-    (void)point_stride;
-    (void)oracle_bits;
-    (void)masks;
-    (void)mask_stride;
-    (void)mask_count;
-    (void)sample_count;
-    (void)mask_bytes;
-    (void)tail_mask;
-    (void)out_sums;
-    return FWHT_ERROR_BACKEND_UNAVAILABLE;
+fwht_status_t fwht_context_batch_f64_contiguous(fwht_context_t* ctx, double* data, size_t n, size_t batch_size) {
+    return fwht_context_batch(ctx, data, NULL, n, batch_size, true);
 }
-#endif
+fwht_status_t fwht_batch_f64_contiguous(fwht_context_t* ctx, double* data, size_t n, int batch_size) {
+    if (batch_size <= 0) return FWHT_ERROR_INVALID_ARGUMENT;
+    return fwht_context_batch_f64_contiguous(ctx, data, n, (size_t)batch_size);
+}

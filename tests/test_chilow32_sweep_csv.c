@@ -37,7 +37,7 @@ static int expect_contains(const char* label, const char* text, const char* expe
 
 int main(void) {
     chilow32_sweep_options_t options;
-    speck32_sweep_top_entry_t entries[1] = {{UINT32_C(1), -0.25, 0.25, 0.25, 0.0}};
+    sweep_top_entry_t entries[1] = {{UINT32_C(1), -0.25, 0.25, 0.25, 0.0}};
     const chilow32_cli_parameters_t parameters[2] = {
         {UINT64_C(1), UINT64_C(2), UINT64_C(3)},
         {UINT64_C(4), UINT64_C(5), UINT64_C(6)}
@@ -115,7 +115,7 @@ int main(void) {
         fputs("# comment\n\n0x00000001\n0x00000003\n5\n", selectors_file);
         fclose(selectors_file);
 
-        file_selectors = speck32_sweep_read_selectors_file("chilow32_test_selectors.tmp",
+        file_selectors = sweep_read_selectors_file("chilow32_test_selectors.tmp",
                                                              &file_selector_count);
         if (file_selectors == NULL || file_selector_count != 3u ||
             file_selectors[0] != UINT32_C(0x00000001) ||
@@ -285,9 +285,9 @@ int main(void) {
     options.seed = UINT64_C(0x1234);
     options.fixed_input_side = true;
     options.top_k = 1u;
-    options.discovery_mode = SPECK32_SWEEP_DISCOVERY_STABLE;
+    options.discovery_mode = SWEEP_DISCOVERY_STABLE;
 
-    speck32_sweep_initialize_auxiliary(zero_survivors, min_walsh_v2, key_count_at_min_v2, 4u);
+    sweep_initialize_auxiliary(zero_survivors, min_walsh_v2, key_count_at_min_v2, 4u);
     chilow32_sweep_update_auxiliary(zero_survivors, min_walsh_v2, key_count_at_min_v2,
                                     raw_values, 4u);
     if ((zero_survivors[0] & (UINT64_C(1) << 1u)) == 0u ||
@@ -320,7 +320,7 @@ int main(void) {
         return 1;
     }
 
-    options.discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+    options.discovery_mode = SWEEP_DISCOVERY_RMS;
     chilow32_sweep_write_aux_header(output, CHILOW32_SWEEP_LINEAR, false, false);
     chilow32_sweep_write_zc_entry(output,
                                    &options,
@@ -357,7 +357,7 @@ int main(void) {
         return 1;
     }
 
-    options.discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+    options.discovery_mode = SWEEP_DISCOVERY_RMS;
     chilow32_sweep_write_ddt_aux_header(output, false, true);
     chilow32_sweep_write_ddt_v2_entry(output,
                                        &options,

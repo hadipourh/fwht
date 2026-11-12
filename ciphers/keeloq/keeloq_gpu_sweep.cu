@@ -10,7 +10,7 @@
 #define USE_CUDA
 #endif
 
-#include "../../src/fwht_internal.h"
+#include "fwht_cuda.h"
 #include "keeloq_exact.h"
 
 #include <cuda_runtime.h>
@@ -1682,9 +1682,9 @@ static fwht_status_t keeloq_prepare_common_buffers(keeloq_exact_gpu_context_t* c
 extern "C" {
 #endif
 
-void fwht_keeloq_gpu_context_destroy(keeloq_exact_gpu_context_t* ctx);
+void fwhtc_keeloq_gpu_context_destroy(keeloq_exact_gpu_context_t* ctx);
 
-keeloq_exact_gpu_context_t* fwht_keeloq_gpu_context_create(size_t spectrum_length,
+keeloq_exact_gpu_context_t* fwhtc_keeloq_gpu_context_create(size_t spectrum_length,
                                                              size_t max_chunk_size,
                                                              size_t max_top_k,
                                                              int gpu_device) {
@@ -1702,7 +1702,7 @@ keeloq_exact_gpu_context_t* fwht_keeloq_gpu_context_create(size_t spectrum_lengt
         return NULL;
     }
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         fprintf(stderr, "KeeLoq GPU context: unable to select CUDA device %d (%s).\n",
                 gpu_device, fwht_error_string(status));
@@ -1743,14 +1743,14 @@ keeloq_exact_gpu_context_t* fwht_keeloq_gpu_context_create(size_t spectrum_lengt
 
     status = keeloq_prepare_common_buffers(ctx, max_chunk_size, max_top_k, false, false);
     if (status != FWHT_SUCCESS) {
-        fwht_keeloq_gpu_context_destroy(ctx);
+        fwhtc_keeloq_gpu_context_destroy(ctx);
         return NULL;
     }
 
     return ctx;
 }
 
-void fwht_keeloq_gpu_context_destroy(keeloq_exact_gpu_context_t* ctx) {
+void fwhtc_keeloq_gpu_context_destroy(keeloq_exact_gpu_context_t* ctx) {
     if (ctx == NULL) {
         return;
     }
@@ -1864,7 +1864,7 @@ static fwht_status_t keeloq_gpu_linear_sweep_chunk_mode(keeloq_exact_gpu_context
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
-    status = fwht_cuda_select_device(ctx->gpu_device);
+    status = fwht_gpu_select_device(ctx->gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2135,7 +2135,7 @@ static fwht_status_t keeloq_gpu_dl_sweep_chunk_mode(keeloq_exact_gpu_context_t* 
         return FWHT_ERROR_INVALID_SIZE;
     }
 
-    status = fwht_cuda_select_device(ctx->gpu_device);
+    status = fwht_gpu_select_device(ctx->gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2365,7 +2365,7 @@ static fwht_status_t keeloq_gpu_dl_sweep_chunk_mode(keeloq_exact_gpu_context_t* 
     return keeloq_copy_topk_to_host(ctx, difference_count, top_k, out_top_entries);
 }
 
-fwht_status_t fwht_keeloq_gpu_linear_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_keeloq_gpu_linear_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
                                                         unsigned int rounds,
                                                         const uint64_t* master_keys,
                                                         size_t key_count,
@@ -2382,7 +2382,7 @@ fwht_status_t fwht_keeloq_gpu_linear_sweep_chunk_topk(keeloq_exact_gpu_context_t
                                                 false, NULL, 0u, 0u, NULL);
 }
 
-fwht_status_t fwht_keeloq_gpu_dl_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_keeloq_gpu_dl_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
                                                     unsigned int rounds,
                                                     const uint64_t* master_keys,
                                                     size_t key_count,
@@ -2398,7 +2398,7 @@ fwht_status_t fwht_keeloq_gpu_dl_sweep_chunk_topk(keeloq_exact_gpu_context_t* ct
                                             false, NULL, 0u, 0u, NULL);
 }
 
-fwht_status_t fwht_keeloq_gpu_linear_sweep_chunk_aux(
+fwht_status_t fwhtc_keeloq_gpu_linear_sweep_chunk_aux(
     keeloq_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -2420,7 +2420,7 @@ fwht_status_t fwht_keeloq_gpu_linear_sweep_chunk_aux(
         true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
 }
 
-fwht_status_t fwht_keeloq_gpu_dl_sweep_chunk_aux(
+fwht_status_t fwhtc_keeloq_gpu_dl_sweep_chunk_aux(
     keeloq_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -2441,7 +2441,7 @@ fwht_status_t fwht_keeloq_gpu_dl_sweep_chunk_aux(
         true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
 }
 
-fwht_status_t fwht_keeloq_gpu_linear_discovery_chunk_stable(keeloq_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_keeloq_gpu_linear_discovery_chunk_stable(keeloq_exact_gpu_context_t* ctx,
                                                               unsigned int rounds,
                                                               const uint64_t* master_keys,
                                                               size_t key_count,
@@ -2458,7 +2458,7 @@ fwht_status_t fwht_keeloq_gpu_linear_discovery_chunk_stable(keeloq_exact_gpu_con
                                                 false, NULL, 0u, 0u, NULL);
 }
 
-fwht_status_t fwht_keeloq_gpu_dl_discovery_chunk_stable(keeloq_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_keeloq_gpu_dl_discovery_chunk_stable(keeloq_exact_gpu_context_t* ctx,
                                                           unsigned int rounds,
                                                           const uint64_t* master_keys,
                                                           size_t key_count,
@@ -2474,7 +2474,7 @@ fwht_status_t fwht_keeloq_gpu_dl_discovery_chunk_stable(keeloq_exact_gpu_context
                                             false, NULL, 0u, 0u, NULL);
 }
 
-size_t fwht_keeloq_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {
+size_t fwhtc_keeloq_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {
     cudaDeviceProp props;
     unsigned int stage_blocks;
     size_t candidate_count;
@@ -2482,7 +2482,7 @@ size_t fwht_keeloq_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v
 
     if (selector_count == 0u || v2_top_k == 0u || v2_top_k > kV2TopKMax ||
         cudaGetDevice(&gpu_device) != cudaSuccess ||
-        fwht_cuda_select_device(gpu_device) != FWHT_SUCCESS ||
+        fwht_gpu_select_device(gpu_device) != FWHT_SUCCESS ||
         cudaGetDeviceProperties(&props, gpu_device) != cudaSuccess) {
         return 0u;
     }
@@ -2501,7 +2501,7 @@ size_t fwht_keeloq_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v
     return (candidate_count + v2_top_k) * sizeof(KeeLoqGpuV2Candidate);
 }
 
-fwht_status_t fwht_keeloq_gpu_linear_pinned_correlations(
+fwht_status_t fwhtc_keeloq_gpu_linear_pinned_correlations(
     keeloq_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -2522,7 +2522,7 @@ fwht_status_t fwht_keeloq_gpu_linear_pinned_correlations(
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if (ctx != NULL) {
-        status = fwht_cuda_select_device(ctx->gpu_device);
+        status = fwht_gpu_select_device(ctx->gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -2542,7 +2542,7 @@ fwht_status_t fwht_keeloq_gpu_linear_pinned_correlations(
         d_round_keys = ctx->d_round_keys;
         d_scalar_sum = ctx->d_scalar_sum;
     } else {
-        status = fwht_cuda_select_device(gpu_device);
+        status = fwht_gpu_select_device(gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -2614,7 +2614,7 @@ cleanup:
     return status;
 }
 
-fwht_status_t fwht_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t* ctx,
                                                        unsigned int rounds,
                                                        const uint64_t* master_keys,
                                                        size_t key_count,
@@ -2641,7 +2641,7 @@ fwht_status_t fwht_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t*
     }
 
     if (ctx != NULL) {
-        status = fwht_cuda_select_device(ctx->gpu_device);
+        status = fwht_gpu_select_device(ctx->gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -2662,7 +2662,7 @@ fwht_status_t fwht_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t*
         d_round_keys = ctx->d_round_keys;
         d_scalar_sum = ctx->d_scalar_sum;
     } else {
-        status = fwht_cuda_select_device(gpu_device);
+        status = fwht_gpu_select_device(gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }

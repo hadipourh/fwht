@@ -45,9 +45,12 @@ static int tests_failed = 0;
         printf("Running: %s...", #name); \
         fflush(stdout); \
         tests_run++; \
+        int failed_before = tests_failed; \
         test_##name(); \
-        tests_passed++; \
-        printf(" PASSED\n"); \
+        if (tests_failed == failed_before) { \
+            tests_passed++; \
+            printf(" PASSED\n"); \
+        } \
     } \
     static void test_##name(void)
 

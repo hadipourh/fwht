@@ -1,4 +1,6 @@
-#include "../include/fwht.h"
+#include "fwht_internal.h"
+#include "fwht_platform.h"
+#include "fwht_cuda_state.h"
 
 #ifdef USE_CUDA
 
@@ -20,11 +22,14 @@
  *     fanned out across multiple mask columns (vectorized column synthesis).
  */
 
+static fwht_mutex_t g_lat_mutex = FWHT_MUTEX_INITIALIZER;
+static int g_lat_owner = -1;
+static void fwht_cuda_lat_release_unlocked(void);
+
 struct fwht_cuda_lat_cache {
     uint32_t* d_table;
     size_t table_capacity;
-    const uint32_t* host_table; /* last table pointer to detect changes */
-    size_t table_size;
+    /* Table contents are uploaded on every call, even at the same address. */
 
     size_t* d_masks;
     size_t mask_capacity;
@@ -34,14 +39,7 @@ struct fwht_cuda_lat_cache {
 };
 
 static fwht_cuda_lat_cache g_lat_cache = {
-    nullptr,
-    0,
-    nullptr,
-    0,
-    nullptr,
-    0,
-    nullptr,
-    0
+    nullptr, 0, nullptr, 0, nullptr, 0
 };
 
 struct fwht_cuda_lat_device_info {
@@ -55,7 +53,6 @@ static fwht_cuda_lat_device_info g_lat_device = {false, 1024, 32};
 static bool g_lat_env_ready = false;
 static unsigned int g_lat_rows_target = 256;  /* threads along rows dimension */
 static unsigned int g_lat_masks_target = 4;   /* threads along mask dimension */
-static bool g_lat_disable_table_cache = false;
 static cudaStream_t g_lat_stream = nullptr;
 static bool g_lat_stream_ready = false;
 
@@ -94,17 +91,6 @@ static unsigned int fwht_cuda_lat_align_multiple(unsigned int value) {
     return (value + warp - 1u) / warp * warp;
 }
 
-static bool fwht_cuda_lat_env_true(const char* value) {
-    if (value == NULL || value[0] == '\0') {
-        return false;
-    }
-    if (strcmp(value, "1") == 0 || strcmp(value, "on") == 0 || strcmp(value, "ON") == 0 ||
-        strcmp(value, "true") == 0 || strcmp(value, "TRUE") == 0) {
-        return true;
-    }
-    return false;
-}
-
 static void fwht_cuda_lat_parse_env(void) {
     if (g_lat_env_ready) {
         return;
@@ -132,8 +118,6 @@ static void fwht_cuda_lat_parse_env(void) {
     /* keep reasonable default */
     g_lat_masks_target = std::max(1u, std::min(g_lat_masks_target, 32u));
 
-    const char* cache_env = getenv("FWHT_CUDA_LAT_DISABLE_TABLE_CACHE");
-    g_lat_disable_table_cache = fwht_cuda_lat_env_true(cache_env);
 }
 
 static unsigned int fwht_cuda_lat_pick_rows(size_t size) {
@@ -190,7 +174,7 @@ static fwht_status_t fwht_cuda_lat_check(cudaError_t err, const char* call_site)
     if (err == cudaErrorNoDevice) {
         return FWHT_ERROR_BACKEND_UNAVAILABLE;
     }
-    fprintf(stderr,
+    if (fwht_logging_enabled()) fprintf(stderr,
             "[libfwht][cuda-lat] %s failed: %s\n",
             call_site,
             cudaGetErrorString(err));
@@ -266,7 +250,6 @@ static fwht_status_t fwht_cuda_lat_reserve_table(size_t size) {
     }
     CUDA_LAT_TRY(cudaMalloc(&g_lat_cache.d_table, size * sizeof(uint32_t)));
     g_lat_cache.table_capacity = size;
-    g_lat_cache.host_table = nullptr; /* force upload */
     return FWHT_SUCCESS;
 }
 
@@ -321,7 +304,7 @@ static fwht_status_t fwht_cuda_lat_build_internal(const uint32_t* table,
     if (mask_count > 65535u) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    if (size > SIZE_MAX / mask_count) {
+    if (size > SIZE_MAX / sizeof(int32_t) / mask_count) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
@@ -334,7 +317,11 @@ static fwht_status_t fwht_cuda_lat_build_internal(const uint32_t* table,
         return fwht_cuda_lat_check(device_err, "cudaGetDevice");
     }
 
+    fwht_lock_guard lock(&g_lat_mutex);
+    if (g_lat_owner >= 0 && g_lat_owner != device) fwht_cuda_lat_release_unlocked();
+    g_lat_owner = device;
     cudaStream_t stream = fwht_cuda_lat_get_stream(user_stream);
+    fwht_cuda_stream_guard stream_guard(stream);
 
     fwht_status_t status = fwht_cuda_lat_reserve_table(size);
     if (status != FWHT_SUCCESS) {
@@ -356,15 +343,12 @@ static fwht_status_t fwht_cuda_lat_build_internal(const uint32_t* table,
         }
     }
 
-    if (g_lat_disable_table_cache ||
-        g_lat_cache.host_table != table || g_lat_cache.table_size != size) {
+    { /* A stable host pointer does not imply immutable contents. */
         CUDA_LAT_TRY(cudaMemcpyAsync(g_lat_cache.d_table,
                                      table,
                                      size * sizeof(uint32_t),
                                      cudaMemcpyHostToDevice,
                                      stream));
-        g_lat_cache.host_table = table;
-        g_lat_cache.table_size = size;
     }
 
     CUDA_LAT_TRY(cudaMemcpyAsync(g_lat_cache.d_masks,
@@ -412,9 +396,9 @@ static fwht_status_t fwht_cuda_lat_build_internal(const uint32_t* table,
                                      stream));
     }
 
-    if (synchronize) {
-        CUDA_LAT_TRY(cudaStreamSynchronize(stream));
-    }
+    (void)synchronize;
+    CUDA_LAT_TRY(cudaStreamSynchronize(stream));
+    stream_guard.complete();
 
     return FWHT_SUCCESS;
 }
@@ -456,7 +440,10 @@ extern "C" fwht_status_t fwht_cuda_lat_build_device(const uint32_t* table,
                                         (stream == nullptr));
 }
 
-extern "C" void fwht_cuda_lat_direct_release_cache(void) {
+static void fwht_cuda_lat_release_unlocked(void) {
+    if (g_lat_owner < 0) return;
+    fwht_cuda_device_guard device_guard(g_lat_owner);
+    if (device_guard.error != cudaSuccess) return;
     if (g_lat_cache.d_table) {
         cudaFree(g_lat_cache.d_table);
     }
@@ -471,7 +458,15 @@ extern "C" void fwht_cuda_lat_direct_release_cache(void) {
     }
     g_lat_stream = nullptr;
     g_lat_stream_ready = false;
-    g_lat_cache = fwht_cuda_lat_cache{nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0};
+    g_lat_owner = -1;
+    g_lat_device = {false, 1024, 32};
+    g_lat_env_ready = false;
+    g_lat_cache = fwht_cuda_lat_cache{nullptr, 0, nullptr, 0, nullptr, 0};
+}
+
+extern "C" void fwht_cuda_lat_direct_release_cache(void) {
+    fwht_lock_guard lock(&g_lat_mutex);
+    fwht_cuda_lat_release_unlocked();
 }
 
 #endif /* USE_CUDA */

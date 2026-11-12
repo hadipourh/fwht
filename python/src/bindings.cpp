@@ -12,6 +12,7 @@
 #include <pybind11/stl.h>
 
 #ifdef USE_CUDA
+#include "fwht_cuda_state.h"
 #include <cuda_runtime.h>  // For cudaMalloc, cudaMemcpy, cudaFree
 #include <cuda_fp16.h>  // C++ header, must be outside extern "C"
 #if defined(PYFWHT_HAS_DLPACK)
@@ -21,28 +22,84 @@
 
 extern "C" {
     #include "fwht.h"
+#include "fwht_analysis.h"
 }
 
-#ifdef USE_CUDA
-// Forward declarations for fp16/fp32 kernels (not in fwht.h yet)
-// These are C++ functions due to __half type, so they're outside extern "C"
-extern "C" {
-    fwht_status_t fwht_batch_f32_cuda(float* d_data, size_t n, size_t batch_size);
-    // FP16 function uses void* to avoid __half linkage issues
-    int fwht_batch_f16_cuda_device(const void* d_in, void* d_out, 
-                                    unsigned int n, unsigned int batch_size);
-}
-#endif
-
+#include <algorithm>
 #include <climits>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace py = pybind11;
+
+// In-place operations must never transform a temporary made by forcecast.
+template <typename T>
+static py::array_t<T> mutable_array(py::handle value, py::dtype expected = py::dtype::of<T>()) {
+    if (!py::isinstance<py::array>(value)) {
+        throw py::type_error("In-place transforms require a NumPy array");
+    }
+    auto array = py::reinterpret_borrow<py::array>(value);
+    if (!array.dtype().equal(expected)) {
+        throw py::type_error("In-place transforms require the exact native dtype");
+    }
+    if (!(array.flags() & py::array::c_style)) {
+        throw py::value_error("In-place transforms require C-contiguous storage");
+    }
+    if (!array.writeable()) {
+        throw py::value_error("In-place transforms require writable storage");
+    }
+    if (reinterpret_cast<uintptr_t>(array.data()) % alignof(T) != 0) {
+        throw py::value_error("Array storage is not aligned for its dtype");
+    }
+    return py::reinterpret_borrow<py::array_t<T>>(array);
+}
+
+// Read-only inputs may be converted/copied; keep the returned owner alive.
+template <typename T>
+static py::array_t<T> input_array(py::handle value) {
+    auto array = py::array_t<T, py::array::c_style | py::array::forcecast>::ensure(value);
+    if (!array) throw py::type_error("Input cannot be converted to the required dtype");
+    if (reinterpret_cast<uintptr_t>(array.data()) % alignof(T) != 0) {
+        std::vector<py::ssize_t> shape(array.ndim());
+        for (py::ssize_t i = 0; i < array.ndim(); ++i) shape[i] = array.shape(i);
+        py::array_t<T> aligned(shape);
+        std::memcpy(aligned.mutable_data(), array.data(), array.nbytes());
+        return aligned;
+    }
+    return array;
+}
+
+template <typename F>
+static auto native_call(F&& operation) -> decltype(operation()) {
+    py::gil_scoped_release release;
+    return operation();
+}
+
+static size_t batch_elements(size_t n, size_t batch_size) {
+    if (!fwht_is_power_of_2(n) || batch_size == 0 ||
+        batch_size > std::numeric_limits<size_t>::max() / n) {
+        throw py::value_error("Invalid or overflowing batch dimensions");
+    }
+    return n * batch_size;
+}
+
+template <typename T>
+static void disjoint_arrays(const std::vector<T*>& pointers, size_t n) {
+    if (n > SIZE_MAX / sizeof(T)) throw py::value_error("Array size overflow");
+    size_t bytes = n * sizeof(T);
+    std::vector<uintptr_t> starts;
+    for (auto p : pointers) starts.push_back(reinterpret_cast<uintptr_t>(p));
+    std::sort(starts.begin(), starts.end());
+    for (size_t i = 1; i < starts.size(); ++i) {
+        if (starts[i] - starts[i - 1] < bytes)
+            throw py::value_error("Mutable batch arrays must not overlap");
+    }
+}
 
 // Exception wrapper to convert C error codes to Python exceptions
 static void check_status(fwht_status_t status, const char* operation) {
@@ -70,7 +127,7 @@ static void check_status(fwht_status_t status, const char* operation) {
     }
 }
 
-static size_t infer_sbox_output_bits(const uint32_t* table, size_t size) {
+static size_t infer_sbox_output_bits(const uint32_t* table, size_t size, size_t output_bits) {
     if (size == 0) {
         throw std::invalid_argument("S-box table must have at least one entry");
     }
@@ -80,6 +137,13 @@ static size_t infer_sbox_output_bits(const uint32_t* table, size_t size) {
             max_value = table[i];
         }
     }
+    if (output_bits > 32) throw py::value_error("output_bits must be in 0..32");
+    if (output_bits) {
+        if (output_bits < 32 && (max_value >> output_bits))
+            throw py::value_error("S-box value exceeds output_bits");
+        return output_bits;
+    }
+    if (max_value >= size) throw py::value_error("Specify output_bits for S-box values beyond the input range");
     if (max_value == 0) {
         return 1;  // Constant output still treated as 1-bit function
     }
@@ -97,8 +161,9 @@ static size_t infer_sbox_output_bits(const uint32_t* table, size_t size) {
 // CORE TRANSFORMS - IN-PLACE
 // =============================================================================
 
-void py_fwht_i32(py::array_t<int32_t> data) {
-    auto buf = data.request();
+void py_fwht_i32(py::object data) {
+    auto array = mutable_array<int32_t>(data);
+    auto buf = array.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
     }
@@ -106,12 +171,13 @@ void py_fwht_i32(py::array_t<int32_t> data) {
     int32_t* ptr = static_cast<int32_t*>(buf.ptr);
     size_t n = buf.shape[0];
     
-    fwht_status_t status = fwht_i32(ptr, n);
+    fwht_status_t status = native_call([&] { return fwht_i32(ptr, n); });
     check_status(status, "fwht_i32");
 }
 
-void py_fwht_f64(py::array_t<double> data) {
-    auto buf = data.request();
+void py_fwht_f64(py::object data) {
+    auto array = mutable_array<double>(data);
+    auto buf = array.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
     }
@@ -119,12 +185,13 @@ void py_fwht_f64(py::array_t<double> data) {
     double* ptr = static_cast<double*>(buf.ptr);
     size_t n = buf.shape[0];
     
-    fwht_status_t status = fwht_f64(ptr, n);
+    fwht_status_t status = native_call([&] { return fwht_f64(ptr, n); });
     check_status(status, "fwht_f64");
 }
 
-void py_fwht_i8(py::array_t<int8_t> data) {
-    auto buf = data.request();
+void py_fwht_i8(py::object data) {
+    auto array = mutable_array<int8_t>(data);
+    auto buf = array.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
     }
@@ -132,12 +199,13 @@ void py_fwht_i8(py::array_t<int8_t> data) {
     int8_t* ptr = static_cast<int8_t*>(buf.ptr);
     size_t n = buf.shape[0];
     
-    fwht_status_t status = fwht_i8(ptr, n);
+    fwht_status_t status = native_call([&] { return fwht_i8(ptr, n); });
     check_status(status, "fwht_i8");
 }
 
-void py_fwht_i32_safe(py::array_t<int32_t> data) {
-    auto buf = data.request();
+void py_fwht_i32_safe(py::object data) {
+    auto array = mutable_array<int32_t>(data);
+    auto buf = array.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
     }
@@ -145,7 +213,7 @@ void py_fwht_i32_safe(py::array_t<int32_t> data) {
     int32_t* ptr = static_cast<int32_t*>(buf.ptr);
     size_t n = buf.shape[0];
     
-    fwht_status_t status = fwht_i32_safe(ptr, n);
+    fwht_status_t status = native_call([&] { return fwht_i32_safe(ptr, n); });
     check_status(status, "fwht_i32_safe");
 }
 
@@ -155,6 +223,7 @@ void py_fwht_i32_safe(py::array_t<int32_t> data) {
 
 void py_fwht_i32_batch(py::list data_list, size_t n) {
     size_t batch_size = data_list.size();
+    (void)batch_elements(n, batch_size);
     if (batch_size == 0) {
         throw std::invalid_argument("Empty batch");
     }
@@ -165,7 +234,7 @@ void py_fwht_i32_batch(py::list data_list, size_t n) {
     arrays.reserve(batch_size);
     
     for (size_t i = 0; i < batch_size; i++) {
-        py::array_t<int32_t> arr = data_list[i].cast<py::array_t<int32_t>>();
+        auto arr = mutable_array<int32_t>(data_list[i]);
         auto buf = arr.request();
         
         if (buf.ndim != 1) {
@@ -179,12 +248,14 @@ void py_fwht_i32_batch(py::list data_list, size_t n) {
         arrays.push_back(std::move(arr));
     }
     
-    fwht_status_t status = fwht_i32_batch(ptrs.data(), n, batch_size);
+    disjoint_arrays(ptrs, n);
+    fwht_status_t status = native_call([&] { return fwht_i32_batch(ptrs.data(), n, batch_size); });
     check_status(status, "fwht_i32_batch");
 }
 
 void py_fwht_f64_batch(py::list data_list, size_t n) {
     size_t batch_size = data_list.size();
+    (void)batch_elements(n, batch_size);
     if (batch_size == 0) {
         throw std::invalid_argument("Empty batch");
     }
@@ -195,7 +266,7 @@ void py_fwht_f64_batch(py::list data_list, size_t n) {
     arrays.reserve(batch_size);
     
     for (size_t i = 0; i < batch_size; i++) {
-        py::array_t<double> arr = data_list[i].cast<py::array_t<double>>();
+        auto arr = mutable_array<double>(data_list[i]);
         auto buf = arr.request();
         
         if (buf.ndim != 1) {
@@ -209,7 +280,8 @@ void py_fwht_f64_batch(py::list data_list, size_t n) {
         arrays.push_back(std::move(arr));
     }
     
-    fwht_status_t status = fwht_f64_batch(ptrs.data(), n, batch_size);
+    disjoint_arrays(ptrs, n);
+    fwht_status_t status = native_call([&] { return fwht_f64_batch(ptrs.data(), n, batch_size); });
     check_status(status, "fwht_f64_batch");
 }
 
@@ -217,8 +289,9 @@ void py_fwht_f64_batch(py::list data_list, size_t n) {
 // BACKEND CONTROL
 // =============================================================================
 
-void py_fwht_i32_backend(py::array_t<int32_t> data, fwht_backend_t backend) {
-    auto buf = data.request();
+void py_fwht_i32_backend(py::object data, fwht_backend_t backend) {
+    auto array = mutable_array<int32_t>(data);
+    auto buf = array.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
     }
@@ -226,12 +299,13 @@ void py_fwht_i32_backend(py::array_t<int32_t> data, fwht_backend_t backend) {
     int32_t* ptr = static_cast<int32_t*>(buf.ptr);
     size_t n = buf.shape[0];
     
-    fwht_status_t status = fwht_i32_backend(ptr, n, backend);
+    fwht_status_t status = native_call([&] { return fwht_i32_backend(ptr, n, backend); });
     check_status(status, "fwht_i32_backend");
 }
 
-void py_fwht_f64_backend(py::array_t<double> data, fwht_backend_t backend) {
-    auto buf = data.request();
+void py_fwht_f64_backend(py::object data, fwht_backend_t backend) {
+    auto array = mutable_array<double>(data);
+    auto buf = array.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
     }
@@ -239,7 +313,7 @@ void py_fwht_f64_backend(py::array_t<double> data, fwht_backend_t backend) {
     double* ptr = static_cast<double*>(buf.ptr);
     size_t n = buf.shape[0];
     
-    fwht_status_t status = fwht_f64_backend(ptr, n, backend);
+    fwht_status_t status = native_call([&] { return fwht_f64_backend(ptr, n, backend); });
     check_status(status, "fwht_f64_backend");
 }
 
@@ -247,7 +321,8 @@ void py_fwht_f64_backend(py::array_t<double> data, fwht_backend_t backend) {
 // OUT-OF-PLACE TRANSFORMS
 // =============================================================================
 
-py::array_t<int32_t> py_fwht_compute_i32(py::array_t<int32_t> input) {
+py::array_t<int32_t> py_fwht_compute_i32(py::object input_value) {
+    auto input = input_array<int32_t>(input_value);
     auto buf = input.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
@@ -256,15 +331,15 @@ py::array_t<int32_t> py_fwht_compute_i32(py::array_t<int32_t> input) {
     const int32_t* ptr = static_cast<const int32_t*>(buf.ptr);
     size_t n = buf.shape[0];
     
-    int32_t* result = fwht_compute_i32(ptr, n);
+    int32_t* result = native_call([&] { return fwht_compute_i32(ptr, n); });
     if (result == nullptr) {
         throw std::runtime_error("fwht_compute_i32 failed");
     }
     
     // Create NumPy array that owns the data
-    // Use std::free for aligned memory deallocation
+    // Return C-owned storage through the library allocator
     py::capsule free_when_done(result, [](void* p) {
-        std::free(p);
+        fwht_free(p);
     });
     
     return py::array_t<int32_t>(
@@ -275,7 +350,8 @@ py::array_t<int32_t> py_fwht_compute_i32(py::array_t<int32_t> input) {
     );
 }
 
-py::array_t<double> py_fwht_compute_f64(py::array_t<double> input) {
+py::array_t<double> py_fwht_compute_f64(py::object input_value) {
+    auto input = input_array<double>(input_value);
     auto buf = input.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
@@ -284,15 +360,15 @@ py::array_t<double> py_fwht_compute_f64(py::array_t<double> input) {
     const double* ptr = static_cast<const double*>(buf.ptr);
     size_t n = buf.shape[0];
     
-    double* result = fwht_compute_f64(ptr, n);
+    double* result = native_call([&] { return fwht_compute_f64(ptr, n); });
     if (result == nullptr) {
         throw std::runtime_error("fwht_compute_f64 failed");
     }
     
     // Create NumPy array that owns the data
-    // Use std::free for aligned memory deallocation
+    // Return C-owned storage through the library allocator
     py::capsule free_when_done(result, [](void* p) {
-        std::free(p);
+        fwht_free(p);
     });
     
     return py::array_t<double>(
@@ -303,7 +379,8 @@ py::array_t<double> py_fwht_compute_f64(py::array_t<double> input) {
     );
 }
 
-py::array_t<int32_t> py_fwht_compute_i32_backend(py::array_t<int32_t> input, fwht_backend_t backend) {
+py::array_t<int32_t> py_fwht_compute_i32_backend(py::object input_value, fwht_backend_t backend) {
+    auto input = input_array<int32_t>(input_value);
     auto buf = input.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
@@ -312,13 +389,13 @@ py::array_t<int32_t> py_fwht_compute_i32_backend(py::array_t<int32_t> input, fwh
     const int32_t* ptr = static_cast<const int32_t*>(buf.ptr);
     size_t n = buf.shape[0];
     
-    int32_t* result = fwht_compute_i32_backend(ptr, n, backend);
+    int32_t* result = native_call([&] { return fwht_compute_i32_backend(ptr, n, backend); });
     if (result == nullptr) {
         throw std::runtime_error("fwht_compute_i32_backend failed");
     }
     
     py::capsule free_when_done(result, [](void* p) {
-        std::free(p);
+        fwht_free(p);
     });
     
     return py::array_t<int32_t>(
@@ -329,7 +406,8 @@ py::array_t<int32_t> py_fwht_compute_i32_backend(py::array_t<int32_t> input, fwh
     );
 }
 
-py::array_t<double> py_fwht_compute_f64_backend(py::array_t<double> input, fwht_backend_t backend) {
+py::array_t<double> py_fwht_compute_f64_backend(py::object input_value, fwht_backend_t backend) {
+    auto input = input_array<double>(input_value);
     auto buf = input.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
@@ -338,13 +416,13 @@ py::array_t<double> py_fwht_compute_f64_backend(py::array_t<double> input, fwht_
     const double* ptr = static_cast<const double*>(buf.ptr);
     size_t n = buf.shape[0];
     
-    double* result = fwht_compute_f64_backend(ptr, n, backend);
+    double* result = native_call([&] { return fwht_compute_f64_backend(ptr, n, backend); });
     if (result == nullptr) {
         throw std::runtime_error("fwht_compute_f64_backend failed");
     }
     
     py::capsule free_when_done(result, [](void* p) {
-        std::free(p);
+        fwht_free(p);
     });
     
     return py::array_t<double>(
@@ -359,7 +437,8 @@ py::array_t<double> py_fwht_compute_f64_backend(py::array_t<double> input, fwht_
 // BOOLEAN FUNCTION API
 // =============================================================================
 
-py::array_t<int32_t> py_fwht_from_bool(py::array_t<uint8_t> bool_func, bool signed_rep) {
+py::array_t<int32_t> py_fwht_from_bool(py::object bool_func_value, bool signed_rep) {
+    auto bool_func = input_array<uint8_t>(bool_func_value);
     auto buf = bool_func.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
@@ -373,13 +452,14 @@ py::array_t<int32_t> py_fwht_from_bool(py::array_t<uint8_t> bool_func, bool sign
     auto result_buf = result.request();
     int32_t* result_ptr = static_cast<int32_t*>(result_buf.ptr);
     
-    fwht_status_t status = fwht_from_bool(ptr, result_ptr, n, signed_rep);
+    fwht_status_t status = native_call([&] { return fwht_from_bool(ptr, result_ptr, n, signed_rep); });
     check_status(status, "fwht_from_bool");
     
     return result;
 }
 
-py::array_t<double> py_fwht_correlations(py::array_t<uint8_t> bool_func) {
+py::array_t<double> py_fwht_correlations(py::object bool_func_value) {
+    auto bool_func = input_array<uint8_t>(bool_func_value);
     auto buf = bool_func.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
@@ -393,20 +473,22 @@ py::array_t<double> py_fwht_correlations(py::array_t<uint8_t> bool_func) {
     auto result_buf = result.request();
     double* result_ptr = static_cast<double*>(result_buf.ptr);
     
-    fwht_status_t status = fwht_correlations(ptr, result_ptr, n);
+    fwht_status_t status = native_call([&] { return fwht_correlations(ptr, result_ptr, n); });
     check_status(status, "fwht_correlations");
     
     return result;
 }
 
 // Bit-sliced Boolean WHT (packed representation)
-py::array_t<int32_t> py_fwht_boolean_packed(py::array_t<uint64_t> packed_bits, size_t n) {
+py::array_t<int32_t> py_fwht_boolean_packed(py::object packed_bits_value, size_t n) {
+    auto packed_bits = input_array<uint64_t>(packed_bits_value);
     auto buf = packed_bits.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
     }
     
     const uint64_t* ptr = static_cast<const uint64_t*>(buf.ptr);
+    if (!fwht_is_power_of_2(n) || n > 65536) throw py::value_error("Invalid Boolean transform size");
     size_t n_words_expected = (n + 63) / 64;
     
     if (static_cast<size_t>(buf.shape[0]) < n_words_expected) {
@@ -418,21 +500,23 @@ py::array_t<int32_t> py_fwht_boolean_packed(py::array_t<uint64_t> packed_bits, s
     auto result_buf = result.request();
     int32_t* result_ptr = static_cast<int32_t*>(result_buf.ptr);
     
-    fwht_status_t status = fwht_boolean_packed(ptr, result_ptr, n);
+    fwht_status_t status = native_call([&] { return fwht_boolean_packed(ptr, result_ptr, n); });
     check_status(status, "fwht_boolean_packed");
     
     return result;
 }
 
 // Bit-sliced Boolean WHT with backend selection
-py::array_t<int32_t> py_fwht_boolean_packed_backend(py::array_t<uint64_t> packed_bits, 
+py::array_t<int32_t> py_fwht_boolean_packed_backend(py::object packed_bits_value,
                                                       size_t n, fwht_backend_t backend) {
+    auto packed_bits = input_array<uint64_t>(packed_bits_value);
     auto buf = packed_bits.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("Input must be 1-dimensional array");
     }
     
     const uint64_t* ptr = static_cast<const uint64_t*>(buf.ptr);
+    if (!fwht_is_power_of_2(n) || n > 65536) throw py::value_error("Invalid Boolean transform size");
     size_t n_words_expected = (n + 63) / 64;
     
     if (static_cast<size_t>(buf.shape[0]) < n_words_expected) {
@@ -444,7 +528,7 @@ py::array_t<int32_t> py_fwht_boolean_packed_backend(py::array_t<uint64_t> packed
     auto result_buf = result.request();
     int32_t* result_ptr = static_cast<int32_t*>(result_buf.ptr);
     
-    fwht_status_t status = fwht_boolean_packed_backend(ptr, result_ptr, n, backend);
+    fwht_status_t status = native_call([&] { return fwht_boolean_packed_backend(ptr, result_ptr, n, backend); });
     check_status(status, "fwht_boolean_packed_backend");
     
     return result;
@@ -453,6 +537,8 @@ py::array_t<int32_t> py_fwht_boolean_packed_backend(py::array_t<uint64_t> packed
 // Batch bit-sliced Boolean WHT (for S-box cryptanalysis)
 py::list py_fwht_boolean_batch(py::list packed_list, size_t n) {
     size_t batch_size = packed_list.size();
+    (void)batch_elements(n, batch_size);
+    if (n > 65536) throw py::value_error("Invalid Boolean transform size");
     if (batch_size == 0) {
         throw std::invalid_argument("Empty batch");
     }
@@ -470,7 +556,7 @@ py::list py_fwht_boolean_batch(py::list packed_list, size_t n) {
     
     for (size_t i = 0; i < batch_size; i++) {
         // Get input array
-        py::array_t<uint64_t> arr = packed_list[i].cast<py::array_t<uint64_t>>();
+        auto arr = input_array<uint64_t>(packed_list[i]);
         auto buf = arr.request();
         
         if (buf.ndim != 1) {
@@ -490,7 +576,7 @@ py::list py_fwht_boolean_batch(py::list packed_list, size_t n) {
         wht_arrays.push_back(std::move(wht));
     }
     
-    fwht_status_t status = fwht_boolean_batch(packed_ptrs.data(), wht_ptrs.data(), n, batch_size);
+    fwht_status_t status = native_call([&] { return fwht_boolean_batch(packed_ptrs.data(), wht_ptrs.data(), n, batch_size); });
     check_status(status, "fwht_boolean_batch");
     
     // Return list of output arrays
@@ -506,10 +592,11 @@ py::list py_fwht_boolean_batch(py::list packed_list, size_t n) {
 // S-BOX ANALYSIS API
 // =============================================================================
 
-py::tuple py_fwht_sbox_analyze_components(py::array_t<uint32_t, py::array::c_style | py::array::forcecast> table,
+py::tuple py_fwht_sbox_analyze_components(py::object table_value,
                                           fwht_backend_t backend,
                                           bool profile_timings,
-                                          bool return_spectra) {
+                                          bool return_spectra, size_t output_bits) {
+    auto table = input_array<uint32_t>(table_value);
     auto buf = table.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("S-box table must be 1-dimensional");
@@ -533,7 +620,7 @@ py::tuple py_fwht_sbox_analyze_components(py::array_t<uint32_t, py::array::c_sty
     py::array_t<int32_t> spectra_array;
     bool have_spectra = false;
     if (return_spectra) {
-        size_t n_bits = infer_sbox_output_bits(table_ptr, size);
+        size_t n_bits = infer_sbox_output_bits(table_ptr, size, output_bits);
         if (n_bits != 0 && size > std::numeric_limits<size_t>::max() / n_bits) {
             throw std::overflow_error("Component buffer would overflow");
         }
@@ -546,7 +633,7 @@ py::tuple py_fwht_sbox_analyze_components(py::array_t<uint32_t, py::array::c_sty
     }
 
     fwht_sbox_component_metrics_t metrics;
-    fwht_status_t status = fwht_sbox_analyze_components(table_ptr, size, &request, &metrics);
+    fwht_status_t status = native_call([&] { return fwht_sbox_analyze_components_with_output_bits(table_ptr, size, output_bits, &request, &metrics); });
     check_status(status, "fwht_sbox_analyze_components");
 
     py::dict metrics_dict;
@@ -563,10 +650,11 @@ py::tuple py_fwht_sbox_analyze_components(py::array_t<uint32_t, py::array::c_sty
     return py::make_tuple(metrics_dict, py::none());
 }
 
-py::tuple py_fwht_sbox_analyze_lat(py::array_t<uint32_t, py::array::c_style | py::array::forcecast> table,
+py::tuple py_fwht_sbox_analyze_lat(py::object table_value,
                                    fwht_backend_t backend,
                                    bool profile_timings,
-                                   bool return_lat) {
+                                   bool return_lat, size_t output_bits) {
+    auto table = input_array<uint32_t>(table_value);
     auto buf = table.request();
     if (buf.ndim != 1) {
         throw std::invalid_argument("S-box table must be 1-dimensional");
@@ -591,7 +679,7 @@ py::tuple py_fwht_sbox_analyze_lat(py::array_t<uint32_t, py::array::c_style | py
     bool have_lat = false;
     size_t n_bits = 0;
     if (return_lat) {
-        n_bits = infer_sbox_output_bits(table_ptr, size);
+        n_bits = infer_sbox_output_bits(table_ptr, size, output_bits);
         size_t max_bits = sizeof(size_t) * CHAR_BIT;
         if (n_bits >= max_bits) {
             throw std::invalid_argument("LAT output requires n < sizeof(size_t)*CHAR_BIT");
@@ -609,7 +697,7 @@ py::tuple py_fwht_sbox_analyze_lat(py::array_t<uint32_t, py::array::c_style | py
     }
 
     fwht_sbox_lat_metrics_t metrics;
-    fwht_status_t status = fwht_sbox_analyze_lat(table_ptr, size, &request, &metrics);
+    fwht_status_t status = native_call([&] { return fwht_sbox_analyze_lat_with_output_bits(table_ptr, size, output_bits, &request, &metrics); });
     check_status(status, "fwht_sbox_analyze_lat");
 
     py::dict metrics_dict;
@@ -634,6 +722,7 @@ py::tuple py_fwht_sbox_analyze_lat(py::array_t<uint32_t, py::array::c_style | py
 class PyFWHTContext {
 private:
     fwht_context_t* ctx_;
+    std::mutex mutex_;
 
 public:
     PyFWHTContext(const fwht_config_t& config) {
@@ -653,8 +742,9 @@ public:
     PyFWHTContext(const PyFWHTContext&) = delete;
     PyFWHTContext& operator=(const PyFWHTContext&) = delete;
     
-    void transform_i32(py::array_t<int32_t> data) {
-        auto buf = data.request();
+    void transform_i32(py::object data) {
+        auto array = mutable_array<int32_t>(data);
+        auto buf = array.request();
         if (buf.ndim != 1) {
             throw std::invalid_argument("Input must be 1-dimensional array");
         }
@@ -662,12 +752,16 @@ public:
         int32_t* ptr = static_cast<int32_t*>(buf.ptr);
         size_t n = buf.shape[0];
         
-        fwht_status_t status = fwht_transform_i32(ctx_, ptr, n);
+        fwht_status_t status = native_call([&] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!ctx_) throw std::runtime_error("Context is closed");
+            return fwht_transform_i32(ctx_, ptr, n); });
         check_status(status, "fwht_transform_i32");
     }
     
-    void transform_f64(py::array_t<double> data) {
-        auto buf = data.request();
+    void transform_f64(py::object data) {
+        auto array = mutable_array<double>(data);
+        auto buf = array.request();
         if (buf.ndim != 1) {
             throw std::invalid_argument("Input must be 1-dimensional array");
         }
@@ -675,15 +769,19 @@ public:
         double* ptr = static_cast<double*>(buf.ptr);
         size_t n = buf.shape[0];
         
-        fwht_status_t status = fwht_transform_f64(ctx_, ptr, n);
+        fwht_status_t status = native_call([&] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!ctx_) throw std::runtime_error("Context is closed");
+            return fwht_transform_f64(ctx_, ptr, n); });
         check_status(status, "fwht_transform_f64");
     }
     
     void close() {
-        if (ctx_ != nullptr) {
+        native_call([&] {
+            std::lock_guard<std::mutex> lock(mutex_);
             fwht_destroy_context(ctx_);
             ctx_ = nullptr;
-        }
+        });
     }
 };
 
@@ -718,7 +816,7 @@ public:
 class PyGPUProfiling {
 public:
     static void set_profiling(bool enable) {
-        fwht_status_t status = fwht_gpu_set_profiling(enable);
+        fwht_status_t status = native_call([&] { return fwht_gpu_set_profiling(enable); });
         check_status(status, "fwht_gpu_set_profiling");
     }
     
@@ -749,8 +847,9 @@ public:
 };
 
 // GPU Batch Processing
-void py_fwht_batch_i32_cuda(py::array_t<int32_t> data, size_t n, size_t batch_size) {
-    auto buf = data.request();
+void py_fwht_batch_i32_cuda(py::object data, size_t n, size_t batch_size) {
+    auto array = mutable_array<int32_t>(data);
+    auto buf = array.request();
     
     if (buf.ndim != 1 && buf.ndim != 2) {
         throw std::invalid_argument("Input must be 1D or 2D array");
@@ -761,17 +860,18 @@ void py_fwht_batch_i32_cuda(py::array_t<int32_t> data, size_t n, size_t batch_si
         total_elements = buf.shape[0] * buf.shape[1];
     }
     
-    if (total_elements != n * batch_size) {
+    if (total_elements != batch_elements(n, batch_size)) {
         throw std::invalid_argument("Array size must equal n * batch_size");
     }
     
     int32_t* ptr = static_cast<int32_t*>(buf.ptr);
-    fwht_status_t status = fwht_batch_i32_cuda(ptr, n, batch_size);
+    fwht_status_t status = native_call([&] { return fwht_batch_i32_cuda(ptr, n, batch_size); });
     check_status(status, "fwht_batch_i32_cuda");
 }
 
-void py_fwht_batch_f64_cuda(py::array_t<double> data, size_t n, size_t batch_size) {
-    auto buf = data.request();
+void py_fwht_batch_f64_cuda(py::object data, size_t n, size_t batch_size) {
+    auto array = mutable_array<double>(data);
+    auto buf = array.request();
     
     if (buf.ndim != 1 && buf.ndim != 2) {
         throw std::invalid_argument("Input must be 1D or 2D array");
@@ -782,17 +882,18 @@ void py_fwht_batch_f64_cuda(py::array_t<double> data, size_t n, size_t batch_siz
         total_elements = buf.shape[0] * buf.shape[1];
     }
     
-    if (total_elements != n * batch_size) {
+    if (total_elements != batch_elements(n, batch_size)) {
         throw std::invalid_argument("Array size must equal n * batch_size");
     }
     
     double* ptr = static_cast<double*>(buf.ptr);
-    fwht_status_t status = fwht_batch_f64_cuda(ptr, n, batch_size);
+    fwht_status_t status = native_call([&] { return fwht_batch_f64_cuda(ptr, n, batch_size); });
     check_status(status, "fwht_batch_f64_cuda");
 }
 
-void py_fwht_batch_f32_cuda(py::array_t<float> data, size_t n, size_t batch_size) {
-    auto buf = data.request();
+void py_fwht_batch_f32_cuda(py::object data, size_t n, size_t batch_size) {
+    auto array = mutable_array<float>(data);
+    auto buf = array.request();
     
     if (buf.ndim != 1 && buf.ndim != 2) {
         throw std::invalid_argument("Input must be 1D or 2D array");
@@ -803,18 +904,24 @@ void py_fwht_batch_f32_cuda(py::array_t<float> data, size_t n, size_t batch_size
         total_elements = buf.shape[0] * buf.shape[1];
     }
     
-    if (total_elements != n * batch_size) {
+    if (total_elements != batch_elements(n, batch_size)) {
         throw std::invalid_argument("Array size must equal n * batch_size");
     }
     
     float* ptr = static_cast<float*>(buf.ptr);
-    fwht_status_t status = fwht_batch_f32_cuda(ptr, n, batch_size);
+    fwht_status_t status = native_call([&] { return fwht_batch_f32_cuda(ptr, n, batch_size); });
     check_status(status, "fwht_batch_f32_cuda");
 }
 
 // FP16 host memory wrapper - converts to __half, allocates GPU memory, processes, converts back
-void py_fwht_batch_f16_cuda(py::array_t<uint16_t> data, size_t n, size_t batch_size) {
-    auto buf = data.request();
+void py_fwht_batch_f16_cuda(py::object data, size_t n, size_t batch_size) {
+    if (n > UINT_MAX || batch_size > UINT_MAX) throw py::value_error("FP16 dimensions exceed the C API range");
+    py::dtype expected = py::dtype::of<uint16_t>();
+    if (py::isinstance<py::array>(data) &&
+        py::reinterpret_borrow<py::array>(data).dtype().equal(py::dtype("float16")))
+        expected = py::dtype("float16");
+    auto array = mutable_array<uint16_t>(data, expected);
+    auto buf = array.request();
     
     if (buf.ndim != 1 && buf.ndim != 2) {
         throw std::invalid_argument("Input must be 1D or 2D array");
@@ -825,13 +932,14 @@ void py_fwht_batch_f16_cuda(py::array_t<uint16_t> data, size_t n, size_t batch_s
         total_elements = buf.shape[0] * buf.shape[1];
     }
     
-    if (total_elements != n * batch_size) {
+    if (total_elements != batch_elements(n, batch_size)) {
         throw std::invalid_argument("Array size must equal n * batch_size");
     }
     
     // NumPy float16 is stored as uint16 in memory (IEEE 754 binary16)
     uint16_t* ptr = static_cast<uint16_t*>(buf.ptr);
     
+    py::gil_scoped_release release;
     // Allocate device memory for input and output
     void* d_in = nullptr;
     void* d_out = nullptr;
@@ -857,9 +965,7 @@ void py_fwht_batch_f16_cuda(py::array_t<uint16_t> data, size_t n, size_t batch_s
     }
     
     // Process on device using Tensor Cores (function signature uses void*)
-    int status = fwht_batch_f16_cuda_device(d_in, d_out, 
-                                             static_cast<unsigned int>(n), 
-                                             static_cast<unsigned int>(batch_size));
+    fwht_status_t status = fwht_f16_cuda_device(d_in, d_out, n, batch_size);
     
     if (status == 0) {
         // Copy device→host
@@ -874,15 +980,14 @@ void py_fwht_batch_f16_cuda(py::array_t<uint16_t> data, size_t n, size_t batch_s
     cudaFree(d_in);
     cudaFree(d_out);
     
-    if (status != 0) {
-        throw std::runtime_error("fwht_batch_f16_cuda_device failed with error code: " + std::to_string(status));
-    }
+    check_status(status, "fwht_f16_cuda_device");
 }
 
 // GPU Context
 class PyGPUContext {
 private:
     fwht_gpu_context_t* ctx_;
+    std::mutex mutex_;
 
 public:
     PyGPUContext(size_t max_n, size_t max_batch_size) {
@@ -902,182 +1007,110 @@ public:
     PyGPUContext(const PyGPUContext&) = delete;
     PyGPUContext& operator=(const PyGPUContext&) = delete;
     
-    void compute_i32(py::array_t<int32_t> data, size_t n, size_t batch_size) {
-        auto buf = data.request();
+    void compute_i32(py::object data, size_t n, size_t batch_size) {
+        auto array = mutable_array<int32_t>(data);
+        auto buf = array.request();
+        if ((buf.ndim != 1 && buf.ndim != 2) ||
+            static_cast<size_t>(buf.size) != batch_elements(n, batch_size)) {
+            throw py::value_error("Array shape does not match batch dimensions");
+        }
         int32_t* ptr = static_cast<int32_t*>(buf.ptr);
         
-        fwht_status_t status = fwht_gpu_context_compute_i32(ctx_, ptr, n, batch_size);
+        fwht_status_t status = native_call([&] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!ctx_) throw std::runtime_error("Context is closed");
+            return fwht_gpu_context_compute_i32(ctx_, ptr, n, batch_size); });
         check_status(status, "fwht_gpu_context_compute_i32");
     }
     
-    void compute_f64(py::array_t<double> data, size_t n, size_t batch_size) {
-        auto buf = data.request();
+    void compute_f64(py::object data, size_t n, size_t batch_size) {
+        auto array = mutable_array<double>(data);
+        auto buf = array.request();
+        if ((buf.ndim != 1 && buf.ndim != 2) ||
+            static_cast<size_t>(buf.size) != batch_elements(n, batch_size)) {
+            throw py::value_error("Array shape does not match batch dimensions");
+        }
         double* ptr = static_cast<double*>(buf.ptr);
         
-        fwht_status_t status = fwht_gpu_context_compute_f64(ctx_, ptr, n, batch_size);
+        fwht_status_t status = native_call([&] {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!ctx_) throw std::runtime_error("Context is closed");
+            return fwht_gpu_context_compute_f64(ctx_, ptr, n, batch_size); });
         check_status(status, "fwht_gpu_context_compute_f64");
     }
     
     void close() {
-        if (ctx_ != nullptr) {
+        native_call([&] {
+            std::lock_guard<std::mutex> lock(mutex_);
             fwht_gpu_context_destroy(ctx_);
             ctx_ = nullptr;
-        }
+        });
     }
 };
 
 #ifdef PYFWHT_HAS_DLPACK
-// GPU DLPack Support - Zero-copy interop with PyTorch, CuPy, JAX, etc.
+// Legacy DLPack capsules transfer ownership once. They do not carry a read-only
+// flag or stream handshake, so the caller must grant writable access and this
+// synchronous adapter waits for producer work on the declared device.
 namespace {
-inline void consume_dlpack_capsule(py::capsule capsule) {
-    PyObject* raw = capsule.ptr();
-    if (raw == nullptr) {
-        return;
-    }
+struct dlpack_owner {
+    DLManagedTensor* tensor;
+    ~dlpack_owner() { if (tensor->deleter) tensor->deleter(tensor); }
+};
 
-    const char* name = PyCapsule_GetName(raw);
-    if (name == nullptr) {
-        return;  // Already consumed or invalid
-    }
-    
-    // Check if already consumed
-    if (std::strcmp(name, "used_dltensor") == 0) {
-        return;
-    }
-    
-    DLManagedTensor* tensor = static_cast<DLManagedTensor*>(
-        PyCapsule_GetPointer(raw, name));
-    if (tensor != nullptr && tensor->deleter != nullptr) {
-        tensor->deleter(tensor);
-    }
-    
-    // Mark as consumed by changing name only (don't set pointer to null)
-    PyCapsule_SetName(raw, "used_dltensor");
+template <typename T, typename F>
+void transform_dlpack(py::capsule capsule, size_t n, size_t batch_size,
+                      uint8_t code, uint8_t bits, F operation) {
+    if (!PyCapsule_IsValid(capsule.ptr(), "dltensor"))
+        throw py::value_error("Expected an unconsumed legacy dltensor capsule");
+    auto managed = static_cast<DLManagedTensor*>(PyCapsule_GetPointer(capsule.ptr(), "dltensor"));
+    const auto& t = managed->dl_tensor;
+    const size_t count = batch_elements(n, batch_size);
+    if (count > SIZE_MAX / sizeof(T)) throw py::value_error("DLPack byte size overflow");
+    if (t.ndim != 2 || !t.shape || t.shape[0] <= 0 || t.shape[1] <= 0 ||
+        static_cast<size_t>(t.shape[0]) != batch_size || static_cast<size_t>(t.shape[1]) != n)
+        throw py::value_error("DLPack shape must be (batch_size, n)");
+    if (t.dtype.code != code || t.dtype.bits != bits || t.dtype.lanes != 1)
+        throw py::type_error("DLPack dtype does not match the transform");
+    if (t.device.device_type != kDLCUDA || t.device.device_id < 0)
+        throw py::value_error("DLPack tensor must name a CUDA device");
+    if (t.strides && (t.strides[1] != 1 || t.strides[0] != static_cast<int64_t>(n)))
+        throw py::value_error("DLPack tensor must be C-contiguous");
+    uintptr_t address = reinterpret_cast<uintptr_t>(t.data);
+    if (!address || t.byte_offset > UINTPTR_MAX - address)
+        throw py::value_error("Invalid DLPack data pointer or offset");
+    address += static_cast<uintptr_t>(t.byte_offset);
+    if (address % alignof(T) || count * sizeof(T) > UINTPTR_MAX - address)
+        throw py::value_error("Invalid DLPack alignment or address range");
+    if (PyCapsule_SetName(capsule.ptr(), "used_dltensor") != 0) throw py::error_already_set();
+    dlpack_owner owner{managed};
+    fwht_status_t status = native_call([&] {
+        fwht_cuda_device_guard device_guard(t.device.device_id);
+        if (device_guard.error != cudaSuccess) return FWHT_ERROR_CUDA;
+        if (cudaDeviceSynchronize() != cudaSuccess) return FWHT_ERROR_CUDA;
+        auto result = operation(reinterpret_cast<T*>(address), n, batch_size);
+        auto sync = cudaDeviceSynchronize();
+        return result == FWHT_SUCCESS && sync != cudaSuccess ? FWHT_ERROR_CUDA : result;
+    });
+    check_status(status, "DLPack transform");
 }
 } // namespace
 
-void py_fwht_batch_f64_dlpack(py::capsule dlpack_tensor, size_t n, size_t batch_size) {
-    // Import DLManagedTensor from capsule
-    auto dlm_tensor = dlpack_tensor.get_pointer<DLManagedTensor>();
-    
-    // Validate tensor properties
-    if (dlm_tensor->dl_tensor.ndim != 2) {
-        throw std::invalid_argument("DLPack tensor must be 2-dimensional (batch_size, n)");
-    }
-    if (dlm_tensor->dl_tensor.dtype.code != kDLFloat || dlm_tensor->dl_tensor.dtype.bits != 64) {
-        throw std::invalid_argument("DLPack tensor must be float64");
-    }
-    if (dlm_tensor->dl_tensor.device.device_type != kDLCUDA) {
-        throw std::invalid_argument("DLPack tensor must be on CUDA device");
-    }
-    
-    // Verify shape matches
-    if (static_cast<size_t>(dlm_tensor->dl_tensor.shape[0]) != batch_size ||
-        static_cast<size_t>(dlm_tensor->dl_tensor.shape[1]) != n) {
-        throw std::invalid_argument("DLPack tensor shape must be (batch_size, n)");
-    }
-    
-    // Get pointer to GPU data (already on device!)
-    double* d_ptr = static_cast<double*>(dlm_tensor->dl_tensor.data);
-    
-    // Call CUDA kernel directly - NO H2D/D2H transfers!
-    fwht_status_t status = fwht_batch_f64_cuda_device(d_ptr, n, batch_size);
-    
-    // Consume capsule first to avoid SystemError if check_status throws
-    consume_dlpack_capsule(dlpack_tensor);
-    check_status(status, "fwht_batch_f64_cuda_device");
+void py_fwht_batch_f64_dlpack(py::capsule tensor, size_t n, size_t batch) {
+    transform_dlpack<double>(tensor, n, batch, kDLFloat, 64, fwht_batch_f64_cuda_device);
 }
-
-void py_fwht_batch_i32_dlpack(py::capsule dlpack_tensor, size_t n, size_t batch_size) {
-    auto dlm_tensor = dlpack_tensor.get_pointer<DLManagedTensor>();
-    
-    if (dlm_tensor->dl_tensor.ndim != 2) {
-        throw std::invalid_argument("DLPack tensor must be 2-dimensional (batch_size, n)");
-    }
-    if (dlm_tensor->dl_tensor.dtype.code != kDLInt || dlm_tensor->dl_tensor.dtype.bits != 32) {
-        throw std::invalid_argument("DLPack tensor must be int32");
-    }
-    if (dlm_tensor->dl_tensor.device.device_type != kDLCUDA) {
-        throw std::invalid_argument("DLPack tensor must be on CUDA device");
-    }
-    
-    if (static_cast<size_t>(dlm_tensor->dl_tensor.shape[0]) != batch_size ||
-        static_cast<size_t>(dlm_tensor->dl_tensor.shape[1]) != n) {
-        throw std::invalid_argument("DLPack tensor shape must be (batch_size, n)");
-    }
-    
-    int32_t* d_ptr = static_cast<int32_t*>(dlm_tensor->dl_tensor.data);
-    
-    fwht_status_t status = fwht_batch_i32_cuda_device(d_ptr, n, batch_size);
-    
-    // Consume capsule first to avoid SystemError if check_status throws
-    consume_dlpack_capsule(dlpack_tensor);
-    check_status(status, "fwht_batch_i32_cuda_device");
+void py_fwht_batch_i32_dlpack(py::capsule tensor, size_t n, size_t batch) {
+    transform_dlpack<int32_t>(tensor, n, batch, kDLInt, 32, fwht_batch_i32_cuda_device);
 }
-
-// FP32 DLPack support
-void py_fwht_batch_f32_dlpack(py::capsule dlpack_tensor, size_t n, size_t batch_size) {
-    auto dlm_tensor = dlpack_tensor.get_pointer<DLManagedTensor>();
-    
-    if (dlm_tensor->dl_tensor.ndim != 2) {
-        throw std::invalid_argument("DLPack tensor must be 2-dimensional (batch_size, n)");
-    }
-    if (dlm_tensor->dl_tensor.dtype.code != kDLFloat || dlm_tensor->dl_tensor.dtype.bits != 32) {
-        throw std::invalid_argument("DLPack tensor must be float32");
-    }
-    if (dlm_tensor->dl_tensor.device.device_type != kDLCUDA) {
-        throw std::invalid_argument("DLPack tensor must be on CUDA device");
-    }
-    
-    if (static_cast<size_t>(dlm_tensor->dl_tensor.shape[0]) != batch_size ||
-        static_cast<size_t>(dlm_tensor->dl_tensor.shape[1]) != n) {
-        throw std::invalid_argument("DLPack tensor shape must be (batch_size, n)");
-    }
-    
-    float* d_ptr = static_cast<float*>(dlm_tensor->dl_tensor.data);
-    
-    // Run the fp32 transform on the device pointer
-    fwht_status_t status = fwht_batch_f32_cuda_device(d_ptr, n, batch_size);
-    
-    // Consume capsule first to avoid SystemError if check_status throws
-    consume_dlpack_capsule(dlpack_tensor);
-    check_status(status, "fwht_batch_f32_cuda_device");
+void py_fwht_batch_f32_dlpack(py::capsule tensor, size_t n, size_t batch) {
+    transform_dlpack<float>(tensor, n, batch, kDLFloat, 32, fwht_batch_f32_cuda_device);
 }
-
-// FP16 DLPack support (Tensor Core kernel adapted from Meta's HadaCore)
-// Note: Uses void* to match C API signature, performs in-place transform
-void py_fwht_batch_f16_dlpack(py::capsule dlpack_tensor, size_t n, size_t batch_size) {
-    auto dlm_tensor = dlpack_tensor.get_pointer<DLManagedTensor>();
-    
-    if (dlm_tensor->dl_tensor.ndim != 2) {
-        throw std::invalid_argument("DLPack tensor must be 2-dimensional (batch_size, n)");
-    }
-    if (dlm_tensor->dl_tensor.dtype.code != kDLFloat || dlm_tensor->dl_tensor.dtype.bits != 16) {
-        throw std::invalid_argument("DLPack tensor must be float16");
-    }
-    if (dlm_tensor->dl_tensor.device.device_type != kDLCUDA) {
-        throw std::invalid_argument("DLPack tensor must be on CUDA device");
-    }
-    
-    if (static_cast<size_t>(dlm_tensor->dl_tensor.shape[0]) != batch_size ||
-        static_cast<size_t>(dlm_tensor->dl_tensor.shape[1]) != n) {
-        throw std::invalid_argument("DLPack tensor shape must be (batch_size, n)");
-    }
-    
-    // DLPack gives us device pointer - do in-place transform (d_in == d_out)
-    void* d_ptr = dlm_tensor->dl_tensor.data;
-    
-    // Call fp16 kernel with in-place transform (same pointer for input and output)
-    int status = fwht_batch_f16_cuda_device(d_ptr, d_ptr, 
-                                             static_cast<unsigned int>(n), 
-                                             static_cast<unsigned int>(batch_size));
-    
-    // Consume capsule first to avoid SystemError if check fails
-    consume_dlpack_capsule(dlpack_tensor);
-    
-    if (status != 0) {
-        throw std::runtime_error("fwht_batch_f16_cuda_device failed with error code: " + std::to_string(status));
-    }
+void py_fwht_batch_f16_dlpack(py::capsule tensor, size_t n, size_t batch) {
+    if (n > UINT_MAX || batch > UINT_MAX) throw py::value_error("FP16 dimensions exceed the C API range");
+    transform_dlpack<uint16_t>(tensor, n, batch, kDLFloat, 16,
+        [](uint16_t* data, size_t length, size_t count) {
+            return fwht_f16_cuda_device(data, data, length, count);
+        });
 }
 
 #endif  // PYFWHT_HAS_DLPACK
@@ -1086,7 +1119,7 @@ void py_fwht_batch_f16_dlpack(py::capsule dlpack_tensor, size_t n, size_t batch_
 class PyGPUToggles {
 public:
     static void set_multi_shuffle(bool enable) {
-        fwht_status_t status = fwht_gpu_set_multi_shuffle(enable);
+        fwht_status_t status = native_call([&] { return fwht_gpu_set_multi_shuffle(enable); });
         check_status(status, "fwht_gpu_set_multi_shuffle");
     }
     
@@ -1095,7 +1128,7 @@ public:
     }
     
     static void set_block_size(unsigned int block_size) {
-        fwht_status_t status = fwht_gpu_set_block_size(block_size);
+        fwht_status_t status = native_call([&] { return fwht_gpu_set_block_size(block_size); });
         check_status(status, "fwht_gpu_set_block_size");
     }
     
@@ -1141,6 +1174,18 @@ PYBIND11_MODULE(_pyfwht, m) {
         .def_readwrite("gpu_device", &fwht_config_t::gpu_device)
         .def_readwrite("normalize", &fwht_config_t::normalize);
     
+    m.def("has_cuda_support", &fwht_has_cuda_support, "Whether CUDA support was compiled in");
+    m.def("set_backend_thresholds", [](size_t openmp, size_t gpu) {
+        check_status(fwht_set_backend_thresholds(openmp, gpu), "set_backend_thresholds");
+    }, py::arg("openmp_elements"), py::arg("gpu_elements"));
+    m.def("get_backend_thresholds", [] {
+        size_t openmp, gpu;
+        fwht_get_backend_thresholds(&openmp, &gpu);
+        return py::make_tuple(openmp, gpu);
+    });
+#ifdef USE_CUDA
+    m.def("gpu_release_caches", [] { native_call([] { fwht_gpu_release_caches(); }); });
+#endif
     // Default config factory
     m.def("default_config", &fwht_default_config, "Get default FWHT configuration");
     
@@ -1148,7 +1193,7 @@ PYBIND11_MODULE(_pyfwht, m) {
     m.def("fwht_i32", &py_fwht_i32, py::arg("data"),
           "In-place Walsh-Hadamard Transform for int32 array");
     m.def("fwht_i32_safe", &py_fwht_i32_safe, py::arg("data"),
-          "In-place WHT for int32 with overflow detection (5-10% slower but safe)");
+          "In-place WHT for int32 with overflow detection");
     m.def("fwht_f64", &py_fwht_f64, py::arg("data"),
           "In-place Walsh-Hadamard Transform for float64 array");
     m.def("fwht_i8", &py_fwht_i8, py::arg("data"),
@@ -1205,26 +1250,30 @@ PYBIND11_MODULE(_pyfwht, m) {
                     py::arg("backend") = FWHT_BACKEND_AUTO,
                     py::arg("profile_timings") = false,
                     py::arg("return_spectra") = false,
+                    py::arg("output_bits") = 0,
                     R"pbdoc(Analyze Boolean components of a vectorial S-box.
 
 Returns a tuple (metrics, spectra) where metrics is a dict containing:
     m_bits, n_bits, size, max_walsh, min_nonlinearity, fwht_ms.
 
 If return_spectra=True, spectra is a NumPy array shaped (n_bits, size)
-holding the Walsh spectra of each component; otherwise None.)pbdoc");
+holding the Walsh spectra of each coordinate bit; otherwise None.
+output_bits=0 infers the codomain; specify 1..32 to retain unused output bits.)pbdoc");
 
         m.def("sbox_analyze_lat", &py_fwht_sbox_analyze_lat,
                     py::arg("table"),
                     py::arg("backend") = FWHT_BACKEND_AUTO,
                     py::arg("profile_timings") = false,
                     py::arg("return_lat") = false,
+                    py::arg("output_bits") = 0,
                     R"pbdoc(Analyze the linear approximation table (LAT) of an S-box.
 
 Returns a tuple (metrics, lat) where metrics is a dict with keys:
     m_bits, n_bits, size, lat_max, lat_max_bias, column_ms, fwht_ms.
 
 If return_lat=True, lat is a NumPy array shaped (size, 2**n_bits)
-with the entire LAT; otherwise None.)pbdoc");
+with the entire LAT; otherwise None.
+output_bits=0 infers the codomain; specify 1..32 to retain unused output bits.)pbdoc");
     
     // Context API
     py::class_<PyFWHTContext>(m, "Context", "FWHT computation context for repeated calls")
@@ -1315,7 +1364,7 @@ with the entire LAT; otherwise None.)pbdoc");
     // GPU Context
     py::class_<PyGPUContext>(gpu, "Context", "Persistent GPU context for repeated transforms")
         .def(py::init<size_t, size_t>(), py::arg("max_n"), py::arg("max_batch_size"),
-             "Create GPU context with pre-allocated memory")
+             "Create GPU context with bounded, lazily allocated device buffers")
         .def("compute_i32", &PyGPUContext::compute_i32,
              py::arg("data"), py::arg("n"), py::arg("batch_size"),
              "Compute WHT using context (int32)")

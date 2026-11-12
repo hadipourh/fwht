@@ -18,7 +18,7 @@ static int read_stream(FILE* stream, char* buffer, size_t buffer_size) {
 
 int main(void) {
     speck32_bl_sweep_options_t options;
-    speck32_sweep_top_entry_t entries[1];
+    sweep_top_entry_t entries[1];
     char buffer[1024];
     FILE* output = tmpfile();
 
@@ -37,7 +37,7 @@ int main(void) {
             options.rounds != 10u || options.key_count != 5u ||
             options.input_difference != UINT32_C(0x28000010) ||
             options.output_difference != UINT32_C(0x81028108) ||
-            options.discovery_mode != SPECK32_SWEEP_DISCOVERY_STABLE) {
+            options.discovery_mode != SWEEP_DISCOVERY_STABLE) {
             fputs("stable pinned boomerang parsing mismatch\n", stderr);
             fclose(output);
             return 1;

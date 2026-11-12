@@ -780,20 +780,20 @@ void katan32_exact_finish_rms(double* out_rms,
 }
 
 #ifdef USE_CUDA
-extern fwht_status_t fwht_katan32_gpu_build_forward_codebook(const katan32_exact_key_t* schedule,
+extern fwht_status_t fwhtc_katan32_gpu_build_forward_codebook(const katan32_exact_key_t* schedule,
                                                               uint32_t* codebook,
                                                               size_t codebook_length,
                                                               int gpu_device);
-extern fwht_status_t fwht_katan32_gpu_build_inverse_codebook(const katan32_exact_key_t* schedule,
+extern fwht_status_t fwhtc_katan32_gpu_build_inverse_codebook(const katan32_exact_key_t* schedule,
                                                               uint32_t* codebook,
                                                               size_t codebook_length,
                                                               int gpu_device);
-extern fwht_status_t fwht_katan32_gpu_cube_output_xor(const katan32_exact_key_t* schedule,
+extern fwht_status_t fwhtc_katan32_gpu_cube_output_xor(const katan32_exact_key_t* schedule,
                                                        uint32_t cube_base,
                                                        uint32_t cube_mask,
                                                        uint32_t* out_output_xor,
                                                        int gpu_device);
-extern fwht_status_t fwht_katan32_gpu_cube_divisibility(
+extern fwht_status_t fwhtc_katan32_gpu_cube_divisibility(
     const katan32_exact_key_t* schedules,
     size_t key_count,
     uint32_t cube_base,
@@ -806,12 +806,12 @@ extern fwht_status_t fwht_katan32_gpu_cube_divisibility(
     size_t zero_count_survivor_words,
     uint32_t* out_output_xors,
     int gpu_device);
-extern katan32_exact_gpu_context_t* fwht_katan32_gpu_context_create(size_t spectrum_length,
+extern katan32_exact_gpu_context_t* fwhtc_katan32_gpu_context_create(size_t spectrum_length,
                                                                      size_t max_chunk_size,
                                                                      size_t max_top_k,
                                                                      int gpu_device);
-extern void fwht_katan32_gpu_context_destroy(katan32_exact_gpu_context_t* ctx);
-extern fwht_status_t fwht_katan32_gpu_linear_sweep_chunk_topk(
+extern void fwhtc_katan32_gpu_context_destroy(katan32_exact_gpu_context_t* ctx);
+extern fwht_status_t fwhtc_katan32_gpu_linear_sweep_chunk_topk(
     katan32_exact_gpu_context_t* ctx,
     const katan32_exact_key_t* schedules,
     size_t key_count,
@@ -820,7 +820,7 @@ extern fwht_status_t fwht_katan32_gpu_linear_sweep_chunk_topk(
     size_t mask_count,
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_katan32_gpu_dl_sweep_chunk_topk(
+extern fwht_status_t fwhtc_katan32_gpu_dl_sweep_chunk_topk(
     katan32_exact_gpu_context_t* ctx,
     const katan32_exact_key_t* schedules,
     size_t key_count,
@@ -828,7 +828,7 @@ extern fwht_status_t fwht_katan32_gpu_dl_sweep_chunk_topk(
     size_t difference_count,
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_katan32_gpu_linear_discovery_chunk_stable(
+extern fwht_status_t fwhtc_katan32_gpu_linear_discovery_chunk_stable(
     katan32_exact_gpu_context_t* ctx,
     const katan32_exact_key_t* schedules,
     size_t key_count,
@@ -837,7 +837,7 @@ extern fwht_status_t fwht_katan32_gpu_linear_discovery_chunk_stable(
     size_t mask_count,
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_katan32_gpu_dl_discovery_chunk_stable(
+extern fwht_status_t fwhtc_katan32_gpu_dl_discovery_chunk_stable(
     katan32_exact_gpu_context_t* ctx,
     const katan32_exact_key_t* schedules,
     size_t key_count,
@@ -845,7 +845,7 @@ extern fwht_status_t fwht_katan32_gpu_dl_discovery_chunk_stable(
     size_t difference_count,
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_katan32_gpu_linear_discovery_chunk_lower_tail(
+extern fwht_status_t fwhtc_katan32_gpu_linear_discovery_chunk_lower_tail(
     katan32_exact_gpu_context_t* ctx,
     const katan32_exact_key_t* schedules,
     size_t key_count,
@@ -855,7 +855,7 @@ extern fwht_status_t fwht_katan32_gpu_linear_discovery_chunk_lower_tail(
     size_t tail_key_count,
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_katan32_gpu_dl_discovery_chunk_lower_tail(
+extern fwht_status_t fwhtc_katan32_gpu_dl_discovery_chunk_lower_tail(
     katan32_exact_gpu_context_t* ctx,
     const katan32_exact_key_t* schedules,
     size_t key_count,
@@ -864,7 +864,7 @@ extern fwht_status_t fwht_katan32_gpu_dl_discovery_chunk_lower_tail(
     size_t tail_key_count,
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_katan32_gpu_auxiliary_chunk(
+extern fwht_status_t fwhtc_katan32_gpu_auxiliary_chunk(
     katan32_exact_gpu_context_t* ctx,
     const katan32_exact_key_t* schedules,
     size_t key_count,
@@ -881,14 +881,14 @@ extern fwht_status_t fwht_katan32_gpu_auxiliary_chunk(
     size_t v2_top_k,
     katan32_exact_aux_v2_entry_t* out_v2_entries,
     size_t* out_v2_counts);
-extern fwht_status_t fwht_katan32_gpu_pinned_linear_coefficients(
+extern fwht_status_t fwhtc_katan32_gpu_pinned_linear_coefficients(
     const katan32_exact_key_t* schedules,
     size_t key_count,
     uint32_t input_mask,
     uint32_t output_mask,
     double* out_values,
     int gpu_device);
-extern fwht_status_t fwht_katan32_gpu_pinned_dl_coefficients(
+extern fwht_status_t fwhtc_katan32_gpu_pinned_dl_coefficients(
     const katan32_exact_key_t* schedules,
     size_t key_count,
     uint32_t input_difference,
@@ -902,7 +902,7 @@ fwht_status_t katan32_exact_gpu_build_forward_codebook(const katan32_exact_key_t
                                                         size_t codebook_length,
                                                         int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_build_forward_codebook(schedule, codebook, codebook_length, gpu_device);
+    return fwhtc_katan32_gpu_build_forward_codebook(schedule, codebook, codebook_length, gpu_device);
 #else
     (void)schedule;
     (void)codebook;
@@ -917,7 +917,7 @@ fwht_status_t katan32_exact_gpu_build_inverse_codebook(const katan32_exact_key_t
                                                         size_t codebook_length,
                                                         int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_build_inverse_codebook(schedule, codebook, codebook_length, gpu_device);
+    return fwhtc_katan32_gpu_build_inverse_codebook(schedule, codebook, codebook_length, gpu_device);
 #else
     (void)schedule;
     (void)codebook;
@@ -933,7 +933,7 @@ fwht_status_t katan32_exact_gpu_cube_output_xor(const katan32_exact_key_t* sched
                                                  uint32_t* out_output_xor,
                                                  int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_cube_output_xor(schedule,
+    return fwhtc_katan32_gpu_cube_output_xor(schedule,
                                              cube_base,
                                              cube_mask,
                                              out_output_xor,
@@ -962,7 +962,7 @@ fwht_status_t katan32_exact_gpu_cube_divisibility(
     uint32_t* out_output_xors,
     int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_cube_divisibility(schedules,
+    return fwhtc_katan32_gpu_cube_divisibility(schedules,
                                               key_count,
                                               cube_base,
                                               cube_mask,
@@ -996,7 +996,7 @@ katan32_exact_gpu_context_t* katan32_exact_gpu_context_create(size_t spectrum_le
                                                                size_t max_top_k,
                                                                int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_context_create(spectrum_length,
+    return fwhtc_katan32_gpu_context_create(spectrum_length,
                                            max_chunk_size,
                                            max_top_k,
                                            gpu_device);
@@ -1011,7 +1011,7 @@ katan32_exact_gpu_context_t* katan32_exact_gpu_context_create(size_t spectrum_le
 
 void katan32_exact_gpu_context_destroy(katan32_exact_gpu_context_t* ctx) {
 #ifdef USE_CUDA
-    fwht_katan32_gpu_context_destroy(ctx);
+    fwhtc_katan32_gpu_context_destroy(ctx);
 #else
     (void)ctx;
 #endif
@@ -1027,7 +1027,7 @@ fwht_status_t katan32_exact_gpu_linear_sweep_chunk_topk(
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_linear_sweep_chunk_topk(ctx,
+    return fwhtc_katan32_gpu_linear_sweep_chunk_topk(ctx,
                                                      schedules,
                                                      key_count,
                                                      fixed_input_side,
@@ -1057,7 +1057,7 @@ fwht_status_t katan32_exact_gpu_dl_sweep_chunk_topk(
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_dl_sweep_chunk_topk(ctx,
+    return fwhtc_katan32_gpu_dl_sweep_chunk_topk(ctx,
                                                  schedules,
                                                  key_count,
                                                  input_differences,
@@ -1086,7 +1086,7 @@ fwht_status_t katan32_exact_gpu_linear_discovery_chunk_stable(
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_linear_discovery_chunk_stable(ctx,
+    return fwhtc_katan32_gpu_linear_discovery_chunk_stable(ctx,
                                                            schedules,
                                                            key_count,
                                                            fixed_input_side,
@@ -1116,7 +1116,7 @@ fwht_status_t katan32_exact_gpu_dl_discovery_chunk_stable(
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_dl_discovery_chunk_stable(ctx,
+    return fwhtc_katan32_gpu_dl_discovery_chunk_stable(ctx,
                                                        schedules,
                                                        key_count,
                                                        input_differences,
@@ -1146,7 +1146,7 @@ fwht_status_t katan32_exact_gpu_linear_discovery_chunk_lower_tail(
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_linear_discovery_chunk_lower_tail(
+    return fwhtc_katan32_gpu_linear_discovery_chunk_lower_tail(
         ctx, schedules, key_count, fixed_input_side, fixed_masks, mask_count,
         tail_key_count, top_k, out_top_entries);
 #else
@@ -1167,7 +1167,7 @@ fwht_status_t katan32_exact_gpu_dl_discovery_chunk_lower_tail(
     size_t top_k,
     katan32_exact_top_entry_t* out_top_entries) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_dl_discovery_chunk_lower_tail(
+    return fwhtc_katan32_gpu_dl_discovery_chunk_lower_tail(
         ctx, schedules, key_count, input_differences, difference_count,
         tail_key_count, top_k, out_top_entries);
 #else
@@ -1195,7 +1195,7 @@ static fwht_status_t katan32_exact_gpu_auxiliary_chunk(
     katan32_exact_aux_v2_entry_t* out_v2_entries,
     size_t* out_v2_counts) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_auxiliary_chunk(ctx,
+    return fwhtc_katan32_gpu_auxiliary_chunk(ctx,
                                              schedules,
                                              key_count,
                                              fixed_input_side,
@@ -1365,7 +1365,7 @@ fwht_status_t katan32_exact_gpu_pinned_linear_coefficients(
     double* out_values,
     int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_pinned_linear_coefficients(schedules,
+    return fwhtc_katan32_gpu_pinned_linear_coefficients(schedules,
                                                         key_count,
                                                         input_mask,
                                                         output_mask,
@@ -1390,7 +1390,7 @@ fwht_status_t katan32_exact_gpu_pinned_dl_coefficients(
     double* out_values,
     int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_katan32_gpu_pinned_dl_coefficients(schedules,
+    return fwhtc_katan32_gpu_pinned_dl_coefficients(schedules,
                                                     key_count,
                                                     input_difference,
                                                     output_mask,

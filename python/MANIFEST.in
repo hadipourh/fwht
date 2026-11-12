@@ -5,9 +5,7 @@ recursive-include pyfwht/_libfwht *
 recursive-include src *.cpp *.h
 recursive-include include *
 
-# Include parent library sources (will be in sdist)
-graft ../include
-graft ../src
+# setup.py vendors the C sources into the sdist release tree.
 
 # Exclude build artifacts and cache
 global-exclude *.pyc

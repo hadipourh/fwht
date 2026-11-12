@@ -25,8 +25,9 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#include "fwht.h"
+#include "fwht_analysis.h"
 #include "fwht_internal.h"
+#include "fwht_platform.h"
 
 #include <limits.h>
 #include <stdbool.h>
@@ -93,15 +94,46 @@ typedef struct {
 
 static fwht_sbox_gpu_workspace_t g_sbox_gpu_ws = {false, NULL, NULL, 0, NULL, 0};
 
+static fwht_mutex_t g_sbox_mutex = FWHT_MUTEX_INITIALIZER;
+static int g_sbox_device = -1;
+static bool g_sbox_exit_registered = false;
+
+static void fwht_sbox_gpu_release_unlocked(void) {
+    int previous = -1;
+    if (g_sbox_device < 0 || cudaGetDevice(&previous) != cudaSuccess) return;
+    if (previous != g_sbox_device && cudaSetDevice(g_sbox_device) != cudaSuccess) return;
+    if (g_sbox_gpu_ws.stream) cudaStreamSynchronize(g_sbox_gpu_ws.stream);
+    if (g_sbox_gpu_ws.d_components) cudaFree(g_sbox_gpu_ws.d_components);
+    if (g_sbox_gpu_ws.d_lat_columns) cudaFree(g_sbox_gpu_ws.d_lat_columns);
+    if (g_sbox_gpu_ws.stream) cudaStreamDestroy(g_sbox_gpu_ws.stream);
+    memset(&g_sbox_gpu_ws, 0, sizeof(g_sbox_gpu_ws));
+    g_sbox_device = -1;
+    if (previous >= 0) (void)cudaSetDevice(previous);
+}
+
+void fwht_sbox_gpu_release_cache(void) {
+    fwht_mutex_lock(&g_sbox_mutex);
+    fwht_sbox_gpu_release_unlocked();
+    fwht_mutex_unlock(&g_sbox_mutex);
+}
+
 static fwht_status_t fwht_sbox_gpu_status(cudaError_t err, const char* what) {
     if (err == cudaSuccess) {
         return FWHT_SUCCESS;
     }
-    fprintf(stderr, "[libfwht][sbox][cuda] %s failed: %s\n", what, cudaGetErrorString(err));
+    if (fwht_logging_enabled()) fprintf(stderr, "[libfwht][sbox][cuda] %s failed: %s\n", what, cudaGetErrorString(err));
     return FWHT_ERROR_CUDA;
 }
 
 static fwht_status_t fwht_sbox_gpu_workspace_init(void) {
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return FWHT_ERROR_CUDA;
+    if (g_sbox_device >= 0 && g_sbox_device != device) fwht_sbox_gpu_release_unlocked();
+    g_sbox_device = device;
+    if (!g_sbox_exit_registered) {
+        if (atexit(fwht_sbox_gpu_release_cache) != 0) return FWHT_ERROR_OUT_OF_MEMORY;
+        g_sbox_exit_registered = true;
+    }
     if (g_sbox_gpu_ws.ready) {
         return FWHT_SUCCESS;
     }
@@ -117,6 +149,7 @@ static fwht_status_t fwht_sbox_gpu_workspace_init(void) {
 static fwht_status_t fwht_sbox_gpu_reserve_buffer(int32_t** device_ptr,
                                                    size_t* capacity,
                                                    size_t required_elements) {
+    if (required_elements > SIZE_MAX / sizeof(int32_t)) return FWHT_ERROR_INVALID_ARGUMENT;
     if (required_elements == 0) {
         return FWHT_SUCCESS;
     }
@@ -219,6 +252,7 @@ static fwht_status_t fwht_sbox_gpu_transform_components(int32_t* host_data,
     }
 
 components_cleanup:
+    (void)cudaStreamSynchronize(g_sbox_gpu_ws.stream);
     if (evt_start) cudaEventDestroy(evt_start);
     if (evt_end) cudaEventDestroy(evt_end);
     if (pinned) cudaHostUnregister(host_data);
@@ -321,6 +355,7 @@ static fwht_status_t fwht_sbox_gpu_process_lat_batch(const uint32_t* table,
     }
 
 lat_gpu_cleanup:
+    (void)cudaStreamSynchronize(g_sbox_gpu_ws.stream);
     if (evt_columns_start) cudaEventDestroy(evt_columns_start);
     if (evt_columns_end) cudaEventDestroy(evt_columns_end);
     if (evt_fwht_end) cudaEventDestroy(evt_fwht_end);
@@ -419,7 +454,7 @@ typedef struct {
 } fwht_sbox_shape_t;
 
 static fwht_status_t fwht_sbox_resolve_shape(const uint32_t* table,
-                                             size_t size,
+                                             size_t size, size_t output_bits,
                                              fwht_sbox_shape_t* shape) {
     if (table == NULL || shape == NULL) {
         return FWHT_ERROR_NULL_POINTER;
@@ -435,11 +470,13 @@ static fwht_status_t fwht_sbox_resolve_shape(const uint32_t* table,
         }
     }
 
-    if (max_value >= size) {
+    if (output_bits > 32 ||
+        (output_bits == 0 && max_value >= size) ||
+        (output_bits > 0 && output_bits < 32 && (max_value >> output_bits) != 0)) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
-    size_t component_count = fwht_bit_length_u32(max_value);
+    size_t component_count = output_bits ? output_bits : fwht_bit_length_u32(max_value);
     if (component_count == 0) {
         component_count = 1;
     }
@@ -467,8 +504,8 @@ static double fwht_now_seconds(void) {
 #endif
 }
 
-fwht_status_t fwht_sbox_analyze_components(const uint32_t* table,
-                                            size_t size,
+static fwht_status_t fwht_sbox_analyze_components_impl(const uint32_t* table,
+                                            size_t size, size_t output_bits,
                                             const fwht_sbox_component_request_t* request,
                                             fwht_sbox_component_metrics_t* metrics) {
     if (metrics == NULL) {
@@ -476,7 +513,7 @@ fwht_status_t fwht_sbox_analyze_components(const uint32_t* table,
     }
 
     fwht_sbox_shape_t shape;
-    fwht_status_t status = fwht_sbox_resolve_shape(table, size, &shape);
+    fwht_status_t status = fwht_sbox_resolve_shape(table, size, output_bits, &shape);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -488,8 +525,9 @@ fwht_status_t fwht_sbox_analyze_components(const uint32_t* table,
 
     fwht_backend_t backend = (request != NULL) ? request->backend : FWHT_BACKEND_AUTO;
     if (backend < FWHT_BACKEND_AUTO || backend > FWHT_BACKEND_GPU) {
-        backend = FWHT_BACKEND_AUTO;
+        return FWHT_ERROR_INVALID_ARGUMENT;
     }
+    if (backend == FWHT_BACKEND_GPU && !fwht_has_gpu()) return FWHT_ERROR_BACKEND_UNAVAILABLE;
     const bool profile_timings = (request != NULL && request->profile_timings);
 #ifdef USE_CUDA
     const bool prefer_gpu_backend = (backend == FWHT_BACKEND_GPU);
@@ -616,8 +654,8 @@ fwht_status_t fwht_sbox_analyze_components(const uint32_t* table,
     return FWHT_SUCCESS;
 }
 
-fwht_status_t fwht_sbox_analyze_lat(const uint32_t* table,
-                                     size_t size,
+static fwht_status_t fwht_sbox_analyze_lat_impl(const uint32_t* table,
+                                     size_t size, size_t output_bits,
                                      const fwht_sbox_lat_request_t* request,
                                      fwht_sbox_lat_metrics_t* metrics) {
     if (metrics == NULL) {
@@ -625,7 +663,7 @@ fwht_status_t fwht_sbox_analyze_lat(const uint32_t* table,
     }
 
     fwht_sbox_shape_t shape;
-    fwht_status_t status = fwht_sbox_resolve_shape(table, size, &shape);
+    fwht_status_t status = fwht_sbox_resolve_shape(table, size, output_bits, &shape);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -646,8 +684,9 @@ fwht_status_t fwht_sbox_analyze_lat(const uint32_t* table,
 
     fwht_backend_t backend = (request != NULL) ? request->backend : FWHT_BACKEND_AUTO;
     if (backend < FWHT_BACKEND_AUTO || backend > FWHT_BACKEND_GPU) {
-        backend = FWHT_BACKEND_AUTO;
+        return FWHT_ERROR_INVALID_ARGUMENT;
     }
+    if (backend == FWHT_BACKEND_GPU && !fwht_has_gpu()) return FWHT_ERROR_BACKEND_UNAVAILABLE;
     const bool profile_timings = (request != NULL && request->profile_timings);
     int32_t* lat_output = (request != NULL) ? request->lat : NULL;
     if (lat_output != NULL) {
@@ -871,4 +910,48 @@ lat_cleanup:
         *metrics = tmp;
     }
     return result;
+}
+
+fwht_status_t fwht_sbox_analyze_components_with_output_bits(const uint32_t* table, size_t size,
+        size_t output_bits,
+        const fwht_sbox_component_request_t* request, fwht_sbox_component_metrics_t* metrics) {
+#ifdef USE_CUDA
+    const bool gpu = request && request->backend == FWHT_BACKEND_GPU;
+    if (gpu) fwht_mutex_lock(&g_sbox_mutex);
+#endif
+    fwht_status_t status = fwht_sbox_analyze_components_impl(table, size, output_bits, request, metrics);
+#ifdef USE_CUDA
+    if (gpu) {
+        if (g_sbox_gpu_ws.stream) (void)cudaStreamSynchronize(g_sbox_gpu_ws.stream);
+        fwht_mutex_unlock(&g_sbox_mutex);
+    }
+#endif
+    return status;
+}
+
+fwht_status_t fwht_sbox_analyze_lat_with_output_bits(const uint32_t* table, size_t size,
+        size_t output_bits,
+        const fwht_sbox_lat_request_t* request, fwht_sbox_lat_metrics_t* metrics) {
+#ifdef USE_CUDA
+    const bool gpu = request && request->backend == FWHT_BACKEND_GPU;
+    if (gpu) fwht_mutex_lock(&g_sbox_mutex);
+#endif
+    fwht_status_t status = fwht_sbox_analyze_lat_impl(table, size, output_bits, request, metrics);
+#ifdef USE_CUDA
+    if (gpu) {
+        if (g_sbox_gpu_ws.stream) (void)cudaStreamSynchronize(g_sbox_gpu_ws.stream);
+        fwht_mutex_unlock(&g_sbox_mutex);
+    }
+#endif
+    return status;
+}
+
+fwht_status_t fwht_sbox_analyze_components(const uint32_t* table, size_t size,
+        const fwht_sbox_component_request_t* request, fwht_sbox_component_metrics_t* metrics) {
+    return fwht_sbox_analyze_components_with_output_bits(table, size, 0, request, metrics);
+}
+
+fwht_status_t fwht_sbox_analyze_lat(const uint32_t* table, size_t size,
+        const fwht_sbox_lat_request_t* request, fwht_sbox_lat_metrics_t* metrics) {
+    return fwht_sbox_analyze_lat_with_output_bits(table, size, 0, request, metrics);
 }

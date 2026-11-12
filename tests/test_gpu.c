@@ -34,17 +34,32 @@
 #include <cuda_fp16.h>
 #endif
 
+#include "gpu_test_availability.h"
+
 #define TEST_PASS "\033[32m✓\033[0m"
 #define TEST_FAIL "\033[31m✗\033[0m"
 
 static int tests_run = 0;
 static int tests_passed = 0;
+static int tests_skipped = 0;
+static int gpu_available = 0;
+enum { TEST_RESULT_FAIL = 0, TEST_RESULT_PASS = 1, TEST_RESULT_SKIP = 2 };
+
+static int require_success(fwht_status_t status) {
+    if (status == FWHT_SUCCESS) return 1;
+    printf(" (%s, status=%d)", fwht_error_string(status), (int)status);
+    return 0;
+}
 
 /* Test helper */
-#define RUN_TEST(test_func) do { \
+#define RUN_TEST_IMPL(test_func, needs_gpu) do { \
     printf("  Running %s...", #test_func); \
     fflush(stdout); \
-    if (test_func()) { \
+    int result_ = (needs_gpu) && !gpu_available ? TEST_RESULT_SKIP : test_func(); \
+    if (result_ == TEST_RESULT_SKIP) { \
+        printf(" SKIPPED\n"); \
+        tests_skipped++; \
+    } else if (result_ == TEST_RESULT_PASS) { \
         printf(" %s\n", TEST_PASS); \
         tests_passed++; \
     } else { \
@@ -52,6 +67,8 @@ static int tests_passed = 0;
     } \
     tests_run++; \
 } while(0)
+#define RUN_TEST(test_func) RUN_TEST_IMPL(test_func, 0)
+#define RUN_GPU_TEST(test_func) RUN_TEST_IMPL(test_func, 1)
 
 /* ============================================================================
  * GPU Correctness Tests
@@ -75,10 +92,7 @@ static int test_gpu_vs_cpu_small() {
     
     /* GPU transform */
     fwht_status_t gpu_status = fwht_i32_backend(gpu_data, n, FWHT_BACKEND_GPU);
-    if (gpu_status != FWHT_SUCCESS) {
-        printf(" (GPU unavailable)");
-        return 1; /* Pass if GPU not available */
-    }
+    if (!require_success(gpu_status)) return TEST_RESULT_FAIL;
     
     /* Compare results */
     for (size_t i = 0; i < n; i++) {
@@ -117,7 +131,9 @@ static int test_gpu_vs_cpu_large() {
     
     int result = 1;
     if (cpu_status != FWHT_SUCCESS || gpu_status != FWHT_SUCCESS) {
-        result = (gpu_status != FWHT_SUCCESS) ? 1 : 0; /* Pass if GPU unavailable */
+        require_success(cpu_status);
+        require_success(gpu_status);
+        result = TEST_RESULT_FAIL;
     } else {
         /* Compare results */
         for (size_t i = 0; i < n; i++) {
@@ -136,10 +152,6 @@ static int test_gpu_vs_cpu_large() {
 
 /* Test: Large transform uses stage kernel and matches CPU */
 static int test_gpu_stage_large_transform() {
-    if (!fwht_has_gpu()) {
-        return 1; /* Skip when GPU unavailable */
-    }
-
     const size_t n = 16384;
     int32_t* cpu_data = (int32_t*)malloc(n * sizeof(int32_t));
     int32_t* gpu_data = (int32_t*)malloc(n * sizeof(int32_t));
@@ -166,11 +178,13 @@ static int test_gpu_stage_large_transform() {
     fwht_status_t cpu_status = fwht_i32_backend(cpu_data, n, FWHT_BACKEND_CPU);
     fwht_status_t gpu_status = fwht_i32_backend(gpu_data, n, FWHT_BACKEND_GPU);
 
-    fwht_gpu_set_block_size(original_block);
+    fwht_status_t restore_status = fwht_gpu_set_block_size(original_block);
 
-    int result = 1;
+    int result = require_success(restore_status);
     if (cpu_status != FWHT_SUCCESS || gpu_status != FWHT_SUCCESS) {
-        result = (gpu_status != FWHT_SUCCESS) ? 1 : 0; /* Skip if GPU fails */
+        require_success(cpu_status);
+        require_success(gpu_status);
+        result = TEST_RESULT_FAIL;
     } else {
         for (size_t i = 0; i < n; ++i) {
             if (cpu_data[i] != gpu_data[i]) {
@@ -187,10 +201,6 @@ static int test_gpu_stage_large_transform() {
 
 /* Test: Batch API handles large transforms (n > 1024) */
 static int test_gpu_batch_large_transform() {
-    if (!fwht_has_gpu()) {
-        return 1;
-    }
-
     const size_t n = 2048;
     const size_t batch_size = 16;
     size_t total = n * batch_size;
@@ -210,7 +220,11 @@ static int test_gpu_batch_large_transform() {
             gpu_data[b * n + i] = value;
             expected[b * n + i] = value;
         }
-        fwht_i32_backend(&expected[b * n], n, FWHT_BACKEND_CPU);
+        if (!require_success(fwht_i32_backend(&expected[b * n], n, FWHT_BACKEND_CPU))) {
+            free(gpu_data);
+            free(expected);
+            return TEST_RESULT_FAIL;
+        }
     }
 
     fwht_status_t status = fwht_batch_i32_cuda(gpu_data, n, batch_size);
@@ -234,10 +248,6 @@ static int test_gpu_batch_large_transform() {
 }
 
 static int test_gpu_boolean_packed_backend(void) {
-    if (!fwht_has_gpu()) {
-        return 1;
-    }
-
     const size_t sizes[] = {64, 256, 1024, 4096};
     const size_t num_sizes = sizeof(sizes) / sizeof(sizes[0]);
 
@@ -262,14 +272,6 @@ static int test_gpu_boolean_packed_backend(void) {
 
         fwht_status_t cpu_status = fwht_boolean_packed(packed, cpu_out, n);
         fwht_status_t gpu_status = fwht_boolean_packed_backend(packed, gpu_out, n, FWHT_BACKEND_GPU);
-
-        if (gpu_status == FWHT_ERROR_BACKEND_UNAVAILABLE) {
-            free(packed);
-            free(cpu_out);
-            free(gpu_out);
-            printf(" (GPU boolean backend unavailable)");
-            return 1; /* Skip entire test when backend missing */
-        }
 
         if (cpu_status != FWHT_SUCCESS || gpu_status != FWHT_SUCCESS) {
             free(packed);
@@ -315,19 +317,19 @@ static int test_gpu_vs_cpu_f64() {
     }
     
     /* CPU transform */
-    fwht_f64_backend(cpu_data, n, FWHT_BACKEND_CPU);
+    fwht_status_t cpu_status = fwht_f64_backend(cpu_data, n, FWHT_BACKEND_CPU);
     
     /* GPU transform */
     fwht_status_t gpu_status = fwht_f64_backend(gpu_data, n, FWHT_BACKEND_GPU);
     
     int result = 1;
-    if (gpu_status != FWHT_SUCCESS) {
-        result = 1; /* Pass if GPU unavailable */
+    if (!require_success(cpu_status) || !require_success(gpu_status)) {
+        result = TEST_RESULT_FAIL;
     } else {
         /* Compare results (allow small floating-point error) */
         const double epsilon = 1e-10;
         for (size_t i = 0; i < n; i++) {
-            if (fabs(cpu_data[i] - gpu_data[i]) > epsilon) {
+            if (!isfinite(gpu_data[i]) || fabs(cpu_data[i] - gpu_data[i]) > epsilon) {
                 printf(" (mismatch at %zu: diff=%e)", i, fabs(cpu_data[i] - gpu_data[i]));
                 result = 0;
                 break;
@@ -359,13 +361,13 @@ static int test_auto_backend() {
     }
     
     /* Auto backend (might use GPU if available) */
-    fwht_i32(data1, n);
+    fwht_status_t auto_status = fwht_i32(data1, n);
     
     /* Explicit CPU */
-    fwht_i32_backend(data2, n, FWHT_BACKEND_CPU);
+    fwht_status_t cpu_status = fwht_i32_backend(data2, n, FWHT_BACKEND_CPU);
     
     /* Results should match */
-    int result = 1;
+    int result = require_success(auto_status) && require_success(cpu_status);
     for (size_t i = 0; i < n; i++) {
         if (data1[i] != data2[i]) {
             result = 0;
@@ -376,13 +378,6 @@ static int test_auto_backend() {
     free(data1);
     free(data2);
     return result;
-}
-
-/* Test: GPU callback API declarations */
-static int test_gpu_callback_api_declarations() {
-    /* Test is just compilation-time check */
-    /* If we got here, the API is properly declared */
-    return 1;
 }
 
 /* Test: GPU callback NULL context handling */
@@ -402,17 +397,13 @@ static int test_gpu_callback_null_context() {
     
     return 1;
 #else
-    return 1; /* Skip when CUDA unavailable */
+    return TEST_RESULT_SKIP;
 #endif
 }
 
 /* Test: GPU callback configuration */
 static int test_gpu_callback_configuration() {
 #ifdef USE_CUDA
-    if (!fwht_has_gpu()) {
-        return 1;
-    }
-    
     /* Create context */
     fwht_gpu_context_t* ctx = fwht_gpu_context_create(256, 10);
     if (!ctx) {
@@ -437,17 +428,13 @@ static int test_gpu_callback_configuration() {
     
     return 1;
 #else
-    return 1; /* Skip when CUDA unavailable */
+    return TEST_RESULT_SKIP;
 #endif
 }
 
 /* Test: Transform with NULL callbacks */
 static int test_gpu_transform_with_null_callbacks() {
 #ifdef USE_CUDA
-    if (!fwht_has_gpu()) {
-        return 1;
-    }
-    
     const size_t n = 256;
     int32_t* data = (int32_t*)malloc(n * sizeof(int32_t));
     if (!data) {
@@ -466,7 +453,11 @@ static int test_gpu_transform_with_null_callbacks() {
         return 0;
     }
     
-    fwht_gpu_context_set_callbacks_i32(ctx, NULL, NULL, NULL);
+    if (!require_success(fwht_gpu_context_set_callbacks_i32(ctx, NULL, NULL, NULL))) {
+        fwht_gpu_context_destroy(ctx);
+        free(data);
+        return TEST_RESULT_FAIL;
+    }
     
     /* Perform transform */
     fwht_status_t status = fwht_gpu_context_compute_i32(ctx, data, n, 1);
@@ -476,11 +467,13 @@ static int test_gpu_transform_with_null_callbacks() {
         return 0;
     }
     
-    /* Verify result makes sense (should be 0 or 256 for alternating pattern) */
-    if (data[0] != 0 && data[0] != 256 && data[0] != -256) {
-        fwht_gpu_context_destroy(ctx);
-        free(data);
-        return 0;
+    /* The complete spectrum of (-1)^i is n at index 1 and zero elsewhere. */
+    for (size_t i = 0; i < n; ++i) {
+        if (data[i] != (i % n == 1 ? (int32_t)n : 0)) {
+            fwht_gpu_context_destroy(ctx);
+            free(data);
+            return TEST_RESULT_FAIL;
+        }
     }
     
     /* Cleanup */
@@ -489,7 +482,7 @@ static int test_gpu_transform_with_null_callbacks() {
     
     return 1;
 #else
-    return 1; /* Skip when CUDA unavailable */
+    return TEST_RESULT_SKIP;
 #endif
 }
 
@@ -503,7 +496,7 @@ static int test_gpu_batch_intensive() {
     const size_t batch_size = 100;  /* Process 100 WHTs at once */
     
     int32_t* batch_data = (int32_t*)malloc(n * batch_size * sizeof(int32_t));
-    int32_t* cpu_ref = (int32_t*)malloc(n * sizeof(int32_t));
+    int32_t* cpu_ref = (int32_t*)malloc(n * batch_size * sizeof(int32_t));
     
     if (!batch_data || !cpu_ref) {
         free(batch_data);
@@ -516,21 +509,24 @@ static int test_gpu_batch_intensive() {
         batch_data[i] = (int32_t)(rand() % 200 - 100);
     }
     
-    /* Save first array for CPU reference */
-    memcpy(cpu_ref, batch_data, n * sizeof(int32_t));
+    /* Save the complete batch for the CPU reference. */
+    memcpy(cpu_ref, batch_data, n * batch_size * sizeof(int32_t));
     
     /* GPU batch transform */
     fwht_status_t gpu_status = fwht_batch_i32_cuda(batch_data, n, batch_size);
     
-    /* CPU reference for first array */
-    fwht_i32_backend(cpu_ref, n, FWHT_BACKEND_CPU);
+    fwht_status_t cpu_status = FWHT_SUCCESS;
+    for (size_t b = 0; b < batch_size; ++b) {
+        cpu_status = fwht_i32_backend(cpu_ref + b * n, n, FWHT_BACKEND_CPU);
+        if (cpu_status != FWHT_SUCCESS) break;
+    }
     
     int result = 1;
-    if (gpu_status != FWHT_SUCCESS) {
-        result = 1; /* Pass if GPU unavailable */
+    if (!require_success(cpu_status) || !require_success(gpu_status)) {
+        result = TEST_RESULT_FAIL;
     } else {
-        /* Verify first array matches CPU */
-        for (size_t i = 0; i < n; i++) {
+        /* Verify every array, including rows beyond the first launch block. */
+        for (size_t i = 0; i < n * batch_size; i++) {
             if (batch_data[i] != cpu_ref[i]) {
                 printf(" (batch mismatch at %zu)", i);
                 result = 0;
@@ -550,34 +546,13 @@ static int test_gpu_batch_intensive() {
 
 #ifdef USE_CUDA
 
-/* FP16 conversion helpers */
+/* Match CUDA's binary16 rounding and subnormal handling. */
 static inline uint16_t float_to_fp16(float f) {
-    union { float f; uint32_t u; } f2u = { f };
-    uint32_t sign = (f2u.u >> 16) & 0x8000;
-    int32_t exp = ((f2u.u >> 23) & 0xFF) - 127 + 15;
-    uint32_t mantissa = (f2u.u >> 13) & 0x3FF;
-    
-    if (exp <= 0) return (uint16_t)sign;  /* Underflow */
-    if (exp >= 31) return (uint16_t)(sign | 0x7C00);  /* Overflow to inf */
-    return (uint16_t)(sign | (exp << 10) | mantissa);
+    return __half_as_ushort(__float2half_rn(f));
 }
 
-static inline float fp16_to_float(uint16_t h) {
-    union { float f; uint32_t u; } f2u;
-    uint32_t sign = (h & 0x8000) << 16;
-    int32_t exp = (h >> 10) & 0x1F;
-    uint32_t mantissa = h & 0x3FF;
-    
-    if (exp == 0) {
-        f2u.u = sign;  /* Zero or denormal */
-    } else if (exp == 31) {
-        f2u.u = sign | 0x7F800000 | (mantissa << 13);  /* Inf or NaN */
-    } else {
-        exp = exp - 15 + 127;
-        f2u.u = sign | (exp << 23) | (mantissa << 13);
-    }
-    
-    return f2u.f;
+static inline float fp16_to_float(uint16_t bits) {
+    return __half2float(__ushort_as_half(bits));
 }
 
 /* Test: Tensor Core fp16 vs CPU f64 reference */
@@ -588,18 +563,6 @@ static int test_tensor_core_fp16() {
     for (size_t t = 0; t < sizeof(test_sizes)/sizeof(test_sizes[0]); t++) {
         size_t n = test_sizes[t];
     const size_t total_size = n * batch_size;
-    
-    /* Check if Tensor Cores available */
-    if (!fwht_has_gpu()) {
-        printf(" (GPU unavailable)");
-        return 1;
-    }
-    
-    unsigned int compute_cap = fwht_gpu_get_compute_capability();
-    if (compute_cap < 70) {
-        printf(" (No Tensor Cores, SM %d.%d)", compute_cap / 10, compute_cap % 10);
-        return 1;
-    }
     
     /* Allocate host memory */
     double* cpu_data = (double*)malloc(total_size * sizeof(double));
@@ -616,8 +579,8 @@ static int test_tensor_core_fp16() {
     /* Generate random test data (keep values small for fp16 range) */
     for (size_t i = 0; i < total_size; i++) {
         double val = (double)(rand() % 200 - 100) / 10.0;  /* Range: -10.0 to +10.0 */
-        cpu_data[i] = val;
         h_fp16_in[i] = float_to_fp16((float)val);
+        cpu_data[i] = fp16_to_float(h_fp16_in[i]);
     }
     
     /* CPU reference (f64) - process each batch element separately */
@@ -640,8 +603,8 @@ static int test_tensor_core_fp16() {
         free(cpu_data);
         free(h_fp16_in);
         free(h_fp16_out);
-        printf(" (GPU alloc failed)");
-        return 1;
+        printf(" (GPU alloc failed: %s)", cudaGetErrorString(err));
+        return TEST_RESULT_FAIL;
     }
     
     err = cudaMalloc(&d_fp16_out, total_size * sizeof(uint16_t));
@@ -650,30 +613,30 @@ static int test_tensor_core_fp16() {
         free(cpu_data);
         free(h_fp16_in);
         free(h_fp16_out);
-        printf(" (GPU alloc failed)");
-        return 1;
+        printf(" (GPU alloc failed: %s)", cudaGetErrorString(err));
+        return TEST_RESULT_FAIL;
     }
-    
-    /* Copy to GPU */
-    cudaMemcpy(d_fp16_in, h_fp16_in, total_size * sizeof(uint16_t), cudaMemcpyHostToDevice);
-    
-    /* GPU Tensor Core transform */
-    int result = fwht_batch_f16_cuda_device(d_fp16_in, d_fp16_out, (unsigned int)n, (unsigned int)batch_size);
-    
-    /* Copy result back */
-    cudaMemcpy(h_fp16_out, d_fp16_out, total_size * sizeof(uint16_t), cudaMemcpyDeviceToHost);
-    
-    cudaFree(d_fp16_in);
-    cudaFree(d_fp16_out);
-    
-    if (result != 0) {
+
+    err = cudaMemcpy(d_fp16_in, h_fp16_in, total_size * sizeof(uint16_t), cudaMemcpyHostToDevice);
+    int result = 0;
+    if (err == cudaSuccess) {
+        result = fwht_batch_f16_cuda_device(d_fp16_in, d_fp16_out,
+                                            (unsigned int)n, (unsigned int)batch_size);
+        if (result == 0)
+            err = cudaMemcpy(h_fp16_out, d_fp16_out, total_size * sizeof(uint16_t), cudaMemcpyDeviceToHost);
+    }
+    cudaError_t free_in = cudaFree(d_fp16_in);
+    cudaError_t free_out = cudaFree(d_fp16_out);
+    if (err == cudaSuccess) err = free_in;
+    if (err == cudaSuccess) err = free_out;
+    if (result != 0 || err != cudaSuccess) {
         free(cpu_data);
         free(h_fp16_in);
         free(h_fp16_out);
-        printf(" (Tensor Core transform failed: %d)", result);
-        return 0;
+        printf(" (FP16 transform failed: status=%d, CUDA=%s)", result, cudaGetErrorString(err));
+        return TEST_RESULT_FAIL;
     }
-    
+
     /* Compare results with tolerance for fp16 */
     double max_error = 0.0;
     int mismatches = 0;
@@ -688,7 +651,7 @@ static int test_tensor_core_fp16() {
         /* Use combined relative + absolute tolerance */
         double threshold = abs_tolerance + rel_tolerance * fabs(cpu_val);
         
-        if (error > threshold) {
+        if (!isfinite(gpu_val) || error > threshold) {
             mismatches++;
         }
         if (error > max_error) max_error = error;
@@ -711,7 +674,7 @@ static int test_tensor_core_fp16() {
 
 static int test_tensor_core_fp16() {
     printf(" (CUDA not available)");
-    return 1;
+    return TEST_RESULT_SKIP;
 }
 
 #endif  /* USE_CUDA */
@@ -719,7 +682,7 @@ static int test_tensor_core_fp16() {
 
 /* Benchmark timing.
  *
- * Every benchmark below reports the median of BENCH_SAMPLES timed runs on a
+ * Batch benchmarks report the median of BENCH_SAMPLES timed runs on a
  * monotonic wall clock, after BENCH_WARMUPS untimed runs. An earlier version
  * used clock(), which measures processor time and understates a GPU run that
  * blocks in the driver, and it took a single sample per cell.
@@ -784,28 +747,26 @@ static double bench_median(double* samples, int count) {
     return 0.5 * (samples[count / 2 - 1] + samples[count / 2]);
 }
 
+/* Cumulative transform time; restore input outside each timed region. */
 static double benchmark_backend(size_t n, fwht_backend_t backend, int iterations) {
     int32_t* data = (int32_t*)malloc(n * sizeof(int32_t));
-    if (!data) return -1.0;
-
-    /* Random data */
-    for (size_t i = 0; i < n; i++) {
-        data[i] = (int32_t)(rand() % 100 - 50);
+    int32_t* seed = (int32_t*)malloc(n * sizeof(int32_t));
+    if (!data || !seed) { free(data); free(seed); return -1.0; }
+    uint32_t state = 12345;
+    for (size_t i = 0; i < n; ++i) {
+        state = state * UINT32_C(1664525) + UINT32_C(1013904223);
+        seed[i] = (state >> 31) ? 1 : -1;
     }
-
-    double start = bench_now_seconds();
-
-    for (int iter = 0; iter < iterations; iter++) {
+    double elapsed = 0.0;
+    for (int iter = -BENCH_WARMUPS; iter < iterations; ++iter) {
+        memcpy(data, seed, n * sizeof(int32_t));
+        double start = bench_now_seconds();
         fwht_status_t status = fwht_i32_backend(data, n, backend);
-        if (status != FWHT_SUCCESS && backend == FWHT_BACKEND_GPU) {
-            free(data);
-            return -1.0; /* GPU not available */
-        }
+        double duration = bench_now_seconds() - start;
+        if (status != FWHT_SUCCESS) { elapsed = -1.0; break; }
+        if (iter >= 0) elapsed += duration;
     }
-
-    double elapsed = bench_now_seconds() - start;
-    free(data);
-
+    free(data); free(seed);
     return elapsed;
 }
 
@@ -1625,45 +1586,62 @@ static void benchmark_tensorcore_comparison() {
  * Main Test Runner
  * ============================================================================ */
 
-int main(void) {
+int main(int argc, char** argv) {
+    int run_benchmarks = 0;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--benchmark") == 0) {
+            run_benchmarks = 1;
+        } else if (strcmp(argv[i], "--help") == 0) {
+            printf("Usage: %s [--benchmark]\n", argv[0]);
+            printf("Run GPU correctness tests. Add --benchmark for performance tables.\n");
+            return 0;
+        } else {
+            fprintf(stderr, "Unknown option: %s\nUsage: %s [--benchmark]\n", argv[i], argv[0]);
+            return 2;
+        }
+    }
+
     printf("FWHT GPU Tests\n");
     printf("==============\n\n");
     
-    /* Check GPU availability */
-    if (fwht_has_gpu()) {
+    gpu_available = fwht_test_gpu_available();
+    if (gpu_available < 0) return 1;
+    if (gpu_available) {
         printf("GPU backend: AVAILABLE\n\n");
     } else {
-        printf("GPU backend: NOT AVAILABLE (tests will verify CPU fallback)\n\n");
+        printf("GPU backend: NOT AVAILABLE (GPU tests will be skipped)\n\n");
     }
     
     printf("Correctness Tests:\n");
-    RUN_TEST(test_gpu_vs_cpu_small);
-    RUN_TEST(test_gpu_vs_cpu_large);
-    RUN_TEST(test_gpu_stage_large_transform);
-    RUN_TEST(test_gpu_vs_cpu_f64);
+    RUN_GPU_TEST(test_gpu_vs_cpu_small);
+    RUN_GPU_TEST(test_gpu_vs_cpu_large);
+    RUN_GPU_TEST(test_gpu_stage_large_transform);
+    RUN_GPU_TEST(test_gpu_vs_cpu_f64);
     RUN_TEST(test_auto_backend);
-    RUN_TEST(test_gpu_batch_large_transform);
-    RUN_TEST(test_gpu_batch_intensive);
-    RUN_TEST(test_tensor_core_fp16);
-    RUN_TEST(test_gpu_callback_api_declarations);
+    RUN_GPU_TEST(test_gpu_batch_large_transform);
+    RUN_GPU_TEST(test_gpu_batch_intensive);
+    RUN_GPU_TEST(test_tensor_core_fp16);
     RUN_TEST(test_gpu_callback_null_context);
-    RUN_TEST(test_gpu_callback_configuration);
-    RUN_TEST(test_gpu_transform_with_null_callbacks);
-    RUN_TEST(test_gpu_boolean_packed_backend);
+    RUN_GPU_TEST(test_gpu_callback_configuration);
+    RUN_GPU_TEST(test_gpu_transform_with_null_callbacks);
+    RUN_GPU_TEST(test_gpu_boolean_packed_backend);
     
     printf("\n");
     printf("Test Summary:\n");
     printf("  Total:  %d\n", tests_run);
     printf("  Passed: %d\n", tests_passed);
-    printf("  Failed: %d\n", tests_run - tests_passed);
+    printf("  Skipped: %d\n", tests_skipped);
+    printf("  Failed: %d\n", tests_run - tests_passed - tests_skipped);
     
-    if (tests_passed == tests_run) {
-        printf("\n%s ALL TESTS PASSED!\n", TEST_PASS);
+    if (tests_passed + tests_skipped == tests_run) {
+        printf("\n%s NO TEST FAILURES\n", TEST_PASS);
         
-        /* Run intensive benchmarks if GPU is available */
-        if (fwht_has_gpu()) {
+        /* Performance measurements are opt-in; ordinary tests only check correctness. */
+        if (run_benchmarks && fwht_has_gpu()) {
             benchmark_comparison();
             benchmark_tensorcore_comparison();
+        } else if (run_benchmarks) {
+            printf("GPU benchmarks skipped: no CUDA device available.\n");
         }
         
         return 0;

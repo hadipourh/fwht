@@ -4,7 +4,7 @@
 #define USE_CUDA
 #endif
 
-#include "../../src/fwht_internal.h"
+#include "fwht_cuda.h"
 #include "beanie_exact.h"
 
 #include <cuda_runtime.h>
@@ -81,7 +81,7 @@ struct beanie_exact_gpu_context {
     bool codebook_inverse;
 };
 
-extern "C" void fwht_beanie_gpu_context_destroy(beanie_exact_gpu_context_t* ctx);
+extern "C" void fwhtc_beanie_gpu_context_destroy(beanie_exact_gpu_context_t* ctx);
 
 namespace {
 
@@ -2583,7 +2583,7 @@ static fwht_status_t beanie_gpu_ushape_cube_output_xor(
     if (!beanie_gpu_ushape_schedule_supported(schedule) || (cube_base & cube_mask) != 0u) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2693,7 +2693,7 @@ static fwht_status_t beanie_gpu_ushape_cube_divisibility(
             return FWHT_ERROR_INVALID_ARGUMENT;
         }
     }
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) return status;
     error = cudaGetDeviceProperties(&properties, gpu_device);
     if (error != cudaSuccess) return beanie_gpu_error(error, __FILE__, __LINE__);
@@ -2799,7 +2799,7 @@ cleanup:
 
 extern "C" {
 
-beanie_exact_gpu_context_t* fwht_beanie_gpu_context_create(size_t spectrum_length,
+beanie_exact_gpu_context_t* fwhtc_beanie_gpu_context_create(size_t spectrum_length,
                                                             size_t max_chunk_size,
                                                             size_t max_top_k,
                                                             int gpu_device) {
@@ -2815,7 +2815,7 @@ beanie_exact_gpu_context_t* fwht_beanie_gpu_context_create(size_t spectrum_lengt
         max_chunk_size * spectrum_length > SIZE_MAX / sizeof(int64_t)) {
         return NULL;
     }
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         fprintf(stderr, "BEANIE GPU context: unable to select CUDA device %d (%s).\n",
                 gpu_device, fwht_error_string(status));
@@ -2848,7 +2848,7 @@ beanie_exact_gpu_context_t* fwht_beanie_gpu_context_create(size_t spectrum_lengt
     error = cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking);
     if (error != cudaSuccess) {
         beanie_gpu_error(error, __FILE__, __LINE__);
-        fwht_beanie_gpu_context_destroy(ctx);
+        fwhtc_beanie_gpu_context_destroy(ctx);
         return NULL;
     }
     error = cudaMalloc(reinterpret_cast<void**>(&ctx->d_round_keys),
@@ -2891,13 +2891,13 @@ beanie_exact_gpu_context_t* fwht_beanie_gpu_context_create(size_t spectrum_lengt
     }
     if (error != cudaSuccess) {
         beanie_gpu_error(error, __FILE__, __LINE__);
-        fwht_beanie_gpu_context_destroy(ctx);
+        fwhtc_beanie_gpu_context_destroy(ctx);
         return NULL;
     }
     return ctx;
 }
 
-void fwht_beanie_gpu_context_destroy(beanie_exact_gpu_context_t* ctx) {
+void fwhtc_beanie_gpu_context_destroy(beanie_exact_gpu_context_t* ctx) {
     if (ctx == NULL) {
         return;
     }
@@ -2970,7 +2970,7 @@ void fwht_beanie_gpu_context_destroy(beanie_exact_gpu_context_t* ctx) {
     free(ctx);
 }
 
-fwht_status_t fwht_beanie_gpu_dl_output_spectrum_from_input_difference(
+fwht_status_t fwhtc_beanie_gpu_dl_output_spectrum_from_input_difference(
     const beanie_exact_key_t* schedule,
     uint32_t input_difference,
     int use_codebook,
@@ -2994,7 +2994,7 @@ fwht_status_t fwht_beanie_gpu_dl_output_spectrum_from_input_difference(
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
-    ctx = fwht_beanie_gpu_context_create(spectrum_length, 1u, 1u, gpu_device);
+    ctx = fwhtc_beanie_gpu_context_create(spectrum_length, 1u, 1u, gpu_device);
     if (ctx == NULL) {
         return FWHT_ERROR_OUT_OF_MEMORY;
     }
@@ -3089,7 +3089,7 @@ fwht_status_t fwht_beanie_gpu_dl_output_spectrum_from_input_difference(
 
 cleanup:
     free(raw_values);
-    fwht_beanie_gpu_context_destroy(ctx);
+    fwhtc_beanie_gpu_context_destroy(ctx);
     return status;
 }
 
@@ -3155,7 +3155,7 @@ static fwht_status_t beanie_gpu_dl_window_topk_impl(
         }
     }
 
-    ctx = fwht_beanie_gpu_context_create(static_cast<size_t>(kBeanieDomainSize),
+    ctx = fwhtc_beanie_gpu_context_create(static_cast<size_t>(kBeanieDomainSize),
                                          1u,
                                          top_k,
                                          gpu_device);
@@ -3355,11 +3355,11 @@ static fwht_status_t beanie_gpu_dl_window_topk_impl(
     }
 
 cleanup:
-    fwht_beanie_gpu_context_destroy(ctx);
+    fwhtc_beanie_gpu_context_destroy(ctx);
     return status;
 }
 
-fwht_status_t fwht_beanie_gpu_dl_window_topk(
+fwht_status_t fwhtc_beanie_gpu_dl_window_topk(
     const beanie_exact_key_t* schedules,
     size_t key_count,
     uint32_t input_difference,
@@ -3373,7 +3373,7 @@ fwht_status_t fwht_beanie_gpu_dl_window_topk(
                                           out_top_entries, gpu_device);
 }
 
-fwht_status_t fwht_beanie_gpu_ushape_dl_window_topk(
+fwht_status_t fwhtc_beanie_gpu_ushape_dl_window_topk(
     const beanie_exact_ushape_key_t* schedules,
     size_t key_count,
     uint32_t input_difference,
@@ -3386,7 +3386,7 @@ fwht_status_t fwht_beanie_gpu_ushape_dl_window_topk(
                                           out_top_entries, gpu_device);
 }
 
-fwht_status_t fwht_beanie_gpu_linear_sweep_chunk_topk(
+fwht_status_t fwhtc_beanie_gpu_linear_sweep_chunk_topk(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint8_t* master_keys,
@@ -3415,7 +3415,7 @@ fwht_status_t fwht_beanie_gpu_linear_sweep_chunk_topk(
                                   NULL);
 }
 
-fwht_status_t fwht_beanie_gpu_dl_sweep_chunk_topk(
+fwht_status_t fwhtc_beanie_gpu_dl_sweep_chunk_topk(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint8_t* master_keys,
@@ -3443,7 +3443,7 @@ fwht_status_t fwht_beanie_gpu_dl_sweep_chunk_topk(
                                   NULL);
 }
 
-fwht_status_t fwht_beanie_gpu_linear_discovery_chunk_stable(
+fwht_status_t fwhtc_beanie_gpu_linear_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint8_t* master_keys,
@@ -3472,7 +3472,7 @@ fwht_status_t fwht_beanie_gpu_linear_discovery_chunk_stable(
                                              NULL);
 }
 
-fwht_status_t fwht_beanie_gpu_dl_discovery_chunk_stable(
+fwht_status_t fwhtc_beanie_gpu_dl_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint8_t* master_keys,
@@ -3500,7 +3500,7 @@ fwht_status_t fwht_beanie_gpu_dl_discovery_chunk_stable(
                                              NULL);
 }
 
-fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
+fwht_status_t fwhtc_beanie_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
     beanie_exact_gpu_context_t* ctx,
     unsigned int total_rounds,
     unsigned int rounds_r1,
@@ -3525,7 +3525,7 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable_auxiliary(
         out_v2_entries, out_v2_counts);
 }
 
-fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable(
+fwht_status_t fwhtc_beanie_gpu_ushape_linear_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
     unsigned int total_rounds,
     unsigned int rounds_r1,
@@ -3544,7 +3544,7 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_discovery_chunk_stable(
         NULL, 0u, 0u, NULL, NULL);
 }
 
-fwht_status_t fwht_beanie_gpu_ushape_linear_sweep_chunk_topk(
+fwht_status_t fwhtc_beanie_gpu_ushape_linear_sweep_chunk_topk(
     beanie_exact_gpu_context_t* ctx,
     unsigned int total_rounds,
     unsigned int rounds_r1,
@@ -3562,7 +3562,7 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_sweep_chunk_topk(
         fixed_masks, mask_count, top_k, out_top_entries);
 }
 
-fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
+fwht_status_t fwhtc_beanie_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
     beanie_exact_gpu_context_t* ctx,
     unsigned int total_rounds,
     unsigned int rounds_r1,
@@ -3586,7 +3586,7 @@ fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable_auxiliary(
         out_v2_entries, out_v2_counts);
 }
 
-fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable(
+fwht_status_t fwhtc_beanie_gpu_ushape_dl_discovery_chunk_stable(
     beanie_exact_gpu_context_t* ctx,
     unsigned int total_rounds,
     unsigned int rounds_r1,
@@ -3604,7 +3604,7 @@ fwht_status_t fwht_beanie_gpu_ushape_dl_discovery_chunk_stable(
         NULL, 0u, 0u, NULL, NULL);
 }
 
-fwht_status_t fwht_beanie_gpu_ushape_cube_divisibility(
+fwht_status_t fwhtc_beanie_gpu_ushape_cube_divisibility(
     const beanie_exact_ushape_key_t* schedules,
     size_t key_count,
     uint32_t cube_base,
@@ -3623,7 +3623,7 @@ fwht_status_t fwht_beanie_gpu_ushape_cube_divisibility(
         zero_count_survivor_words, out_output_xors, gpu_device);
 }
 
-fwht_status_t fwht_beanie_gpu_ushape_cube_output_xor(
+fwht_status_t fwhtc_beanie_gpu_ushape_cube_output_xor(
     const beanie_exact_ushape_key_t* schedule,
     uint32_t cube_base,
     uint32_t cube_mask,
@@ -3633,7 +3633,7 @@ fwht_status_t fwht_beanie_gpu_ushape_cube_output_xor(
         schedule, cube_base, cube_mask, out_output_xor, gpu_device);
 }
 
-fwht_status_t fwht_beanie_gpu_auxiliary_chunk(
+fwht_status_t fwhtc_beanie_gpu_auxiliary_chunk(
     beanie_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint8_t* master_keys,
@@ -3673,7 +3673,7 @@ fwht_status_t fwht_beanie_gpu_auxiliary_chunk(
     }
 }
 
-fwht_status_t fwht_beanie_gpu_dl_pinned_coefficients(beanie_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_beanie_gpu_dl_pinned_coefficients(beanie_exact_gpu_context_t* ctx,
                                                       unsigned int rounds,
                                                       const uint8_t* master_keys,
                                                       size_t key_count,
@@ -3709,7 +3709,7 @@ fwht_status_t fwht_beanie_gpu_dl_pinned_coefficients(beanie_exact_gpu_context_t*
         return FWHT_SUCCESS;
     }
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -3814,7 +3814,7 @@ cleanup:
     return status;
 }
 
-fwht_status_t fwht_beanie_gpu_ushape_linear_pinned_correlations(
+fwht_status_t fwhtc_beanie_gpu_ushape_linear_pinned_correlations(
     beanie_exact_gpu_context_t* ctx,
     unsigned int total_rounds,
     unsigned int rounds_r1,
@@ -3844,7 +3844,7 @@ fwht_status_t fwht_beanie_gpu_ushape_linear_pinned_correlations(
         rounds_r2 == 0u || rounds_r2 > total_rounds) {
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) return status;
     error = cudaGetDeviceProperties(&properties, gpu_device);
     if (error != cudaSuccess) return beanie_gpu_error(error, __FILE__, __LINE__);
@@ -3932,7 +3932,7 @@ cleanup:
     return status;
 }
 
-fwht_status_t fwht_beanie_gpu_ushape_dl_pinned_coefficients(
+fwht_status_t fwhtc_beanie_gpu_ushape_dl_pinned_coefficients(
     beanie_exact_gpu_context_t* ctx,
     unsigned int total_rounds,
     unsigned int rounds_r1,
@@ -3967,7 +3967,7 @@ fwht_status_t fwht_beanie_gpu_ushape_dl_pinned_coefficients(
         if (out_rms != NULL) *out_rms = 1.0;
         return FWHT_SUCCESS;
     }
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) return status;
     error = cudaGetDeviceProperties(&properties, gpu_device);
     if (error != cudaSuccess) return beanie_gpu_error(error, __FILE__, __LINE__);

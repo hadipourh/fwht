@@ -65,7 +65,7 @@ int main(void) {
                             lower_tail_args,
                             KATAN32_SWEEP_LINEAR,
                             &options) != 0 ||
-        options.discovery_mode != SPECK32_SWEEP_DISCOVERY_LOWER_TAIL ||
+        options.discovery_mode != SWEEP_DISCOVERY_LOWER_TAIL ||
         fabs(options.tail_fraction - 0.5) > 1e-12) {
         fputs("lower-tail discovery mode parsing mismatch\n", stderr);
         fclose(output);

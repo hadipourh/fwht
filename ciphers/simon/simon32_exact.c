@@ -853,27 +853,27 @@ void simon32_exact_finish_rms(double* out_rms,
 }
 
  #ifdef USE_CUDA
-extern fwht_status_t fwht_simon32_gpu_build_forward_codebook(const simon32_exact_key_t* schedule,
+extern fwht_status_t fwhtc_simon32_gpu_build_forward_codebook(const simon32_exact_key_t* schedule,
                                                               uint32_t* codebook,
                                                               size_t codebook_length,
                                                               int gpu_device);
-extern fwht_status_t fwht_simon32_gpu_build_inverse_codebook(const simon32_exact_key_t* schedule,
+extern fwht_status_t fwhtc_simon32_gpu_build_inverse_codebook(const simon32_exact_key_t* schedule,
                                                               uint32_t* codebook,
                                                               size_t codebook_length,
                                                               int gpu_device);
-extern fwht_status_t fwht_simon32_gpu_cube_output_xor(const simon32_exact_key_t* schedule,
+extern fwht_status_t fwhtc_simon32_gpu_cube_output_xor(const simon32_exact_key_t* schedule,
                                                        uint32_t cube_base,
                                                        uint32_t cube_mask,
                                                        uint32_t* out_output_xor,
                                                        int gpu_device);
-extern fwht_status_t fwht_simon32_gpu_dl_output_spectrum_from_input_difference(
+extern fwht_status_t fwhtc_simon32_gpu_dl_output_spectrum_from_input_difference(
     const simon32_exact_key_t* schedule,
     uint32_t input_difference,
     int use_codebook,
     double* spectrum,
     size_t spectrum_length,
     int gpu_device);
-extern fwht_status_t fwht_simon32_gpu_dl_window_topk(
+extern fwht_status_t fwhtc_simon32_gpu_dl_window_topk(
     const simon32_exact_key_t* schedules,
     size_t key_count,
     uint32_t input_difference,
@@ -882,7 +882,7 @@ extern fwht_status_t fwht_simon32_gpu_dl_window_topk(
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries,
     int gpu_device);
-extern fwht_status_t fwht_simon32_gpu_cube_divisibility(
+extern fwht_status_t fwhtc_simon32_gpu_cube_divisibility(
     const simon32_exact_key_t* schedules,
     size_t key_count,
     uint32_t cube_base,
@@ -902,7 +902,7 @@ fwht_status_t simon32_exact_gpu_build_forward_codebook(const simon32_exact_key_t
                                                         size_t codebook_length,
                                                         int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_simon32_gpu_build_forward_codebook(schedule, codebook, codebook_length, gpu_device);
+    return fwhtc_simon32_gpu_build_forward_codebook(schedule, codebook, codebook_length, gpu_device);
 #else
     (void)schedule;
     (void)codebook;
@@ -917,7 +917,7 @@ fwht_status_t simon32_exact_gpu_build_inverse_codebook(const simon32_exact_key_t
                                                         size_t codebook_length,
                                                         int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_simon32_gpu_build_inverse_codebook(schedule, codebook, codebook_length, gpu_device);
+    return fwhtc_simon32_gpu_build_inverse_codebook(schedule, codebook, codebook_length, gpu_device);
 #else
     (void)schedule;
     (void)codebook;
@@ -933,7 +933,7 @@ fwht_status_t simon32_exact_gpu_cube_output_xor(const simon32_exact_key_t* sched
                                                 uint32_t* out_output_xor,
                                                 int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_simon32_gpu_cube_output_xor(schedule,
+    return fwhtc_simon32_gpu_cube_output_xor(schedule,
                                              cube_base,
                                              cube_mask,
                                              out_output_xor,
@@ -962,7 +962,7 @@ fwht_status_t simon32_exact_gpu_cube_divisibility(
     uint32_t* out_output_xors,
     int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_simon32_gpu_cube_divisibility(schedules,
+    return fwhtc_simon32_gpu_cube_divisibility(schedules,
                                               key_count,
                                               cube_base,
                                               cube_mask,
@@ -999,7 +999,7 @@ fwht_status_t simon32_exact_gpu_dl_output_spectrum_from_input_difference(
     size_t spectrum_length,
     int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_simon32_gpu_dl_output_spectrum_from_input_difference(schedule,
+    return fwhtc_simon32_gpu_dl_output_spectrum_from_input_difference(schedule,
                                                                       input_difference,
                                                                       use_codebook,
                                                                       spectrum,
@@ -1026,7 +1026,7 @@ fwht_status_t simon32_exact_gpu_dl_window_topk(
     simon32_exact_top_entry_t* out_top_entries,
     int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_simon32_gpu_dl_window_topk(schedules,
+    return fwhtc_simon32_gpu_dl_window_topk(schedules,
                                            key_count,
                                            input_difference,
                                            use_codebook,
@@ -1048,12 +1048,12 @@ fwht_status_t simon32_exact_gpu_dl_window_topk(
 }
 
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-extern simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_length,
+extern simon32_exact_gpu_context_t* fwhtc_simon32_gpu_context_create(size_t spectrum_length,
                                                                      size_t max_chunk_size,
                                                                      size_t max_top_k,
                                                                      int gpu_device);
-extern void fwht_simon32_gpu_context_destroy(simon32_exact_gpu_context_t* ctx);
-extern fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_topk(simon32_exact_gpu_context_t* ctx,
+extern void fwhtc_simon32_gpu_context_destroy(simon32_exact_gpu_context_t* ctx);
+extern fwht_status_t fwhtc_simon32_gpu_linear_sweep_chunk_topk(simon32_exact_gpu_context_t* ctx,
                                                                unsigned int rounds,
                                                                const uint64_t* master_keys,
                                                                size_t key_count,
@@ -1063,7 +1063,7 @@ extern fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_topk(simon32_exact_gpu_
                                                                int use_codebook,
                                                                size_t top_k,
                                                                simon32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_context_t* ctx,
+extern fwht_status_t fwhtc_simon32_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_context_t* ctx,
                                                            unsigned int rounds,
                                                            const uint64_t* master_keys,
                                                            size_t key_count,
@@ -1072,7 +1072,7 @@ extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_cont
                                                            int use_codebook,
                                                            size_t top_k,
                                                            simon32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_simon32_gpu_boomerang_linear_sweep_chunk_topk(
+extern fwht_status_t fwhtc_simon32_gpu_boomerang_linear_sweep_chunk_topk(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1084,7 +1084,7 @@ extern fwht_status_t fwht_simon32_gpu_boomerang_linear_sweep_chunk_topk(
     simon32_exact_discovery_mode_t discovery_mode,
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux(
+extern fwht_status_t fwhtc_simon32_gpu_linear_sweep_chunk_aux(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1100,7 +1100,7 @@ extern fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux(
     size_t zero_words_per_selector,
     size_t v2_top_k,
     simon32_exact_v2_entry_t* out_v2_entries);
-extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux(
+extern fwht_status_t fwhtc_simon32_gpu_dl_sweep_chunk_aux(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1115,7 +1115,7 @@ extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux(
     size_t zero_words_per_selector,
     size_t v2_top_k,
     simon32_exact_v2_entry_t* out_v2_entries);
-extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_ddt(
+extern fwht_status_t fwhtc_simon32_gpu_dl_sweep_chunk_aux_ddt(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1138,9 +1138,9 @@ extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_ddt(
     simon32_exact_zero_entry_t* out_ddt_zero_entries,
     uint64_t* out_ddt_zero_counts,
     simon32_exact_gpu_dl_histogram_mode_t histogram_mode);
-extern size_t fwht_simon32_gpu_auxiliary_temporary_bytes(size_t selector_count,
+extern size_t fwhtc_simon32_gpu_auxiliary_temporary_bytes(size_t selector_count,
                                                           size_t v2_top_k);
-extern fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_stable(
+extern fwht_status_t fwhtc_simon32_gpu_linear_discovery_chunk_stable(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1151,7 +1151,7 @@ extern fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_stable(
     int use_codebook,
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_stable(
+extern fwht_status_t fwhtc_simon32_gpu_dl_discovery_chunk_stable(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1161,7 +1161,7 @@ extern fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_stable(
     int use_codebook,
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_lower_tail(
+extern fwht_status_t fwhtc_simon32_gpu_linear_discovery_chunk_lower_tail(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1173,7 +1173,7 @@ extern fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_lower_tail(
     size_t tail_key_count,
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_lower_tail(
+extern fwht_status_t fwhtc_simon32_gpu_dl_discovery_chunk_lower_tail(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1184,7 +1184,7 @@ extern fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_lower_tail(
     size_t tail_key_count,
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux_lower_tail(
+extern fwht_status_t fwhtc_simon32_gpu_linear_sweep_chunk_aux_lower_tail(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1200,7 +1200,7 @@ extern fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux_lower_tail(
     size_t zero_words_per_selector,
     size_t v2_top_k,
     simon32_exact_v2_entry_t* out_v2_entries);
-extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
+extern fwht_status_t fwhtc_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1215,7 +1215,7 @@ extern fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
     size_t zero_words_per_selector,
     size_t v2_top_k,
     simon32_exact_v2_entry_t* out_v2_entries);
-extern fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_t* ctx,
+extern fwht_status_t fwhtc_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_t* ctx,
                                                               unsigned int rounds,
                                                               const uint64_t* master_keys,
                                                               size_t key_count,
@@ -1224,7 +1224,7 @@ extern fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_c
                                                               double* out_values,
                                                               double* out_rms,
                                                               int gpu_device);
-extern fwht_status_t fwht_simon32_gpu_linear_pinned_correlations(
+extern fwht_status_t fwhtc_simon32_gpu_linear_pinned_correlations(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -1241,7 +1241,7 @@ simon32_exact_gpu_context_t* simon32_exact_gpu_context_create(size_t spectrum_le
                                                               size_t max_top_k,
                                                               int gpu_device) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_context_create(spectrum_length,
+    return fwhtc_simon32_gpu_context_create(spectrum_length,
                                            max_chunk_size,
                                            max_top_k,
                                            gpu_device);
@@ -1256,7 +1256,7 @@ simon32_exact_gpu_context_t* simon32_exact_gpu_context_create(size_t spectrum_le
 
 void simon32_exact_gpu_context_destroy(simon32_exact_gpu_context_t* ctx) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    fwht_simon32_gpu_context_destroy(ctx);
+    fwhtc_simon32_gpu_context_destroy(ctx);
 #else
     (void)ctx;
 #endif
@@ -1273,7 +1273,7 @@ fwht_status_t simon32_exact_gpu_linear_sweep_chunk_topk(simon32_exact_gpu_contex
                                                          size_t top_k,
                                                          simon32_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_linear_sweep_chunk_topk(ctx,
+    return fwhtc_simon32_gpu_linear_sweep_chunk_topk(ctx,
                                                      rounds,
                                                      master_keys,
                                                      key_count,
@@ -1308,7 +1308,7 @@ fwht_status_t simon32_exact_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_context_t*
                                                      size_t top_k,
                                                      simon32_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_dl_sweep_chunk_topk(ctx,
+    return fwhtc_simon32_gpu_dl_sweep_chunk_topk(ctx,
                                                  rounds,
                                                  master_keys,
                                                  key_count,
@@ -1344,7 +1344,7 @@ fwht_status_t simon32_exact_gpu_boomerang_linear_sweep_chunk_topk(
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_boomerang_linear_sweep_chunk_topk(
+    return fwhtc_simon32_gpu_boomerang_linear_sweep_chunk_topk(
         ctx, rounds, master_keys, key_count, input_differences, output_differences,
         pair_count, use_codebook, discovery_mode, top_k, out_top_entries);
 #else
@@ -1380,7 +1380,7 @@ fwht_status_t simon32_exact_gpu_linear_sweep_chunk_aux(
     size_t v2_top_k,
     simon32_exact_v2_entry_t* out_v2_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_linear_sweep_chunk_aux(
+    return fwhtc_simon32_gpu_linear_sweep_chunk_aux(
         ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
         use_codebook, discovery_mode, top_k, out_top_entries, out_zero_survivors,
         zero_words_per_selector, v2_top_k, out_v2_entries);
@@ -1409,7 +1409,7 @@ fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux(
     size_t v2_top_k,
     simon32_exact_v2_entry_t* out_v2_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_dl_sweep_chunk_aux(
+    return fwhtc_simon32_gpu_dl_sweep_chunk_aux(
         ctx, rounds, master_keys, key_count, input_differences, difference_count,
         use_codebook, discovery_mode, top_k, out_top_entries, out_zero_survivors,
         zero_words_per_selector, v2_top_k, out_v2_entries);
@@ -1447,7 +1447,7 @@ fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux_ddt(
     uint64_t* out_ddt_zero_counts,
     simon32_exact_gpu_dl_histogram_mode_t histogram_mode) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_dl_sweep_chunk_aux_ddt(
+    return fwhtc_simon32_gpu_dl_sweep_chunk_aux_ddt(
         ctx, rounds, master_keys, key_count, input_differences, difference_count,
         use_codebook, discovery_mode, tail_key_count, top_k, out_top_entries,
         out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries,
@@ -1467,7 +1467,7 @@ fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux_ddt(
 
 size_t simon32_exact_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_auxiliary_temporary_bytes(selector_count, v2_top_k);
+    return fwhtc_simon32_gpu_auxiliary_temporary_bytes(selector_count, v2_top_k);
 #else
     (void)selector_count;
     (void)v2_top_k;
@@ -1487,7 +1487,7 @@ fwht_status_t simon32_exact_gpu_linear_discovery_chunk_stable(
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_linear_discovery_chunk_stable(
+    return fwhtc_simon32_gpu_linear_discovery_chunk_stable(
         ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
         use_codebook, top_k, out_top_entries);
 #else
@@ -1509,7 +1509,7 @@ fwht_status_t simon32_exact_gpu_dl_discovery_chunk_stable(
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_dl_discovery_chunk_stable(
+    return fwhtc_simon32_gpu_dl_discovery_chunk_stable(
         ctx, rounds, master_keys, key_count, input_differences, difference_count,
         use_codebook, top_k, out_top_entries);
 #else
@@ -1533,7 +1533,7 @@ fwht_status_t simon32_exact_gpu_linear_discovery_chunk_lower_tail(
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_linear_discovery_chunk_lower_tail(
+    return fwhtc_simon32_gpu_linear_discovery_chunk_lower_tail(
         ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
         use_codebook, tail_key_count, top_k, out_top_entries);
 #else
@@ -1556,7 +1556,7 @@ fwht_status_t simon32_exact_gpu_dl_discovery_chunk_lower_tail(
     size_t top_k,
     simon32_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_dl_discovery_chunk_lower_tail(
+    return fwhtc_simon32_gpu_dl_discovery_chunk_lower_tail(
         ctx, rounds, master_keys, key_count, input_differences, difference_count,
         use_codebook, tail_key_count, top_k, out_top_entries);
 #else
@@ -1584,7 +1584,7 @@ fwht_status_t simon32_exact_gpu_linear_sweep_chunk_aux_lower_tail(
     size_t v2_top_k,
     simon32_exact_v2_entry_t* out_v2_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_linear_sweep_chunk_aux_lower_tail(
+    return fwhtc_simon32_gpu_linear_sweep_chunk_aux_lower_tail(
         ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
         use_codebook, tail_key_count, top_k, out_top_entries, out_zero_survivors,
         zero_words_per_selector, v2_top_k, out_v2_entries);
@@ -1613,7 +1613,7 @@ fwht_status_t simon32_exact_gpu_dl_sweep_chunk_aux_lower_tail(
     size_t v2_top_k,
     simon32_exact_v2_entry_t* out_v2_entries) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
+    return fwhtc_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
         ctx, rounds, master_keys, key_count, input_differences, difference_count,
         use_codebook, tail_key_count, top_k, out_top_entries, out_zero_survivors,
         zero_words_per_selector, v2_top_k, out_v2_entries);
@@ -1637,7 +1637,7 @@ fwht_status_t simon32_exact_gpu_dl_pinned_coefficients(simon32_exact_gpu_context
                                                         double* out_rms,
                                                         int gpu_device) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_dl_pinned_coefficients(ctx,
+    return fwhtc_simon32_gpu_dl_pinned_coefficients(ctx,
                                                     rounds,
                                                     master_keys,
                                                     key_count,
@@ -1671,7 +1671,7 @@ fwht_status_t simon32_exact_gpu_linear_pinned_correlations(
     double* out_rms,
     int gpu_device) {
 #if defined(USE_CUDA) && defined(FWHT_SIMON32_GPU_IMPLEMENTATION)
-    return fwht_simon32_gpu_linear_pinned_correlations(
+    return fwhtc_simon32_gpu_linear_pinned_correlations(
         ctx, rounds, master_keys, key_count, input_mask, output_mask,
         out_values, out_rms, gpu_device);
 #else

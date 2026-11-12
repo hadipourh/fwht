@@ -28,7 +28,8 @@ Prerequisites are a C99 compiler and `make`; OpenMP and CUDA are optional. CUDA 
 
 ```bash
 make                    # Build static and shared libraries
-make test               # Run CPU tests; run GPU tests when CUDA is enabled
+make test               # Run correctness tests; includes GPU tests in CUDA builds
+make test-cuda-contracts # Additional CUDA ownership, cache and callback tests
 make cli                # Build build/fwht_cli
 make examples           # Build the examples
 make NO_CUDA=1          # Force a CPU-only build
@@ -41,7 +42,39 @@ sudo make install
 make PREFIX=/opt/libfwht install
 ```
 
-The build writes libraries to `lib/` and executables to `build/`.
+The build writes libraries to `lib/` and executables to `build/`. Linux produces
+`libfwht.so`; macOS produces `libfwht.dylib` with a `.so` compatibility link.
+Make and Python share their source list, language standards and CUDA target
+policy in `build_config.mk`. Override CUDA targets with `CUDA_ARCH_LIST="80 90"`.
+
+Builds use the compiler's baseline instruction set by default. Use `make NO_SIMD=0`
+to enable instructions specific to the build machine, and `NO_OPENMP=1` to disable
+OpenMP. Header dependencies and compiler configuration changes trigger rebuilds.
+`libfwht` contains the transform library; CUDA cipher implementations are built
+separately by `make cipher-lib` or when a cipher tool needs them.
+
+Include `<fwht_cuda.h>` for the optional CUDA APIs. Consumers do not need to
+define `USE_CUDA`; including `<fwht.h>` alone requires no CUDA headers.
+Include `<fwht_analysis.h>` for S-box analysis and mask-correlation helpers.
+These declarations remain available through `<fwht.h>` for compatibility;
+`FWHT_NO_LEGACY_ANALYSIS` opts into the smaller core header.
+`fwht_has_cuda_support()` reports compiled support, while `fwht_has_gpu()` checks
+runtime device availability. Automatic dispatch uses the latter.
+
+Custom GPU load/store callbacks require `make callback-lib` and a final
+`nvcc -rdc=true` link against `lib/libfwht_callbacks.a`. The ordinary library
+rejects non-NULL callbacks because CUDA cannot call device function pointers
+across independently linked modules. Run `make example-gpu-callbacks` for the
+consumer example and `make test-cuda-contracts` to test both build variants.
+
+GPU test summaries distinguish passes, skips and failures. On a GPU node, run
+`make test test-cuda-contracts TEST_REQUIRE_GPU=1` to fail if the device is missing.
+The tests and builds need no internet access once the compiler and CUDA toolkit
+are installed. `TEST_VERBOSE=0` is the default; users do not need to specify it.
+
+The library is quiet by default. Set `FWHT_LOG_DISPATCH=1` for diagnostics.
+Backend thresholds are configured explicitly with `fwht_set_backend_thresholds()`;
+the library does not load configuration files from the working directory.
 
 ## C Usage
 
@@ -65,7 +98,7 @@ int main(void) {
 }
 ```
 
-Link an application with `-Iinclude -Llib -lfwht -lm`.
+Link an application with `-Iinclude -Llib -lfwht -lm -pthread`.
 
 ### Main APIs
 
@@ -76,7 +109,7 @@ Link an application with `-Iinclude -Llib -lfwht -lm`.
 | Double-precision transform | `fwht_f64` |
 | Pin a backend | `fwht_i32_backend`, `fwht_f64_backend` |
 | Many same-sized transforms | `fwht_i32_batch`, `fwht_f64_batch` |
-| Contiguous batches | `fwht_batch_i32_contiguous`, `fwht_batch_f64_contiguous` |
+| Context / contiguous batches | `fwht_context_batch_i32`, `fwht_context_batch_i32_contiguous` (also `f64`) |
 | Bit-packed Boolean input | `fwht_boolean_packed` |
 | Boolean conversion and correlations | `fwht_from_bool`, `fwht_correlations` |
 
@@ -84,7 +117,7 @@ For Boolean inputs, `int32_t` is exact while $n \max_i |x_i| < 2^{31}$. Use `fwh
 
 ### CUDA
 
-CUDA builds expose the same transform families for host buffers and device-resident buffers. Use `fwht_batch_i32_cuda_device` and its `f64`, `f32`, and `f16` counterparts when data already resides on the GPU. Persistent contexts (`fwht_gpu_context_*` and `fwht_gpu_boolean_context_*`) avoid repeated allocation and transfer overhead for repeated workloads.
+CUDA builds expose the same transform families for host buffers and device-resident buffers. Use `fwht_batch_i32_cuda_device`, its `f64` and `f32` counterparts, and `fwht_f16_cuda_device` when data already resides on the GPU. Persistent contexts (`fwht_gpu_context_*` and `fwht_gpu_boolean_context_*`) avoid repeated allocation and transfer overhead for repeated workloads.
 
 The packed Boolean GPU path accepts packed input for $n \le 65536$ and expands it to $\pm1$ on the device. FP16 is a throughput-oriented GPU mode, not an exact cryptanalytic representation; use `int32_t` or `double` when exactness matters.
 
@@ -136,11 +169,23 @@ make examples
 ./examples/example_batch
 ```
 
-`make test` verifies CPU behavior and adds GPU tests when CUDA is enabled. The public examples cover basic transforms, packed Boolean inputs, batch APIs, and multi-precision CUDA execution.
+`make test` verifies CPU behavior and adds GPU tests when CUDA is enabled. It
+prints test results and pass/fail summaries without running performance
+benchmarks. For CUDA builds, `make test-cuda-contracts` additionally checks
+ownership, caches and custom callbacks. Test commands explicitly disable kernel
+tracing, even if `FWHT_LOG_DISPATCH` is enabled in the shell. Use
+`make TEST_VERBOSE=1 test-cuda-contracts` to enable tracing when debugging.
+Normal compilation commands, compiler diagnostics and test failures remain visible.
+The public examples cover basic transforms, packed Boolean inputs, batch APIs,
+and multi-precision CUDA execution.
 
 ## Benchmarks
 
 Build the generic benchmark with `make bench` and run `./build/fwht_bench --help` to select the backend, sizes, repeats, and GPU profiling options. The detailed commands, environments, and recorded results live in [bench/benchmarks.md](bench/benchmarks.md).
+
+Run `make bench-gpu` for the GPU precision and batch-size timing tables. This
+explicitly enables the longer benchmark phase after GPU correctness checks;
+the equivalent executable command is `./build/test_gpu --benchmark`.
 
 Interpret GPU measurements by scope: end-to-end timings include transfers, while device-resident timings report kernel work after data is already on the GPU. They answer different deployment questions.
 

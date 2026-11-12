@@ -24,12 +24,15 @@
 #ifndef USE_CUDA
 #define USE_CUDA
 #endif
-#include "../include/fwht.h"
+#include "fwht_internal.h"
+#include "fwht_platform.h"
+#include "fwht_cuda_state.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <stdio.h>
 #include <algorithm>
 #include <limits>
+#include <climits>
 #include <cstdlib>
 #include <stdlib.h>
 #include <string.h>
@@ -41,6 +44,7 @@
 struct fwht_cuda_device_state {
     cudaDeviceProp props;
     bool initialized;
+    int device;
     int smem_banks;          /* Shared memory bank count (16 or 32) */
     int compute_capability;  /* SM version: 75=Turing, 80=Ampere, 89=Ada, 90=Hopper */
 };
@@ -53,7 +57,12 @@ static unsigned int fwht_cuda_max_threads_per_block(void);
 /* Maximum grid.y size that is widely supported */
 #define CUDA_BATCH_LIMIT 65535u
 
-static fwht_cuda_device_state g_cuda_device_state = {{}, false, 0, 0};
+static thread_local fwht_cuda_device_state g_cuda_device_state = {{}, false, -1, 0, 0};
+
+static fwht_mutex_t g_boolean_mutex = FWHT_MUTEX_INITIALIZER;
+static fwht_mutex_t g_mask_mutex = FWHT_MUTEX_INITIALIZER;
+static int g_mask_device = -1;
+static bool g_mask_exit_registered = false;
 
 /* ============================================================================
  * HELPER FUNCTIONS
@@ -69,11 +78,11 @@ static inline bool is_power_of_2(size_t n) {
  * ============================================================================ */
 
 /* Global configuration: stage kernel block size (0 => auto) */
-static unsigned int g_fwht_block_override = 0;
-static bool g_fwht_profiling_enabled = false;
-static fwht_gpu_metrics_t g_fwht_last_metrics = {0.0, 0.0, 0.0, 0u, 0u, 0u, 0, false};
-static bool g_fwht_tensorcore_fallback_logged = false;
-static bool g_fwht_fp16_warning_shown = false;
+static thread_local unsigned int g_fwht_block_override = 0;
+static thread_local bool g_fwht_profiling_enabled = false;
+static thread_local fwht_gpu_metrics_t g_fwht_last_metrics = {0.0, 0.0, 0.0, 0u, 0u, 0u, 0, false};
+static thread_local bool g_fwht_tensorcore_fallback_logged = false;
+static thread_local bool g_fwht_fp16_warning_shown = false;
 
 static inline bool fwht_tensorcore_arch_supported(int compute_cap) {
     return compute_cap >= 80 && compute_cap < 100; /* Ampere & Ada */
@@ -86,10 +95,10 @@ static inline bool fwht_tensorcore_size_supported(unsigned int n) {
 static void fwht_tensorcore_log_unavailable(const char* reason,
                                             int compute_cap,
                                             unsigned int n) {
-    if (g_fwht_tensorcore_fallback_logged) {
+    if (!fwht_logging_enabled() || g_fwht_tensorcore_fallback_logged) {
         return;
     }
-    fprintf(stderr,
+    if (fwht_logging_enabled()) fprintf(stderr,
             "[libfwht] Tensor Core path unavailable (%s, SM %d, n=%u); using fp16 fallback.\n",
             reason,
             compute_cap,
@@ -98,51 +107,29 @@ static void fwht_tensorcore_log_unavailable(const char* reason,
 }
 
 static void fwht_fp16_precision_warning(void) {
-    if (g_fwht_fp16_warning_shown) {
-        return;
-    }
-    fprintf(stderr,
-            "\n"
-            "╔═══════════════════════════════════════════════════════════════════════════╗\n"
-            "║ FP16 Tensor Core Precision Warning                                        ║\n"
-            "╠═══════════════════════════════════════════════════════════════════════════╣\n"
-            "║ • FP16 provides 25-36× speedup but sacrifices integer exactness           ║\n"
-            "║ • Expected behavior: ~12%% of results differ by ±1 to ±4 from exact        ║\n"
-            "║ • Maximum error: ±4 integers (typically ±1)                               ║\n"
-            "║ • Relative error: < 0.1%% for values in typical range                      ║\n"
-            "║                                                                           ║\n"
-            "║ Use cases:                                                                ║\n"
-            "║   ✓ Machine learning (inference/training)                                 ║\n"
-            "║   ✓ Signal processing (approximate transforms)                            ║\n"
-            "║   ✗ Cryptanalysis (use fp32 or fp64 for bit-exact results)                ║\n"
-            "║                                                                           ║\n"
-            "║ To suppress: set FWHT_SILENCE_FP16_WARNING=1 environment variable         ║\n"
-            "╚═══════════════════════════════════════════════════════════════════════════╝\n"
-            "\n");
+    if (!fwht_logging_enabled() || g_fwht_fp16_warning_shown) return;
+    if (fwht_logging_enabled()) fprintf(stderr, "[libfwht] FP16 transforms are approximate and may overflow.\n");
     g_fwht_fp16_warning_shown = true;
 }
 /* Opt-in toggle for 32 < N ≤ 512 warp multi-shuffle path (default: ENABLED for better perf) */
-static bool g_fwht_multi_shuffle_enabled = true;
+static thread_local bool g_fwht_multi_shuffle_enabled = true;
 /* Opt-in toggle for chunked large-kernel path (default: DISABLED until tuned) */
-static bool g_fwht_chunked_enabled = false;
+static thread_local bool g_fwht_chunked_enabled = false;
 /* Set FWHT_LEGACY_TILE=1 to force the older all-shared-memory tile kernel,
  * for A/B comparison against the register-tile path. */
-static bool g_fwht_legacy_tile = false;
+static thread_local bool g_fwht_legacy_tile = false;
 /* Optional fixed threads-per-block for chunked path (0 => auto heuristics) */
-static unsigned int g_fwHT_chunked_threads = 0;
+static thread_local unsigned int g_fwHT_chunked_threads = 0;
 /* Optional logging of dispatch decisions */
-static bool g_fwht_dispatch_logging = false;
+static thread_local bool g_fwht_dispatch_logging = false;
+static thread_local bool g_fwht_env_initialized = false;
 
 static fwht_status_t fwht_cuda_report(cudaError_t err, const char* file, int line) {
-    fprintf(stderr, "CUDA error at %s:%d: %s\n", file, line, cudaGetErrorString(err));
+    if (fwht_logging_enabled()) fprintf(stderr, "CUDA error at %s:%d: %s\n", file, line, cudaGetErrorString(err));
     return FWHT_ERROR_CUDA;
 }
 
 static fwht_status_t fwht_cuda_ensure_device_state(void) {
-    if (g_cuda_device_state.initialized) {
-        return FWHT_SUCCESS;
-    }
-
     int device = 0;
     cudaError_t err = cudaGetDevice(&device);
     if (err == cudaErrorNoDevice) {
@@ -152,6 +139,9 @@ static fwht_status_t fwht_cuda_ensure_device_state(void) {
         return fwht_cuda_report(err, __FILE__, __LINE__);
     }
 
+    if (g_cuda_device_state.initialized && g_cuda_device_state.device == device)
+        return FWHT_SUCCESS;
+
     cudaDeviceProp props;
     err = cudaGetDeviceProperties(&props, device);
     if (err != cudaSuccess) {
@@ -159,6 +149,7 @@ static fwht_status_t fwht_cuda_ensure_device_state(void) {
     }
 
     g_cuda_device_state.props = props;
+    g_cuda_device_state.device = device;
     
     /* Compute capability: major*10 + minor */
     g_cuda_device_state.compute_capability = props.major * 10 + props.minor;
@@ -180,6 +171,7 @@ static fwht_status_t fwht_cuda_ensure_device_state(void) {
     
     g_cuda_device_state.initialized = true;
     
+    if (!g_fwht_env_initialized) {
     /* One-time env configuration: FWHT_ENABLE_MULTI_SHUFFLE / FWHT_ENABLE_CHUNKED
      * Any non-empty value other than "0"/"false"/"off" enables the feature
      */
@@ -224,8 +216,11 @@ static fwht_status_t fwht_cuda_ensure_device_state(void) {
         }
     }
     
+        g_fwht_env_initialized = true;
+    }
+
     /* Print device info on first initialization for user awareness */
-    fprintf(stderr, "[libfwht] GPU: %s (SM %d.%d, %d SMEM banks, %d SMs)\n",
+    if (fwht_logging_enabled()) fprintf(stderr, "[libfwht] GPU: %s (SM %d.%d, %d SMEM banks, %d SMs)\n",
             props.name, props.major, props.minor,
             g_cuda_device_state.smem_banks,
             props.multiProcessorCount);
@@ -234,6 +229,7 @@ static fwht_status_t fwht_cuda_ensure_device_state(void) {
 }
 
 static unsigned int fwht_cuda_max_threads_per_block(void) {
+    (void)fwht_cuda_ensure_device_state();
     if (g_cuda_device_state.initialized && g_cuda_device_state.props.maxThreadsPerBlock > 0) {
         return static_cast<unsigned int>(g_cuda_device_state.props.maxThreadsPerBlock);
     }
@@ -241,6 +237,7 @@ static unsigned int fwht_cuda_max_threads_per_block(void) {
 }
 
 static unsigned int fwht_cuda_sm_count(void) {
+    (void)fwht_cuda_ensure_device_state();
     if (g_cuda_device_state.initialized && g_cuda_device_state.props.multiProcessorCount > 0) {
         return static_cast<unsigned int>(g_cuda_device_state.props.multiProcessorCount);
     }
@@ -248,6 +245,7 @@ static unsigned int fwht_cuda_sm_count(void) {
 }
 
 static int fwht_cuda_smem_banks(void) {
+    (void)fwht_cuda_ensure_device_state();
     if (g_cuda_device_state.initialized) {
         return g_cuda_device_state.smem_banks;
     }
@@ -255,6 +253,7 @@ static int fwht_cuda_smem_banks(void) {
 }
 
 static int fwht_cuda_compute_capability(void) {
+    (void)fwht_cuda_ensure_device_state();
     if (g_cuda_device_state.initialized) {
         return g_cuda_device_state.compute_capability;
     }
@@ -262,6 +261,7 @@ static int fwht_cuda_compute_capability(void) {
 }
 
 static unsigned int fwht_cuda_max_grid_x(void) {
+    (void)fwht_cuda_ensure_device_state();
     if (g_cuda_device_state.initialized && g_cuda_device_state.props.maxGridSize[0] > 0) {
         return static_cast<unsigned int>(g_cuda_device_state.props.maxGridSize[0]);
     }
@@ -325,7 +325,7 @@ __global__ void fwht_kernel_i32_callbacks(int32_t* __restrict__ data, int n,
     extern __shared__ int32_t shared_i32[];
     
     int tid = threadIdx.x;
-    int block_offset = blockIdx.x * n;
+    size_t block_offset = static_cast<size_t>(blockIdx.x) * n;
     
     /* Load data into shared memory with optional preprocessing */
     if (tid < n) {
@@ -371,7 +371,7 @@ __global__ void fwht_kernel_f64_callbacks(double* __restrict__ data, int n,
     extern __shared__ double shared_f64[];
     
     int tid = threadIdx.x;
-    int block_offset = blockIdx.x * n;
+    size_t block_offset = static_cast<size_t>(blockIdx.x) * n;
     
     /* Load data into shared memory with optional preprocessing */
     if (tid < n) {
@@ -433,7 +433,7 @@ template <typename T>
 __global__ void fwht_warp_shuffle_kernel(T* __restrict__ data, int n) {
     /* Each block is one warp processing one WHT of size n ≤ 32 */
     int tid = threadIdx.x;
-    int block_offset = blockIdx.x * n;
+    size_t block_offset = static_cast<size_t>(blockIdx.x) * n;
     
     /* Load element into register (one per thread) */
     T val = (tid < n) ? data[block_offset + tid] : T(0);
@@ -663,132 +663,26 @@ __device__ __forceinline__ void exchange_smem(T x_vals[kNChunks][kNElts], vec_t 
  * Uses bank-conflict-aware access patterns (Andrade et al. 2014).
  * ============================================================================ */
 
-/**
- * CUDA kernel for Walsh-Hadamard Transform (int32)
- * 
- * Optimized butterfly algorithm in shared memory with bank-conflict elimination.
- * Each block processes one WHT independently.
- * 
- * OPTIMIZATION: Bank-conflict-free access patterns (Andrade et al. 2014)
- * - Modern GPUs have 32 banks; Kepler+ use 32-bank mode
- * - Stride accesses to ensure conflict-free butterfly operations
- * - Padding added for non-power-of-2 strides to avoid banking conflicts
- */
-__global__ void fwht_kernel_i32(int32_t* __restrict__ data, int n) {
-    extern __shared__ int32_t shared_i32[];
-    
-    int tid = threadIdx.x;
-    int block_offset = blockIdx.x * n;
-    
-    /* Load data into shared memory */
-    if (tid < n) {
-        shared_i32[tid] = data[block_offset + tid];
-    }
+/* Each block transforms one row. Dynamic shared storage is aligned for all
+ * supported scalar types; scheduling and arithmetic are shared by i32/f32/f64. */
+template <typename T>
+__global__ void fwht_shared_kernel(T* __restrict__ data, int n) {
+    extern __shared__ __align__(16) unsigned char storage[];
+    T* values = reinterpret_cast<T*>(storage);
+    const int tid = threadIdx.x;
+    const size_t base = static_cast<size_t>(blockIdx.x) * n;
+    if (tid < n) values[tid] = data[base + tid];
     __syncthreads();
-    
-    /* Butterfly stages with bank-conflict-aware addressing
-     * 
-     * Key insight (Andrade 2014): For 32-bank SMEM, arrange accesses
-     * so that threads in a warp read/write different banks.
-     * 
-     * Thread pattern: For stride h, thread t accesses elements at
-     * positions that map to different banks when h is aligned with
-     * bank width (32 for modern GPUs).
-     */
     for (int h = 1; h < n; h *= 2) {
-        int mask = (h << 1) - 1;
-        int i = tid & ~mask;  /* Round down to multiple of 2*h */
-        int j = i + (tid & (h - 1));
-        
-        if (tid < n && (tid & h) == 0 && j < n && (j + h) < n) {
-            int a = shared_i32[j];
-            int b = shared_i32[j + h];
-            shared_i32[j] = a + b;
-            shared_i32[j + h] = a - b;
-        }
-        __syncthreads();
-    }
-    
-    /* Write back to global memory */
-    if (tid < n) {
-        data[block_offset + tid] = shared_i32[tid];
-    }
-}
-
-/**
- * CUDA kernel for Walsh-Hadamard Transform (float)
- * 
- * Optimized butterfly algorithm with bank-conflict-free access.
- */
-__global__ void fwht_kernel_f32(float* __restrict__ data, int n) {
-    extern __shared__ float shared_f32[];
-    
-    int tid = threadIdx.x;
-    int block_offset = blockIdx.x * n;
-    
-    /* Load data into shared memory */
-    if (tid < n) {
-        shared_f32[tid] = data[block_offset + tid];
-    }
-    __syncthreads();
-    
-    /* Butterfly stages with bank-conflict-aware addressing */
-    for (int h = 1; h < n; h *= 2) {
-        int mask = (h << 1) - 1;
-        int i = tid & ~mask;
-        int j = i + (tid & (h - 1));
-        
-        if (tid < n && (tid & h) == 0 && j < n && (j + h) < n) {
-            float a = shared_f32[j];
-            float b = shared_f32[j + h];
-            shared_f32[j] = a + b;
-            shared_f32[j + h] = a - b;
-        }
-        __syncthreads();
-    }
-    
-    /* Write back to global memory */
-    if (tid < n) {
-        data[block_offset + tid] = shared_f32[tid];
-    }
-}
-
-/**
- * CUDA kernel for Walsh-Hadamard Transform (double)
- * 
- * Optimized butterfly algorithm with bank-conflict-free access.
- */
-__global__ void fwht_kernel_f64(double* __restrict__ data, int n) {
-    extern __shared__ double shared_f64[];
-    
-    int tid = threadIdx.x;
-    int block_offset = blockIdx.x * n;
-    
-    /* Load data into shared memory */
-    if (tid < n) {
-        shared_f64[tid] = data[block_offset + tid];
-    }
-    __syncthreads();
-    
-    /* Butterfly stages with bank-conflict-aware addressing */
-    for (int h = 1; h < n; h *= 2) {
-        int mask = (h << 1) - 1;
-        int i = tid & ~mask;
-        int j = i + (tid & (h - 1));
-        
+        const int j = (tid & ~((h << 1) - 1)) + (tid & (h - 1));
         if (tid < n && (tid & h) == 0) {
-            double a = shared_f64[j];
-            double b = shared_f64[j + h];
-            shared_f64[j] = a + b;
-            shared_f64[j + h] = a - b;
+            T a = values[j], b = values[j + h];
+            values[j] = a + b;
+            values[j + h] = a - b;
         }
         __syncthreads();
     }
-    
-    /* Write back to global memory */
-    if (tid < n) {
-        data[block_offset + tid] = shared_f64[tid];
-    }
+    if (tid < n) data[base + tid] = values[tid];
 }
 
 /* ============================================================================
@@ -1188,175 +1082,23 @@ __global__ void fwht_stage_kernel_coalesced(T* __restrict__ data,
 }
 
 template <typename T>
-static fwht_status_t fwht_launch_small(T* d_data, size_t n, size_t batch_size, cudaStream_t stream);
-
-template <>
-fwht_status_t fwht_launch_small<int32_t>(int32_t* d_data, size_t n, size_t batch_size, cudaStream_t stream) {
-    unsigned int max_threads = fwht_cuda_max_threads_per_block();
-    if (n > max_threads) {
-        return FWHT_ERROR_INVALID_SIZE;
+static fwht_status_t fwht_launch_small(T* d_data, size_t n, size_t batch_size, cudaStream_t stream) {
+    if (n > fwht_cuda_max_threads_per_block()) return FWHT_ERROR_INVALID_SIZE;
+    for (size_t processed = 0; processed < batch_size;) {
+        const unsigned int current = static_cast<unsigned int>(
+            std::min<size_t>(batch_size - processed, CUDA_BATCH_LIMIT));
+        T* row = d_data + processed * n;
+        if (n <= 32) {
+            fwht_warp_shuffle_kernel<T><<<current, 32, 0, stream>>>(row, static_cast<int>(n));
+        } else if (g_fwht_multi_shuffle_enabled && n <= 512) {
+            fwht_warp_shuffle_multi_kernel<T><<<current, 32, 0, stream>>>(row, static_cast<int>(n));
+        } else {
+            fwht_shared_kernel<T><<<current, static_cast<unsigned int>(n), n * sizeof(T), stream>>>(
+                row, static_cast<int>(n));
+        }
+        CUDA_CHECK(cudaGetLastError());
+        processed += current;
     }
-    
-    /* OPTIMIZATION: Use warp-shuffle kernels for small N (HadaCore 2024)
-     * 
-     * Performance hierarchy:
-     * - N ≤ 32:  Pure warp shuffle (1 warp per transform)
-     * - 32 < N ≤ 512: Multi-element warp shuffle (32 threads per block)
-     * - N > 512: Shared memory kernel (standard)
-     * 
-     * Expected speedup: 2-3× for N ≤ 32, 1.5-2× for 32 < N ≤ 512
-     */
-    size_t processed = 0;
-    
-    if (n <= 32) {
-        /* Pure warp shuffle: one warp (32 threads) per transform, but only n active */
-        unsigned int threads = 32;  /* Full warp for shuffle to work */
-        
-        while (processed < batch_size) {
-            unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
-                                   ? CUDA_BATCH_LIMIT
-                                   : static_cast<unsigned int>(batch_size - processed);
-            fwht_warp_shuffle_kernel<int32_t><<<current, threads, 0, stream>>>(
-                d_data + processed * n, static_cast<int>(n));
-            CUDA_CHECK(cudaGetLastError());
-            processed += current;
-        }
-    } else if (g_fwht_multi_shuffle_enabled && n <= 512) {
-        /* Multi-element warp shuffle for 32 < N ≤ 512 (proven range) */
-        unsigned int threads = 32; /* One warp per transform */
-        while (processed < batch_size) {
-            unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
-                                   ? CUDA_BATCH_LIMIT
-                                   : static_cast<unsigned int>(batch_size - processed);
-            fwht_warp_shuffle_multi_kernel<int32_t><<<current, threads, 0, stream>>>(
-                d_data + processed * n, static_cast<int>(n));
-            CUDA_CHECK(cudaGetLastError());
-            processed += current;
-        }
-    } else {
-        /* Standard shared memory kernel - proven and reliable */
-        size_t shared_bytes = n * sizeof(int32_t);
-        unsigned int threads = static_cast<unsigned int>(n);
-        
-        while (processed < batch_size) {
-            unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
-                                   ? CUDA_BATCH_LIMIT
-                                   : static_cast<unsigned int>(batch_size - processed);
-            fwht_kernel_i32<<<current, threads, shared_bytes, stream>>>(
-                d_data + processed * n, static_cast<int>(n));
-            CUDA_CHECK(cudaGetLastError());
-            processed += current;
-        }
-    }
-    
-    return FWHT_SUCCESS;
-}
-
-template <>
-fwht_status_t fwht_launch_small<float>(float* d_data, size_t n, size_t batch_size, cudaStream_t stream) {
-    unsigned int max_threads = fwht_cuda_max_threads_per_block();
-    if (n > max_threads) {
-        return FWHT_ERROR_INVALID_SIZE;
-    }
-    
-    /* OPTIMIZATION: Use warp-shuffle kernels for small N */
-    size_t processed = 0;
-    
-    if (n <= 32) {
-        /* Pure warp shuffle for tiny transforms */
-        unsigned int threads = 32;
-        
-        while (processed < batch_size) {
-            unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
-                                   ? CUDA_BATCH_LIMIT
-                                   : static_cast<unsigned int>(batch_size - processed);
-            fwht_warp_shuffle_kernel<float><<<current, threads, 0, stream>>>(
-                d_data + processed * n, static_cast<int>(n));
-            CUDA_CHECK(cudaGetLastError());
-            processed += current;
-        }
-    } else if (g_fwht_multi_shuffle_enabled && n <= 512) {
-        /* Multi-element warp shuffle for 32 < N ≤ 512 (proven range) */
-        unsigned int threads = 32;
-        while (processed < batch_size) {
-            unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
-                                   ? CUDA_BATCH_LIMIT
-                                   : static_cast<unsigned int>(batch_size - processed);
-            fwht_warp_shuffle_multi_kernel<float><<<current, threads, 0, stream>>>(
-                d_data + processed * n, static_cast<int>(n));
-            CUDA_CHECK(cudaGetLastError());
-            processed += current;
-        }
-    } else {
-        /* Standard shared memory kernel - proven and reliable */
-        size_t shared_bytes = n * sizeof(float);
-        unsigned int threads = static_cast<unsigned int>(n);
-        
-        while (processed < batch_size) {
-            unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
-                                   ? CUDA_BATCH_LIMIT
-                                   : static_cast<unsigned int>(batch_size - processed);
-            fwht_kernel_f32<<<current, threads, shared_bytes, stream>>>(
-                d_data + processed * n, static_cast<int>(n));
-            CUDA_CHECK(cudaGetLastError());
-            processed += current;
-        }
-    }
-    
-    return FWHT_SUCCESS;
-}
-
-template <>
-fwht_status_t fwht_launch_small<double>(double* d_data, size_t n, size_t batch_size, cudaStream_t stream) {
-    unsigned int max_threads = fwht_cuda_max_threads_per_block();
-    if (n > max_threads) {
-        return FWHT_ERROR_INVALID_SIZE;
-    }
-    
-    /* OPTIMIZATION: Use warp-shuffle kernels for small N */
-    size_t processed = 0;
-    
-    if (n <= 32) {
-        /* Pure warp shuffle for tiny transforms */
-        unsigned int threads = 32;
-        
-        while (processed < batch_size) {
-            unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
-                                   ? CUDA_BATCH_LIMIT
-                                   : static_cast<unsigned int>(batch_size - processed);
-            fwht_warp_shuffle_kernel<double><<<current, threads, 0, stream>>>(
-                d_data + processed * n, static_cast<int>(n));
-            CUDA_CHECK(cudaGetLastError());
-            processed += current;
-        }
-    } else if (g_fwht_multi_shuffle_enabled && n <= 512) {
-        /* Multi-element warp shuffle for 32 < N ≤ 512 (proven range) */
-        unsigned int threads = 32;
-        while (processed < batch_size) {
-            unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
-                                   ? CUDA_BATCH_LIMIT
-                                   : static_cast<unsigned int>(batch_size - processed);
-            fwht_warp_shuffle_multi_kernel<double><<<current, threads, 0, stream>>>(
-                d_data + processed * n, static_cast<int>(n));
-            CUDA_CHECK(cudaGetLastError());
-            processed += current;
-        }
-    } else {
-        /* Standard shared memory kernel - proven and reliable */
-        size_t shared_bytes = n * sizeof(double);
-        unsigned int threads = static_cast<unsigned int>(n);
-        
-        while (processed < batch_size) {
-            unsigned int current = (batch_size - processed > CUDA_BATCH_LIMIT)
-                                   ? CUDA_BATCH_LIMIT
-                                   : static_cast<unsigned int>(batch_size - processed);
-            fwht_kernel_f64<<<current, threads, shared_bytes, stream>>>(
-                d_data + processed * n, static_cast<int>(n));
-            CUDA_CHECK(cudaGetLastError());
-            processed += current;
-        }
-    }
-    
     return FWHT_SUCCESS;
 }
 
@@ -1450,7 +1192,7 @@ static fwht_status_t fwht_launch_large_chunked(T* d_data, size_t n, size_t batch
     }
 
     if (g_fwht_dispatch_logging) {
-        fprintf(stderr, "[libfwht] chunked kernel: n=%zu batch=%zu threads=%u (%s)\n",
+        if (fwht_logging_enabled()) fprintf(stderr, "[libfwht] chunked kernel: n=%zu batch=%zu threads=%u (%s)\n",
                 n, batch_size, threads,
                 (g_fwHT_chunked_threads != 0) ? "env" : "auto");
     }
@@ -1486,6 +1228,22 @@ static fwht_status_t fwht_launch_large_chunked(T* d_data, size_t n, size_t batch
     return FWHT_SUCCESS;
 }
 
+/* All one-shot, device-resident and context calls share this policy. */
+template <typename T>
+static fwht_status_t fwht_launch_wht_device_kernels(T* d_data, size_t n,
+                                                   size_t batch_size, cudaStream_t stream,
+                                                   const char* caller = "device") {
+    const bool small = n <= fwht_cuda_max_threads_per_block();
+    if (g_fwht_dispatch_logging && fwht_logging_enabled()) {
+        const char* kernel = small ? "shared-memory" : g_fwht_chunked_enabled ? "chunked" : "stage";
+        fprintf(stderr, "[libfwht] dispatch (%s): %s kernel (n=%zu, batch=%zu)\n",
+                caller, kernel, n, batch_size);
+    }
+    if (small) return fwht_launch_small<T>(d_data, n, batch_size, stream);
+    if (g_fwht_chunked_enabled) return fwht_launch_large_chunked<T>(d_data, n, batch_size, stream);
+    return fwht_launch_large<T>(d_data, n, batch_size, stream);
+}
+
 template <typename T>
 static fwht_status_t fwht_execute_cuda(T* data, size_t n, size_t batch_size) {
     if (batch_size == 0) {
@@ -1504,6 +1262,8 @@ static fwht_status_t fwht_execute_cuda(T* data, size_t n, size_t batch_size) {
         return FWHT_ERROR_INVALID_SIZE;
     }
 
+    if (!is_power_of_2(n) || batch_size > SIZE_MAX / sizeof(T) / n)
+        return FWHT_ERROR_INVALID_SIZE;
     size_t element_count = n * batch_size;
     if (element_count > SIZE_MAX / sizeof(T)) {
         return FWHT_ERROR_INVALID_SIZE;
@@ -1547,7 +1307,6 @@ static fwht_status_t fwht_execute_cuda(T* data, size_t n, size_t batch_size) {
     }
 
     fwht_status_t status = FWHT_SUCCESS;
-    unsigned int max_block_threads = fwht_cuda_max_threads_per_block();
     if (profiling) {
         (void)cudaEventRecord(evt_h2d_start, stream);
     }
@@ -1562,26 +1321,7 @@ static fwht_status_t fwht_execute_cuda(T* data, size_t n, size_t batch_size) {
         (void)cudaEventRecord(evt_h2d_end, stream);
     }
 
-    // Small transforms stay in one block; larger transforms use fused passes.
-    if (n <= max_block_threads) {
-        if (g_fwht_dispatch_logging) {
-            fprintf(stderr, "[libfwht] dispatch: shared-memory kernel (n=%zu, batch=%zu)\n", n, batch_size);
-        }
-        // Small transforms: use shared memory kernels (warp shuffle or SMEM)
-        status = fwht_launch_small<T>(d_data, n, batch_size, stream);
-    } else if (g_fwht_chunked_enabled) {
-        if (g_fwht_dispatch_logging) {
-            fprintf(stderr, "[libfwht] dispatch: chunked kernel (n=%zu, batch=%zu)\n", n, batch_size);
-        }
-        // Medium-large transforms: use chunked coalesced kernel
-        status = fwht_launch_large_chunked<T>(d_data, n, batch_size, stream);
-    } else {
-        if (g_fwht_dispatch_logging) {
-            fprintf(stderr, "[libfwht] dispatch: stage kernel (n=%zu, batch=%zu)\n", n, batch_size);
-        }
-        // Very large transforms: use standard stage kernel
-        status = fwht_launch_large<T>(d_data, n, batch_size, stream);
-    }  // End dispatch block
+    status = fwht_launch_wht_device_kernels<T>(d_data, n, batch_size, stream, "host");
 
     if (status != FWHT_SUCCESS) {
         goto cleanup;
@@ -1625,6 +1365,7 @@ static fwht_status_t fwht_execute_cuda(T* data, size_t n, size_t batch_size) {
     }
 
 cleanup:
+    (void)cudaStreamSynchronize(stream);
     if (profiling) {
         if (evt_h2d_start) cudaEventDestroy(evt_h2d_start);
         if (evt_h2d_end) cudaEventDestroy(evt_h2d_end);
@@ -1763,23 +1504,17 @@ fwht_status_t fwht_gpu_select_device(int device_id) {
  * ============================================================================ */
 
 unsigned int fwht_gpu_get_smem_banks(void) {
-    if (!g_cuda_device_state.initialized) {
-        fwht_cuda_ensure_device_state();
-    }
+    if (fwht_cuda_ensure_device_state() != FWHT_SUCCESS) g_cuda_device_state.initialized = false;
     return (unsigned int)fwht_cuda_smem_banks();
 }
 
 unsigned int fwht_gpu_get_compute_capability(void) {
-    if (!g_cuda_device_state.initialized) {
-        fwht_cuda_ensure_device_state();
-    }
+    if (fwht_cuda_ensure_device_state() != FWHT_SUCCESS) g_cuda_device_state.initialized = false;
     return (unsigned int)fwht_cuda_compute_capability();
 }
 
 const char* fwht_gpu_get_device_name(void) {
-    if (!g_cuda_device_state.initialized) {
-        fwht_cuda_ensure_device_state();
-    }
+    if (fwht_cuda_ensure_device_state() != FWHT_SUCCESS) g_cuda_device_state.initialized = false;
     if (g_cuda_device_state.initialized) {
         return g_cuda_device_state.props.name;
     }
@@ -1787,9 +1522,7 @@ const char* fwht_gpu_get_device_name(void) {
 }
 
 unsigned int fwht_gpu_get_sm_count(void) {
-    if (!g_cuda_device_state.initialized) {
-        fwht_cuda_ensure_device_state();
-    }
+    if (fwht_cuda_ensure_device_state() != FWHT_SUCCESS) g_cuda_device_state.initialized = false;
     return fwht_cuda_sm_count();
 }
 
@@ -1904,6 +1637,10 @@ static fwht_gpu_mask_corr_workspace_t g_fwht_mask_corr_ws = {
 };
 
 static void fwht_gpu_mask_corr_workspace_destroy(void) {
+    if (g_mask_device < 0) return;
+    fwht_cuda_device_guard device_guard(g_mask_device);
+    if (device_guard.error != cudaSuccess) return;
+    if (g_fwht_mask_corr_ws.stream) cudaStreamSynchronize(g_fwht_mask_corr_ws.stream);
     if (g_fwht_mask_corr_ws.d_points != NULL) {
         cudaFree(g_fwht_mask_corr_ws.d_points);
         g_fwht_mask_corr_ws.d_points = NULL;
@@ -1929,9 +1666,19 @@ static void fwht_gpu_mask_corr_workspace_destroy(void) {
         g_fwht_mask_corr_ws.stream = NULL;
     }
     g_fwht_mask_corr_ws.ready = false;
+    g_mask_device = -1;
+}
+
+static void fwht_mask_cache_at_exit(void) {
+    fwht_lock_guard lock(&g_mask_mutex);
+    fwht_gpu_mask_corr_workspace_destroy();
 }
 
 static fwht_status_t fwht_gpu_mask_corr_workspace_init(void) {
+    int device = -1;
+    if (cudaGetDevice(&device) != cudaSuccess) return FWHT_ERROR_CUDA;
+    if (g_mask_device >= 0 && g_mask_device != device) fwht_gpu_mask_corr_workspace_destroy();
+    g_mask_device = device;
     if (g_fwht_mask_corr_ws.ready) {
         return FWHT_SUCCESS;
     }
@@ -1943,12 +1690,13 @@ static fwht_status_t fwht_gpu_mask_corr_workspace_init(void) {
         return fwht_cuda_report(err, __FILE__, __LINE__);
     }
 
-    if (atexit(fwht_gpu_mask_corr_workspace_destroy) != 0) {
+    if (!g_mask_exit_registered && atexit(fwht_mask_cache_at_exit) != 0) {
         cudaStreamDestroy(g_fwht_mask_corr_ws.stream);
         g_fwht_mask_corr_ws.stream = NULL;
         return FWHT_ERROR_OUT_OF_MEMORY;
     }
 
+    g_mask_exit_registered = true;
     g_fwht_mask_corr_ws.ready = true;
     return FWHT_SUCCESS;
 }
@@ -2040,6 +1788,7 @@ fwht_status_t fwht_gpu_mask_correlation_u8(const uint8_t* points,
                                            size_t mask_bytes,
                                            uint8_t tail_mask,
                                            int64_t* out_sums) {
+    fwht_lock_guard lock(&g_mask_mutex);
     fwht_status_t status;
     size_t points_bytes;
     size_t masks_bytes;
@@ -2067,6 +1816,10 @@ fwht_status_t fwht_gpu_mask_correlation_u8(const uint8_t* points,
         return status;
     }
 
+    fwht_cuda_stream_guard stream_guard(g_fwht_mask_corr_ws.stream);
+    if (sample_count > SIZE_MAX / point_stride || mask_count > SIZE_MAX / mask_stride ||
+        mask_count > SIZE_MAX / sizeof(*out_sums) || mask_count > fwht_cuda_max_grid_x())
+        return FWHT_ERROR_INVALID_ARGUMENT;
     points_bytes = point_stride * sample_count;
     masks_bytes = mask_stride * mask_count;
     oracle_bytes = sample_count;
@@ -2158,6 +1911,7 @@ fwht_status_t fwht_gpu_mask_correlation_u8(const uint8_t* points,
         return fwht_cuda_report(err, __FILE__, __LINE__);
     }
 
+    stream_guard.complete();
     return FWHT_SUCCESS;
 }
 
@@ -2215,6 +1969,7 @@ fwht_status_t fwht_batch_i32_cuda_from_pointers(int32_t** data_array, size_t n, 
      * This matches Meta's approach: single H2D transfer, process batch, single D2H transfer
      * Performance gain: 5-10× faster transfers for large batches
      */
+    if (batch_size > SIZE_MAX / sizeof(int32_t) / n) return FWHT_ERROR_INVALID_SIZE;
     size_t total_size = n * batch_size;
     size_t total_bytes = total_size * sizeof(int32_t);
     
@@ -2253,6 +2008,7 @@ fwht_status_t fwht_batch_f64_cuda_from_pointers(double** data_array, size_t n, s
     if (batch_size == 0) return FWHT_ERROR_INVALID_ARGUMENT;
     
     /* OPTIMIZATION: Pack all arrays into contiguous host buffer for single transfer */
+    if (batch_size > SIZE_MAX / sizeof(double) / n) return FWHT_ERROR_INVALID_SIZE;
     size_t total_size = n * batch_size;
     size_t total_bytes = total_size * sizeof(double);
     
@@ -2294,41 +2050,6 @@ fwht_status_t fwht_batch_f64_cuda_from_pointers(double** data_array, size_t n, s
  * ============================================================================ */
 
 template <typename T>
-static fwht_status_t fwht_launch_wht_device_kernels(T* d_data,
-                                                    size_t n,
-                                                    size_t batch_size,
-                                                    cudaStream_t stream) {
-    unsigned int max_block_threads = fwht_cuda_max_threads_per_block();
-    fwht_status_t status;
-    if (n <= max_block_threads) {
-        if (g_fwht_dispatch_logging) {
-            fprintf(stderr,
-                    "[libfwht] dispatch (device): shared-memory kernel (n=%zu, batch=%zu)\n",
-                    n,
-                    batch_size);
-        }
-        status = fwht_launch_small<T>(d_data, n, batch_size, stream);
-    } else if (g_fwht_chunked_enabled) {
-        if (g_fwht_dispatch_logging) {
-            fprintf(stderr,
-                    "[libfwht] dispatch (device): chunked kernel (n=%zu, batch=%zu)\n",
-                    n,
-                    batch_size);
-        }
-        status = fwht_launch_large_chunked<T>(d_data, n, batch_size, stream);
-    } else {
-        if (g_fwht_dispatch_logging) {
-            fprintf(stderr,
-                    "[libfwht] dispatch (device): stage kernel (n=%zu, batch=%zu)\n",
-                    n,
-                    batch_size);
-        }
-        status = fwht_launch_large<T>(d_data, n, batch_size, stream);
-    }
-    return status;
-}
-
-template <typename T>
 static fwht_status_t fwht_execute_cuda_device_async(T* d_data,
                                                     size_t n,
                                                     size_t batch_size,
@@ -2345,6 +2066,8 @@ static fwht_status_t fwht_execute_cuda_device_async(T* d_data,
         return init_status;
     }
 
+    if (!is_power_of_2(n) || batch_size > SIZE_MAX / sizeof(T) / n)
+        return FWHT_ERROR_INVALID_SIZE;
     size_t element_count = n * batch_size;
     if (element_count > SIZE_MAX / sizeof(T)) {
         return FWHT_ERROR_INVALID_SIZE;
@@ -2367,6 +2090,8 @@ static fwht_status_t fwht_execute_cuda_device(T* d_data, size_t n, size_t batch_
         return init_status;
     }
 
+    if (!is_power_of_2(n) || batch_size > SIZE_MAX / sizeof(T) / n)
+        return FWHT_ERROR_INVALID_SIZE;
     size_t element_count = n * batch_size;
     if (element_count > SIZE_MAX / sizeof(T)) {
         return FWHT_ERROR_INVALID_SIZE;
@@ -2429,6 +2154,7 @@ static fwht_status_t fwht_execute_cuda_device(T* d_data, size_t n, size_t batch_
     }
 
 cleanup:
+    (void)cudaStreamSynchronize(stream);
     if (profiling) {
         if (evt_kernel_start) cudaEventDestroy(evt_kernel_start);
         if (evt_kernel_end) cudaEventDestroy(evt_kernel_end);
@@ -2556,6 +2282,7 @@ cleanup:
 fwht_status_t fwht_boolean_packed_cuda(const uint64_t* packed_bits,
                                        int32_t* wht_out,
                                        size_t n) {
+    fwht_lock_guard lock(&g_boolean_mutex);
     if (packed_bits == NULL || wht_out == NULL) {
         return FWHT_ERROR_NULL_POINTER;
     }
@@ -2588,6 +2315,7 @@ fwht_status_t fwht_boolean_packed_cuda(const uint64_t* packed_bits,
  * ========================================================================= */
 
 struct fwht_gpu_boolean_context {
+    int device;
     uint64_t* d_packed_bits;   /* Device buffer for packed Boolean words */
     int32_t* d_walsh;          /* Device buffer for ±1 spectrum */
     size_t max_n;              /* Maximum transform size supported */
@@ -2614,6 +2342,7 @@ fwht_gpu_boolean_context_t* fwht_gpu_boolean_context_create(size_t max_n) {
         return NULL;
     }
 
+    ctx->device = g_cuda_device_state.device;
     ctx->d_packed_bits = NULL;
     ctx->d_walsh = NULL;
     ctx->max_n = max_n;
@@ -2626,7 +2355,7 @@ fwht_gpu_boolean_context_t* fwht_gpu_boolean_context_create(size_t max_n) {
 
     cudaError_t err = cudaMalloc((void**)&ctx->d_packed_bits, bits_bytes);
     if (err != cudaSuccess) {
-        fprintf(stderr,
+        if (fwht_logging_enabled()) fprintf(stderr,
                 "Failed to allocate GPU memory for Boolean bits: %s\n",
                 cudaGetErrorString(err));
         free(ctx);
@@ -2635,7 +2364,7 @@ fwht_gpu_boolean_context_t* fwht_gpu_boolean_context_create(size_t max_n) {
 
     err = cudaMalloc((void**)&ctx->d_walsh, data_bytes);
     if (err != cudaSuccess) {
-        fprintf(stderr,
+        if (fwht_logging_enabled()) fprintf(stderr,
                 "Failed to allocate GPU memory for Boolean spectrum: %s\n",
                 cudaGetErrorString(err));
         cudaFree(ctx->d_packed_bits);
@@ -2659,6 +2388,9 @@ void fwht_gpu_boolean_context_destroy(fwht_gpu_boolean_context_t* ctx) {
     if (ctx == NULL) {
         return;
     }
+
+    fwht_cuda_device_guard device_guard(ctx->device);
+    if (device_guard.error != cudaSuccess) { free(ctx); return; }
 
     if (ctx->stream_created && ctx->stream != NULL) {
         cudaStreamSynchronize(ctx->stream);
@@ -2689,6 +2421,9 @@ fwht_status_t fwht_gpu_boolean_context_compute(fwht_gpu_boolean_context_t* ctx,
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
+    fwht_cuda_device_guard device_guard(ctx->device);
+    if (device_guard.error != cudaSuccess) return FWHT_ERROR_CUDA;
+
     const size_t word_count = (n + 63u) / 64u;
     const size_t bits_bytes = word_count * sizeof(uint64_t);
     const size_t data_bytes = n * sizeof(int32_t);
@@ -2703,6 +2438,9 @@ fwht_status_t fwht_gpu_boolean_context_compute(fwht_gpu_boolean_context_t* ctx,
     blocks = std::min(blocks, CUDA_BATCH_LIMIT);
 
     cudaStream_t stream = ctx->stream_created ? ctx->stream : 0;
+    fwht_cuda_stream_guard stream_guard(stream);
+    g_fwht_last_metrics.valid = false;
+    g_fwht_last_metrics.samples = 0;
     bool profiling = g_fwht_profiling_enabled;
     cudaEvent_t evt_h2d_start = NULL;
     cudaEvent_t evt_h2d_end = NULL;
@@ -2819,7 +2557,9 @@ static fwht_gpu_boolean_context_t* fwht_boolean_get_or_create_context(size_t min
         return NULL;
     }
 
-    if (g_fwht_boolean_context != NULL && g_fwht_boolean_context->max_n >= min_n) {
+    if (g_fwht_boolean_context != NULL &&
+        g_fwht_boolean_context->device == g_cuda_device_state.device &&
+        g_fwht_boolean_context->max_n >= min_n) {
         return g_fwht_boolean_context;
     }
 
@@ -2847,11 +2587,13 @@ static fwht_gpu_boolean_context_t* fwht_boolean_get_or_create_context(size_t min
 /* ============================================================================
  * PERSISTENT GPU CONTEXT API
  * 
- * Pre-allocates GPU memory to eliminate repeated cudaMalloc/cudaFree overhead.
- * Provides 5-10x speedup for workloads with many small transforms.
+ * Owns a device and stream, retaining lazily allocated buffers for repeated calls.
  * ============================================================================ */
 
 struct fwht_gpu_context {
+    int device;
+    size_t capacity_i32;
+    size_t capacity_f64;
     void* d_buffer_i32;      /* Device buffer for int32 data */
     void* d_buffer_f64;      /* Device buffer for double data */
     size_t max_n;            /* Maximum transform size */
@@ -2864,74 +2606,25 @@ struct fwht_gpu_context {
     void* store_fn_i32;      /* int32 store callback */
     void* load_fn_f64;       /* double load callback */
     void* store_fn_f64;      /* double store callback */
-    void* user_params;       /* User-defined parameter pointer */
+    void* params_i32;
+    void* params_f64;
 };
 
 fwht_gpu_context_t* fwht_gpu_context_create(size_t max_n, size_t max_batch_size) {
-    /* Validate inputs */
-    if (max_n == 0 || (max_n & (max_n - 1)) != 0) {
-        return NULL;  /* max_n must be power of 2 */
-    }
-    if (max_batch_size == 0) {
-        return NULL;
-    }
-    
-    /* Check if CUDA is available */
-    fwht_status_t status = fwht_cuda_ensure_device_state();
-    if (status != FWHT_SUCCESS) {
-        return NULL;
-    }
-    
-    /* Allocate context structure */
-    fwht_gpu_context_t* ctx = (fwht_gpu_context_t*)malloc(sizeof(fwht_gpu_context_t));
-    if (ctx == NULL) {
-        return NULL;
-    }
-    
-    ctx->d_buffer_i32 = NULL;
-    ctx->d_buffer_f64 = NULL;
+    if (!is_power_of_2(max_n) || max_batch_size == 0 ||
+        max_n > SIZE_MAX / sizeof(double) ||
+        max_batch_size > SIZE_MAX / sizeof(double) / max_n) return NULL;
+    if (fwht_cuda_ensure_device_state() != FWHT_SUCCESS) return NULL;
+    fwht_gpu_context_t* ctx = (fwht_gpu_context_t*)calloc(1, sizeof(*ctx));
+    if (!ctx) return NULL;
+    ctx->device = g_cuda_device_state.device;
     ctx->max_n = max_n;
     ctx->max_batch_size = max_batch_size;
-    ctx->stream = NULL;
-    ctx->stream_created = false;
-    ctx->load_fn_i32 = NULL;
-    ctx->store_fn_i32 = NULL;
-    ctx->load_fn_f64 = NULL;
-    ctx->store_fn_f64 = NULL;
-    ctx->user_params = NULL;
-    
-    /* Allocate device memory for int32 */
-    size_t bytes_i32 = max_n * max_batch_size * sizeof(int32_t);
-    cudaError_t err = cudaMalloc(&ctx->d_buffer_i32, bytes_i32);
-    if (err != cudaSuccess) {
-        fprintf(stderr, "Failed to allocate GPU memory for int32: %s\n", 
-                cudaGetErrorString(err));
+    if (cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking) != cudaSuccess) {
         free(ctx);
         return NULL;
     }
-    
-    /* Allocate device memory for double */
-    size_t bytes_f64 = max_n * max_batch_size * sizeof(double);
-    err = cudaMalloc(&ctx->d_buffer_f64, bytes_f64);
-    if (err != cudaSuccess) {
-        fprintf(stderr, "Failed to allocate GPU memory for double: %s\n", 
-                cudaGetErrorString(err));
-        cudaFree(ctx->d_buffer_i32);
-        free(ctx);
-        return NULL;
-    }
-    
-    /* Create dedicated stream for this context */
-    err = cudaStreamCreateWithFlags(&ctx->stream, cudaStreamNonBlocking);
-    if (err == cudaSuccess) {
-        ctx->stream_created = true;
-    } else {
-        /* Stream creation failed, fall back to default stream */
-        ctx->stream = NULL;
-        ctx->stream_created = false;
-        (void)cudaGetLastError();  /* Clear error */
-    }
-    
+    ctx->stream_created = true;
     return ctx;
 }
 
@@ -2940,6 +2633,9 @@ void fwht_gpu_context_destroy(fwht_gpu_context_t* ctx) {
         return;
     }
     
+    fwht_cuda_device_guard device_guard(ctx->device);
+    if (device_guard.error != cudaSuccess) { free(ctx); return; }
+
     /* Synchronize before freeing resources */
     if (ctx->stream_created && ctx->stream != NULL) {
         cudaStreamSynchronize(ctx->stream);
@@ -2974,6 +2670,13 @@ static fwht_status_t fwht_gpu_context_compute_impl(fwht_gpu_context_t* ctx,
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     
+    fwht_cuda_device_guard device_guard(ctx->device);
+    if (device_guard.error != cudaSuccess) return FWHT_ERROR_CUDA;
+    fwht_status_t state_status = fwht_cuda_ensure_device_state();
+    if (state_status != FWHT_SUCCESS) return state_status;
+    g_fwht_last_metrics.valid = false;
+    g_fwht_last_metrics.samples = 0;
+
     /* Check if callbacks are set for this type */
     bool has_callbacks = false;
     void* load_fn = NULL;
@@ -2989,18 +2692,29 @@ static fwht_status_t fwht_gpu_context_compute_impl(fwht_gpu_context_t* ctx,
         store_fn = ctx->store_fn_f64;
     }
     
-    /* Get the appropriate device buffer */
-    T* d_data;
-    if (sizeof(T) == sizeof(int32_t)) {
-        d_data = (T*)ctx->d_buffer_i32;
-    } else {
-        d_data = (T*)ctx->d_buffer_f64;
+    if (has_callbacks && (n > fwht_cuda_max_threads_per_block() ||
+                          batch_size > fwht_cuda_max_grid_x())) {
+        return FWHT_ERROR_INVALID_ARGUMENT;
     }
-    
-    cudaStream_t stream = ctx->stream_created ? ctx->stream : 0;
-    size_t bytes = n * batch_size * sizeof(T);
+    void* params = sizeof(T) == sizeof(int32_t) ? ctx->params_i32 : ctx->params_f64;
+    void** buffer = sizeof(T) == sizeof(int32_t) ? &ctx->d_buffer_i32 : &ctx->d_buffer_f64;
+    size_t* capacity = sizeof(T) == sizeof(int32_t) ? &ctx->capacity_i32 : &ctx->capacity_f64;
+    size_t bytes = n * batch_size * sizeof(T); /* bounded at context creation */
+    if (*capacity < bytes) {
+        void* replacement = NULL;
+        cudaError_t allocation = cudaMalloc(&replacement, bytes);
+        if (allocation != cudaSuccess) return allocation == cudaErrorMemoryAllocation
+            ? FWHT_ERROR_OUT_OF_MEMORY : FWHT_ERROR_CUDA;
+        if (*buffer) cudaFree(*buffer);
+        *buffer = replacement;
+        *capacity = bytes;
+    }
+    T* d_data = static_cast<T*>(*buffer);
+    cudaStream_t stream = ctx->stream;
+    fwht_cuda_stream_guard stream_guard(stream);
     bool profiling = g_fwht_profiling_enabled;
     cudaEvent_t evt_h2d_start = NULL, evt_h2d_end = NULL, evt_kernel_end = NULL, evt_d2h_end = NULL;
+    fwht_cuda_events_guard events_guard(evt_h2d_start, evt_h2d_end, evt_kernel_end, evt_d2h_end);
     if (profiling) {
         if (cudaEventCreateWithFlags(&evt_h2d_start, cudaEventDefault) != cudaSuccess ||
             cudaEventCreateWithFlags(&evt_h2d_end, cudaEventDefault) != cudaSuccess ||
@@ -3031,7 +2745,7 @@ static fwht_status_t fwht_gpu_context_compute_impl(fwht_gpu_context_t* ctx,
     fwht_status_t status;
     
     /* Use callback-aware kernels if callbacks are set */
-    if (has_callbacks && n <= fwht_cuda_max_threads_per_block()) {
+    if (has_callbacks) {
         /* Only small transforms support callbacks currently */
         unsigned int block_size = (n < 32) ? 32 : n;
         size_t shared_mem = n * sizeof(T);
@@ -3041,14 +2755,14 @@ static fwht_status_t fwht_gpu_context_compute_impl(fwht_gpu_context_t* ctx,
                 (int32_t*)d_data, n,
                 (fwht_load_fn_i32)load_fn,
                 (fwht_store_fn_i32)store_fn,
-                ctx->user_params
+                params
             );
         } else {
             fwht_kernel_f64_callbacks<<<batch_size, block_size, shared_mem, stream>>>(
                 (double*)d_data, n,
                 (fwht_load_fn_f64)load_fn,
                 (fwht_store_fn_f64)store_fn,
-                ctx->user_params
+                params
             );
         }
         
@@ -3059,28 +2773,9 @@ static fwht_status_t fwht_gpu_context_compute_impl(fwht_gpu_context_t* ctx,
         
         status = FWHT_SUCCESS;
     } else {
-        /* Use standard kernels without callbacks - same dispatch logic as main path */
-        unsigned int max_block_threads = fwht_cuda_max_threads_per_block();
-        if (n <= max_block_threads) {
-            if (g_fwht_dispatch_logging) {
-                fprintf(stderr, "[libfwht] dispatch (context): shared-memory kernel (n=%zu, batch=%zu)\n", n, batch_size);
-            }
-            status = fwht_launch_small<T>(d_data, n, batch_size, stream);
-        } else if (g_fwht_chunked_enabled) {
-            // Chunked coalesced kernel for medium-large sizes
-            if (g_fwht_dispatch_logging) {
-                fprintf(stderr, "[libfwht] dispatch (context): chunked kernel (n=%zu, batch=%zu)\n", n, batch_size);
-            }
-            status = fwht_launch_large_chunked<T>(d_data, n, batch_size, stream);
-        } else {
-            // Standard stage kernel for very large sizes
-            if (g_fwht_dispatch_logging) {
-                fprintf(stderr, "[libfwht] dispatch (context): stage kernel (n=%zu, batch=%zu)\n", n, batch_size);
-            }
-            status = fwht_launch_large<T>(d_data, n, batch_size, stream);
-        }
+        status = fwht_launch_wht_device_kernels<T>(d_data, n, batch_size, stream, "context");
     }
-    
+
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -3116,12 +2811,9 @@ static fwht_status_t fwht_gpu_context_compute_impl(fwht_gpu_context_t* ctx,
         g_fwht_last_metrics.bytes_transferred = bytes;
         g_fwht_last_metrics.samples = 1;
         g_fwht_last_metrics.valid = true;
-        cudaEventDestroy(evt_h2d_start);
-        cudaEventDestroy(evt_h2d_end);
-        cudaEventDestroy(evt_kernel_end);
-        cudaEventDestroy(evt_d2h_end);
     }
     
+    stream_guard.complete();
     return FWHT_SUCCESS;
 }
 
@@ -3156,10 +2848,14 @@ fwht_status_t fwht_gpu_context_set_callbacks_i32(fwht_gpu_context_t* ctx,
     if (ctx == NULL) {
         return FWHT_ERROR_NULL_POINTER;
     }
+#ifndef FWHT_ENABLE_CUDA_CALLBACKS
+    /* A separately linked CUDA image cannot call an application's device code. */
+    if (load_fn != NULL || store_fn != NULL) return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
     
     ctx->load_fn_i32 = (void*)load_fn;
     ctx->store_fn_i32 = (void*)store_fn;
-    ctx->user_params = user_params;
+    ctx->params_i32 = user_params;
     
     return FWHT_SUCCESS;
 }
@@ -3171,10 +2867,13 @@ fwht_status_t fwht_gpu_context_set_callbacks_f64(fwht_gpu_context_t* ctx,
     if (ctx == NULL) {
         return FWHT_ERROR_NULL_POINTER;
     }
+#ifndef FWHT_ENABLE_CUDA_CALLBACKS
+    if (load_fn != NULL || store_fn != NULL) return FWHT_ERROR_BACKEND_UNAVAILABLE;
+#endif
     
     ctx->load_fn_f64 = (void*)load_fn;
     ctx->store_fn_f64 = (void*)store_fn;
-    ctx->user_params = user_params;
+    ctx->params_f64 = user_params;
     
     return FWHT_SUCCESS;
 }
@@ -3196,65 +2895,11 @@ typedef uint16_t b16;
 
 /* Helper: convert fp16 to fp32 on device */
 __device__ __forceinline__ float fp16_to_float(uint16_t h) {
-    uint32_t sign = (h & 0x8000) << 16;
-    int32_t exp = (h >> 10) & 0x1F;
-    uint32_t mantissa = h & 0x3FF;
-    
-    uint32_t f_bits;
-    if (exp == 0) {
-        f_bits = sign;
-    } else if (exp == 31) {
-        f_bits = sign | 0x7F800000 | (mantissa << 13);
-    } else {
-        exp = exp - 15 + 127;
-        f_bits = sign | (exp << 23) | (mantissa << 13);
-    }
-    
-    return __uint_as_float(f_bits);
+    return __half2float(__ushort_as_half(h));
 }
-
-/* Helper: convert fp32 to fp16 on device */
 __device__ __forceinline__ uint16_t float_to_fp16(float f) {
-    uint32_t f_bits = __float_as_uint(f);
-    uint32_t sign = (f_bits >> 16) & 0x8000;
-    int32_t exp = ((f_bits >> 23) & 0xFF) - 127 + 15;
-    uint32_t mantissa = (f_bits >> 13) & 0x3FF;
-    
-    uint16_t h;
-    if (exp <= 0) {
-        h = (uint16_t)sign;
-    } else if (exp >= 31) {
-        h = (uint16_t)(sign | 0x7C00);
-    } else {
-        h = (uint16_t)(sign | (exp << 10) | mantissa);
-    }
-    
-    return h;
+    return __half_as_ushort(__float2half_rn(f));
 }
-
-/*
- * FP16 path.
- *
- * Two kernels serve fp16 batches, and launch_fp16_butterfly_kernel() below
- * chooses between them:
- *
- *  - Tensor Core MMA, implemented in fwht_cuda_fp16.cuh. It issues
- *    mma.sync.aligned.m16n8k16 PTX over the had_16 bit patterns, with
- *    __shfl_xor_sync for coalescing, and covers n = 256 to 32768. The device
- *    code needs SM 8.0 or newer, so fwht_cuda_fp16.cuh compiles stubs below
- *    that (FWHT_TENSOR_CORE_DISABLED_FOR_ARCH).
- *
- *  - The scalar half-precision butterfly defined below, which handles
- *    n <= 1024 whenever the MMA path is not used.
- *
- * The two ranges overlap but do not cover each other: no kernel here handles
- * n > 1024 without Tensor Cores. launch_fp16_butterfly_kernel() reports which
- * kernel it launched, or that it launched none, so that case cannot pass for
- * a completed transform.
- *
- * fwht_batch_f16_cuda_device() gates this path on SM 8.0 to 9.x and on the
- * supported sizes, and falls back to the fp32 conversion wrapper otherwise.
- */
 
 /* Which kernel, if any, launch_fp16_butterfly_kernel() launched. */
 typedef enum {
@@ -3318,7 +2963,11 @@ fwht_fp16_launch_t launch_fp16_butterfly_kernel(b16* data, size_t n, size_t batc
 
 int fwht_batch_f16_cuda_device_tensorcore(const uint16_t* d_in, uint16_t* d_out, size_t n, size_t batch_size) {
     if (!d_in || !d_out || batch_size == 0) return FWHT_ERROR_NULL_POINTER;
-    if (!is_power_of_2(n) || n > 32768) return FWHT_ERROR_INVALID_SIZE;
+    if (!is_power_of_2(n) || n > 32768 || batch_size > SIZE_MAX / sizeof(uint16_t) / n)
+        return FWHT_ERROR_INVALID_SIZE;
+    /* Meta's launch interface uses signed chunk counts and rounded-up grids. */
+    if (n >= 256 && batch_size > static_cast<size_t>(INT_MAX - 1024) / (n / 256))
+        return FWHT_ERROR_INVALID_SIZE;
     cudaError_t err = cudaSuccess;
     
     if (d_in != d_out) {
@@ -3326,7 +2975,7 @@ int fwht_batch_f16_cuda_device_tensorcore(const uint16_t* d_in, uint16_t* d_out,
                                      n * batch_size * sizeof(uint16_t), 
                                      cudaMemcpyDeviceToDevice);
         if (err != cudaSuccess) {
-            fprintf(stderr, "cudaMemcpy failed: %s\n", cudaGetErrorString(err));
+            if (fwht_logging_enabled()) fprintf(stderr, "cudaMemcpy failed: %s\n", cudaGetErrorString(err));
             return FWHT_ERROR_CUDA;
         }
     }
@@ -3341,13 +2990,13 @@ int fwht_batch_f16_cuda_device_tensorcore(const uint16_t* d_in, uint16_t* d_out,
     }
     err = cudaGetLastError();
     if (err != cudaSuccess) {
-        fprintf(stderr, "Tensor Core launch failed for n=%zu, batch=%zu: %s\n", n, batch_size, cudaGetErrorString(err));
+        if (fwht_logging_enabled()) fprintf(stderr, "Tensor Core launch failed for n=%zu, batch=%zu: %s\n", n, batch_size, cudaGetErrorString(err));
         return FWHT_ERROR_CUDA;
     }
 
     err = cudaDeviceSynchronize();
     if (err != cudaSuccess) {
-        fprintf(stderr, "cudaDeviceSynchronize failed: %s\n", cudaGetErrorString(err));
+        if (fwht_logging_enabled()) fprintf(stderr, "cudaDeviceSynchronize failed: %s\n", cudaGetErrorString(err));
         return FWHT_ERROR_CUDA;
     }
     
@@ -3363,47 +3012,15 @@ int fwht_batch_f16_cuda_device_tensorcore(const uint16_t* d_in, uint16_t* d_out,
  * ========================================================================== */
 
 /* FP16 <-> FP32 conversion kernels */
-__global__ void fp16_to_fp32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, size_t n) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        uint16_t h = in[idx];
-        uint32_t sign = (h & 0x8000) << 16;
-        int32_t exp = (h >> 10) & 0x1F;
-        uint32_t mantissa = h & 0x3FF;
-        
-        uint32_t f_bits;
-        if (exp == 0) {
-            f_bits = sign;
-        } else if (exp == 31) {
-            f_bits = sign | 0x7F800000 | (mantissa << 13);
-        } else {
-            exp = exp - 15 + 127;
-            f_bits = sign | (exp << 23) | (mantissa << 13);
-        }
-        
-        out[idx] = __uint_as_float(f_bits);
-    }
+__global__ void fp16_to_fp32_kernel(const uint16_t* in, float* out, size_t n) {
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < n; idx += static_cast<size_t>(gridDim.x) * blockDim.x)
+        out[idx] = fp16_to_float(in[idx]);
 }
-
-__global__ void fp32_to_fp16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, size_t n) {
-    size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx < n) {
-        uint32_t f_bits = __float_as_uint(in[idx]);
-        uint32_t sign = (f_bits >> 16) & 0x8000;
-        int32_t exp = ((f_bits >> 23) & 0xFF) - 127 + 15;
-        uint32_t mantissa = (f_bits >> 13) & 0x3FF;
-        
-        uint16_t h;
-        if (exp <= 0) {
-            h = (uint16_t)sign;
-        } else if (exp >= 31) {
-            h = (uint16_t)(sign | 0x7C00);
-        } else {
-            h = (uint16_t)(sign | (exp << 10) | mantissa);
-        }
-        
-        out[idx] = h;
-    }
+__global__ void fp32_to_fp16_kernel(const float* in, uint16_t* out, size_t n) {
+    for (size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         idx < n; idx += static_cast<size_t>(gridDim.x) * blockDim.x)
+        out[idx] = float_to_fp16(in[idx]);
 }
 
 #ifdef __cplusplus
@@ -3413,17 +3030,19 @@ extern "C" {
 /* FP16 batch transform using conversion wrapper (FALLBACK)
  * Converts fp16 → fp32 → transform → fp16
  */
-int fwht_batch_f16_cuda_device_fallback(const void* d_in, void* d_out, 
+static fwht_status_t fwht_f16_fallback(const void* d_in, void* d_out,
                                 unsigned int n, unsigned int batch_size) {
-    if (!g_cuda_device_state.initialized) {
+    {
         fwht_status_t init_status = fwht_cuda_ensure_device_state();
         if (init_status != FWHT_SUCCESS) {
-            return -3;
+            return init_status;
         }
     }
     
+    if (!is_power_of_2(n) || batch_size == 0 ||
+        batch_size > SIZE_MAX / sizeof(float) / n) return FWHT_ERROR_INVALID_SIZE;
     if (d_in == NULL || d_out == NULL) {
-        return -1;
+        return FWHT_ERROR_NULL_POINTER;
     }
     
     const size_t total_elements = (size_t)n * batch_size;
@@ -3434,34 +3053,37 @@ int fwht_batch_f16_cuda_device_fallback(const void* d_in, void* d_out,
     float* d_temp = NULL;
     cudaError_t err = cudaMalloc(&d_temp, total_elements * sizeof(float));
     if (err != cudaSuccess) {
-        return -4;
+        return err == cudaErrorMemoryAllocation ? FWHT_ERROR_OUT_OF_MEMORY
+                                               : fwht_cuda_report(err, __FILE__, __LINE__);
     }
     
     /* Convert fp16 -> fp32 */
     const int block_size = 256;
-    const int grid_size = (total_elements + block_size - 1) / block_size;
+    const unsigned int grid_size = static_cast<unsigned int>(std::min<size_t>(
+        (total_elements + block_size - 1) / block_size, CUDA_BATCH_LIMIT));
     fp16_to_fp32_kernel<<<grid_size, block_size>>>(d_in_f16, d_temp, total_elements);
     
     err = cudaGetLastError();
     if (err != cudaSuccess) {
         cudaFree(d_temp);
-        return -4;
+        return fwht_cuda_report(err, __FILE__, __LINE__);
     }
     
     /* Execute FWHT using existing fp32 kernel */
     fwht_status_t status = fwht_batch_f32_cuda_device(d_temp, n, batch_size);
     if (status != FWHT_SUCCESS) {
         cudaFree(d_temp);
-        return -4;
+        return status;
     }
     
     /* Convert fp32 -> fp16 */
     fp32_to_fp16_kernel<<<grid_size, block_size>>>(d_temp, d_out_f16, total_elements);
     
     err = cudaGetLastError();
-    cudaFree(d_temp);
-    
-    return (err == cudaSuccess) ? 0 : -4;
+    if (err == cudaSuccess) err = cudaDeviceSynchronize();
+    cudaError_t free_error = cudaFree(d_temp);
+    if (err == cudaSuccess) err = free_error;
+    return err == cudaSuccess ? FWHT_SUCCESS : fwht_cuda_report(err, __FILE__, __LINE__);
 }
 
 /* Smart dispatcher: tries Tensor Core, falls back to conversion wrapper
@@ -3472,17 +3094,17 @@ int fwht_batch_f16_cuda_device_fallback(const void* d_in, void* d_out,
  *   3. If both true → use Tensor Core path
  *   4. Otherwise → use conversion wrapper (safe, always works)
  */
-int fwht_batch_f16_cuda_device(const void* d_in, void* d_out, 
-                                unsigned int n, unsigned int batch_size) {
-    if (!g_cuda_device_state.initialized) {
+fwht_status_t fwht_f16_cuda_device(const void* d_in, void* d_out,
+                                size_t n, size_t batch_size) {
+    if (!d_in || !d_out) return FWHT_ERROR_NULL_POINTER;
+    if (batch_size == 0) return FWHT_ERROR_INVALID_ARGUMENT;
+    if (n > UINT_MAX || batch_size > UINT_MAX || !is_power_of_2(n) ||
+        n > SIZE_MAX / sizeof(float) / batch_size) return FWHT_ERROR_INVALID_SIZE;
+    {
         fwht_status_t init_status = fwht_cuda_ensure_device_state();
         if (init_status != FWHT_SUCCESS) {
-            return -3;
+            return init_status;
         }
-    }
-    
-    if (d_in == NULL || d_out == NULL) {
-        return -1;
     }
     
     /* Check if Tensor Cores are available and size is supported */
@@ -3500,9 +3122,10 @@ int fwht_batch_f16_cuda_device(const void* d_in, void* d_out,
         int result = fwht_batch_f16_cuda_device_tensorcore(
             (const uint16_t*)d_in, (uint16_t*)d_out, n, batch_size);
         if (result == FWHT_SUCCESS) {
-            return 0;
+            return FWHT_SUCCESS;
         }
-        fprintf(stderr, "[libfwht] Tensor Core kernel failed (err=%d); falling back to fp16 conversion path.\n", result);
+        if (result != FWHT_ERROR_INVALID_SIZE) return static_cast<fwht_status_t>(result);
+        if (fwht_logging_enabled()) fprintf(stderr, "[libfwht] Tensor Core kernel failed (err=%d); falling back to fp16 conversion path.\n", result);
         fwht_tensorcore_log_unavailable("kernel failure", compute_cap, n);
         // Fall through to fallback if Tensor Core path fails
     } else {
@@ -3512,9 +3135,48 @@ int fwht_batch_f16_cuda_device(const void* d_in, void* d_out,
     }
     
     /* Fallback: use conversion wrapper (fp16->fp32->FWHT->fp16) */
-    return fwht_batch_f16_cuda_device_fallback(d_in, d_out, n, batch_size);
+    return fwht_f16_fallback(d_in, d_out, static_cast<unsigned int>(n), static_cast<unsigned int>(batch_size));
+}
+
+/* Preserve the legacy ABI and its documented negative integer codes. */
+static int fwht_f16_legacy_status(fwht_status_t status) {
+    switch (status) {
+        case FWHT_SUCCESS: return 0;
+        case FWHT_ERROR_NULL_POINTER: return -1;
+        case FWHT_ERROR_INVALID_ARGUMENT:
+        case FWHT_ERROR_INVALID_SIZE: return -2;
+        case FWHT_ERROR_BACKEND_UNAVAILABLE: return -3;
+        default: return -4;
+    }
+}
+int fwht_batch_f16_cuda_device(const void* d_in, void* d_out,
+                              unsigned int n, unsigned int batch_size) {
+    return fwht_f16_legacy_status(fwht_f16_cuda_device(d_in, d_out, n, batch_size));
+}
+int fwht_batch_f16_cuda_device_fallback(const void* d_in, void* d_out,
+                                       unsigned int n, unsigned int batch_size) {
+    return fwht_f16_legacy_status(fwht_f16_fallback(d_in, d_out, n, batch_size));
 }
 
 #ifdef __cplusplus
 }
 #endif
+
+extern "C" bool fwht_cuda_available(void) {
+    int count = 0;
+    return cudaGetDeviceCount(&count) == cudaSuccess && count > 0;
+}
+
+extern "C" void fwht_gpu_release_caches(void) {
+    {
+        fwht_lock_guard lock(&g_boolean_mutex);
+        fwht_gpu_boolean_context_destroy(g_fwht_boolean_context);
+        g_fwht_boolean_context = NULL;
+    }
+    {
+        fwht_lock_guard lock(&g_mask_mutex);
+        fwht_gpu_mask_corr_workspace_destroy();
+    }
+    fwht_sbox_gpu_release_cache();
+    fwht_cuda_lat_direct_release_cache();
+}

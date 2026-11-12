@@ -26,7 +26,7 @@ static int expect_text(const char* label, const char* actual, const char* expect
 
 int main(void) {
     speck32_linear_sweep_options_t options;
-    speck32_sweep_top_entry_t entries[1];
+    sweep_top_entry_t entries[1];
     discovery_v2_entry_t v2_entries[2];
     const double values[3] = {0.0, -0.25, 0.125};
     const double raw_values[4] = {0.0, 0.0, -64.0, 16.0};
@@ -58,7 +58,7 @@ int main(void) {
     options.top_k = 1u;
     options.v2_top_k = 2u;
     options.selector_max_weight = 2u;
-    options.discovery_mode = SPECK32_SWEEP_DISCOVERY_STABLE;
+    options.discovery_mode = SWEEP_DISCOVERY_STABLE;
 
     {
         char* argv[] = {
@@ -90,7 +90,7 @@ int main(void) {
 
         if (speck32_linear_sweep_parse_options(
                 (int)(sizeof(argv) / sizeof(argv[0])), argv, &options) != 0 ||
-            options.discovery_mode != SPECK32_SWEEP_DISCOVERY_LOWER_TAIL ||
+            options.discovery_mode != SWEEP_DISCOVERY_LOWER_TAIL ||
             fabs(options.tail_fraction - 0.20) > 1e-12) {
             fputs("lower-tail parsing mismatch\n", stderr);
             fclose(output);
@@ -107,7 +107,7 @@ int main(void) {
     options.top_k = 1u;
     options.v2_top_k = 2u;
     options.selector_max_weight = 2u;
-    options.discovery_mode = SPECK32_SWEEP_DISCOVERY_STABLE;
+    options.discovery_mode = SWEEP_DISCOVERY_STABLE;
 
 #ifndef USE_CUDA
     if (speck32_exact_gpu_linear_sweep_chunk_aux(
@@ -129,7 +129,7 @@ int main(void) {
     }
 #endif
 
-    derived_output = speck32_sweep_default_derived_csv_output("linear.csv", "_zc.csv");
+    derived_output = sweep_default_derived_csv_output("linear.csv", "_zc.csv");
     if (derived_output == NULL || !expect_text("derived output", derived_output, "linear_zc.csv")) {
         free(derived_output);
         fclose(output);
@@ -137,8 +137,8 @@ int main(void) {
     }
     free(derived_output);
 
-    speck32_sweep_initialize_auxiliary(zero_survivors, min_walsh_v2, key_count_at_min_v2, 4u);
-    speck32_sweep_update_auxiliary(zero_survivors, min_walsh_v2, key_count_at_min_v2, raw_values, 4u);
+    sweep_initialize_auxiliary(zero_survivors, min_walsh_v2, key_count_at_min_v2, 4u);
+    sweep_update_auxiliary(zero_survivors, min_walsh_v2, key_count_at_min_v2, raw_values, 4u);
     if ((zero_survivors[0] & (UINT64_C(1) << 1u)) == 0u ||
         (zero_survivors[0] & (UINT64_C(1) << 2u)) != 0u ||
         min_walsh_v2[1] != DISCOVERY_V2_UNSEEN || min_walsh_v2[2] != 6u ||
@@ -160,13 +160,13 @@ int main(void) {
         fclose(output);
         return 1;
     }
-    speck32_sweep_initialize_lower_tail(lower_tail, 2u, 3u);
-    speck32_sweep_accumulate_lower_tail(lower_tail, 2u, lower_tail_values_one, 3u);
-    speck32_sweep_accumulate_lower_tail(lower_tail, 2u, lower_tail_values_two, 3u);
-    speck32_sweep_accumulate_lower_tail(lower_tail, 2u, lower_tail_values_three, 3u);
-    speck32_sweep_collect_lower_tail_top_entries(lower_tail, 2u, 3u, 0u, 1u, entries);
+    sweep_initialize_lower_tail(lower_tail, 2u, 3u);
+    sweep_accumulate_lower_tail(lower_tail, 2u, lower_tail_values_one, 3u);
+    sweep_accumulate_lower_tail(lower_tail, 2u, lower_tail_values_two, 3u);
+    sweep_accumulate_lower_tail(lower_tail, 2u, lower_tail_values_three, 3u);
+    sweep_collect_lower_tail_top_entries(lower_tail, 2u, 3u, 0u, 1u, entries);
     if (entries[0].mask != UINT32_C(2) ||
-        fabs(entries[0].score - 5.5 / SPECK32_SWEEP_STABLE_SCALE) > 1e-12) {
+        fabs(entries[0].score - 5.5 / SWEEP_STABLE_SCALE) > 1e-12) {
         fputs("lower-tail aggregation mismatch\n", stderr);
         fclose(output);
         return 1;
@@ -187,7 +187,7 @@ int main(void) {
         return 1;
     }
 
-    options.discovery_mode = SPECK32_SWEEP_DISCOVERY_LOWER_TAIL;
+    options.discovery_mode = SWEEP_DISCOVERY_LOWER_TAIL;
     options.key_count = 3u;
     options.tail_fraction = 0.5;
     options.tail_key_count = 2u;
@@ -206,11 +206,11 @@ int main(void) {
         return 1;
     }
 
-    options.discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+    options.discovery_mode = SWEEP_DISCOVERY_RMS;
     options.key_count = 2u;
     options.tail_fraction = 0.0;
     options.tail_key_count = 0u;
-    if (speck32_sweep_parse_discovery_mode("max-abs", &options.discovery_mode)) {
+    if (sweep_parse_discovery_mode("max-abs", &options.discovery_mode)) {
         fputs("max-abs discovery mode was accepted\n", stderr);
         fclose(output);
         return 1;

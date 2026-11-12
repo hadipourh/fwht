@@ -9,7 +9,7 @@
 #define USE_CUDA
 #endif
 
-#include "../../src/fwht_internal.h"
+#include "fwht_cuda.h"
 #include "simon32_exact.h"
 
 #include <cuda_runtime.h>
@@ -2442,9 +2442,9 @@ static bool simon32_should_use_direct_dl_histogram(
 extern "C" {
 #endif
 
-void fwht_simon32_gpu_context_destroy(simon32_exact_gpu_context_t* ctx);
+void fwhtc_simon32_gpu_context_destroy(simon32_exact_gpu_context_t* ctx);
 
-simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_length,
+simon32_exact_gpu_context_t* fwhtc_simon32_gpu_context_create(size_t spectrum_length,
                                                              size_t max_chunk_size,
                                                              size_t max_top_k,
                                                              int gpu_device) {
@@ -2462,7 +2462,7 @@ simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_len
         return NULL;
     }
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         fprintf(stderr, "Simon32 GPU context: unable to select CUDA device %d (%s).\n",
                 gpu_device, fwht_error_string(status));
@@ -2503,14 +2503,14 @@ simon32_exact_gpu_context_t* fwht_simon32_gpu_context_create(size_t spectrum_len
 
     status = simon32_prepare_common_buffers(ctx, max_chunk_size, max_top_k, false, false, false, false);
     if (status != FWHT_SUCCESS) {
-        fwht_simon32_gpu_context_destroy(ctx);
+        fwhtc_simon32_gpu_context_destroy(ctx);
         return NULL;
     }
 
     return ctx;
 }
 
-void fwht_simon32_gpu_context_destroy(simon32_exact_gpu_context_t* ctx) {
+void fwhtc_simon32_gpu_context_destroy(simon32_exact_gpu_context_t* ctx) {
     if (ctx == NULL) {
         return;
     }
@@ -2653,7 +2653,7 @@ static fwht_status_t simon32_gpu_linear_sweep_chunk_mode(simon32_exact_gpu_conte
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
 
-    status = fwht_cuda_select_device(ctx->gpu_device);
+    status = fwht_gpu_select_device(ctx->gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -2982,7 +2982,7 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
         return FWHT_ERROR_INVALID_SIZE;
     }
 
-    status = fwht_cuda_select_device(ctx->gpu_device);
+    status = fwht_gpu_select_device(ctx->gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -3340,7 +3340,7 @@ static fwht_status_t simon32_gpu_dl_sweep_chunk_mode(simon32_exact_gpu_context_t
     return simon32_copy_topk_to_host(ctx, difference_count, top_k, out_top_entries);
 }
 
-fwht_status_t fwht_simon32_gpu_dl_window_topk(
+fwht_status_t fwhtc_simon32_gpu_dl_window_topk(
     const simon32_exact_key_t* schedules,
     size_t key_count,
     uint32_t input_difference,
@@ -3374,7 +3374,7 @@ fwht_status_t fwht_simon32_gpu_dl_window_topk(
         }
     }
 
-    ctx = fwht_simon32_gpu_context_create(static_cast<size_t>(kSimonBlockDomainSize),
+    ctx = fwhtc_simon32_gpu_context_create(static_cast<size_t>(kSimonBlockDomainSize),
                                           1u,
                                           top_k,
                                           gpu_device);
@@ -3515,7 +3515,7 @@ fwht_status_t fwht_simon32_gpu_dl_window_topk(
     status = simon32_copy_topk_to_host(ctx, 1u, top_k, out_top_entries);
 
 cleanup:
-    fwht_simon32_gpu_context_destroy(ctx);
+    fwhtc_simon32_gpu_context_destroy(ctx);
     return status;
 }
 
@@ -3557,7 +3557,7 @@ static fwht_status_t simon32_gpu_boomerang_linear_sweep_chunk_mode(
 
     n = static_cast<uint64_t>(ctx->spectrum_length);
     grid_x = simon32_choose_grid_x(ctx, n, 32u, 512u);
-    status = fwht_cuda_select_device(ctx->gpu_device);
+    status = fwht_gpu_select_device(ctx->gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -3703,7 +3703,7 @@ static fwht_status_t simon32_gpu_boomerang_linear_sweep_chunk_mode(
     return simon32_copy_topk_to_host(ctx, pair_count, top_k, out_top_entries);
 }
 
-fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_topk(simon32_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_simon32_gpu_linear_sweep_chunk_topk(simon32_exact_gpu_context_t* ctx,
                                                         unsigned int rounds,
                                                         const uint64_t* master_keys,
                                                         size_t key_count,
@@ -3721,7 +3721,7 @@ fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_topk(simon32_exact_gpu_context
                                                 false, NULL, 0u, 0u, NULL);
 }
 
-fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_simon32_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_context_t* ctx,
                                                     unsigned int rounds,
                                                     const uint64_t* master_keys,
                                                     size_t key_count,
@@ -3739,7 +3739,7 @@ fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_topk(simon32_exact_gpu_context_t* 
                                             false, false, 0u, NULL, NULL, NULL);
 }
 
-fwht_status_t fwht_simon32_gpu_boomerang_linear_sweep_chunk_topk(
+fwht_status_t fwhtc_simon32_gpu_boomerang_linear_sweep_chunk_topk(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -3757,7 +3757,7 @@ fwht_status_t fwht_simon32_gpu_boomerang_linear_sweep_chunk_topk(
         static_cast<SimonDiscoveryMode>(discovery_mode));
 }
 
-fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux(
+fwht_status_t fwhtc_simon32_gpu_linear_sweep_chunk_aux(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -3780,7 +3780,7 @@ fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux(
         true, out_zero_survivors, zero_words_per_selector, v2_top_k, out_v2_entries);
 }
 
-fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux(
+fwht_status_t fwhtc_simon32_gpu_dl_sweep_chunk_aux(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -3803,7 +3803,7 @@ fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux(
         false, false, 0u, NULL, NULL, NULL);
 }
 
-fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_stable(simon32_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_simon32_gpu_linear_discovery_chunk_stable(simon32_exact_gpu_context_t* ctx,
                                                               unsigned int rounds,
                                                               const uint64_t* master_keys,
                                                               size_t key_count,
@@ -3821,7 +3821,7 @@ fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_stable(simon32_exact_gpu_c
                                                 false, NULL, 0u, 0u, NULL);
 }
 
-fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_lower_tail(
+fwht_status_t fwhtc_simon32_gpu_linear_discovery_chunk_lower_tail(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -3841,7 +3841,7 @@ fwht_status_t fwht_simon32_gpu_linear_discovery_chunk_lower_tail(
                                                 false, NULL, 0u, 0u, NULL);
 }
 
-fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux_lower_tail(
+fwht_status_t fwhtc_simon32_gpu_linear_sweep_chunk_aux_lower_tail(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -3864,7 +3864,7 @@ fwht_status_t fwht_simon32_gpu_linear_sweep_chunk_aux_lower_tail(
         out_v2_entries);
 }
 
-fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_stable(simon32_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_simon32_gpu_dl_discovery_chunk_stable(simon32_exact_gpu_context_t* ctx,
                                                           unsigned int rounds,
                                                           const uint64_t* master_keys,
                                                           size_t key_count,
@@ -3882,7 +3882,7 @@ fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_stable(simon32_exact_gpu_conte
                                             false, false, 0u, NULL, NULL, NULL);
 }
 
-fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_lower_tail(
+fwht_status_t fwhtc_simon32_gpu_dl_discovery_chunk_lower_tail(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -3902,7 +3902,7 @@ fwht_status_t fwht_simon32_gpu_dl_discovery_chunk_lower_tail(
                                             false, false, 0u, NULL, NULL, NULL);
 }
 
-fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
+fwht_status_t fwhtc_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -3925,7 +3925,7 @@ fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_lower_tail(
         false, false, 0u, NULL, NULL, NULL);
 }
 
-fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_ddt(
+fwht_status_t fwhtc_simon32_gpu_dl_sweep_chunk_aux_ddt(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -3957,7 +3957,7 @@ fwht_status_t fwht_simon32_gpu_dl_sweep_chunk_aux_ddt(
         out_ddt_v2_entries, out_ddt_zero_entries, out_ddt_zero_counts, histogram_mode);
 }
 
-size_t fwht_simon32_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {
+size_t fwhtc_simon32_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {
     cudaDeviceProp props;
     unsigned int stage_blocks;
     size_t candidate_count;
@@ -3965,7 +3965,7 @@ size_t fwht_simon32_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t 
 
     if (selector_count == 0u || v2_top_k == 0u || v2_top_k > kV2TopKMax ||
         cudaGetDevice(&gpu_device) != cudaSuccess ||
-        fwht_cuda_select_device(gpu_device) != FWHT_SUCCESS ||
+        fwht_gpu_select_device(gpu_device) != FWHT_SUCCESS ||
         cudaGetDeviceProperties(&props, gpu_device) != cudaSuccess) {
         return 0u;
     }
@@ -3984,7 +3984,7 @@ size_t fwht_simon32_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t 
     return (candidate_count + v2_top_k) * sizeof(SimonGpuV2Candidate);
 }
 
-fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_t* ctx,
+fwht_status_t fwhtc_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_t* ctx,
                                                        unsigned int rounds,
                                                        const uint64_t* master_keys,
                                                        size_t key_count,
@@ -4011,7 +4011,7 @@ fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_
     }
 
     if (ctx != NULL) {
-        status = fwht_cuda_select_device(ctx->gpu_device);
+        status = fwht_gpu_select_device(ctx->gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -4032,7 +4032,7 @@ fwht_status_t fwht_simon32_gpu_dl_pinned_coefficients(simon32_exact_gpu_context_
         d_round_keys = ctx->d_round_keys;
         d_scalar_sum = ctx->d_scalar_sum;
     } else {
-        status = fwht_cuda_select_device(gpu_device);
+        status = fwht_gpu_select_device(gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -4122,7 +4122,7 @@ cleanup:
     return status;
 }
 
-fwht_status_t fwht_simon32_gpu_linear_pinned_correlations(
+fwht_status_t fwhtc_simon32_gpu_linear_pinned_correlations(
     simon32_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -4143,7 +4143,7 @@ fwht_status_t fwht_simon32_gpu_linear_pinned_correlations(
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     if (ctx != NULL) {
-        status = fwht_cuda_select_device(ctx->gpu_device);
+        status = fwht_gpu_select_device(ctx->gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -4163,7 +4163,7 @@ fwht_status_t fwht_simon32_gpu_linear_pinned_correlations(
         d_round_keys = ctx->d_round_keys;
         d_scalar_sum = ctx->d_scalar_sum;
     } else {
-        status = fwht_cuda_select_device(gpu_device);
+        status = fwht_gpu_select_device(gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }

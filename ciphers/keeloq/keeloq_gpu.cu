@@ -5,7 +5,7 @@
 #define USE_CUDA
 #endif
 
-#include "../../src/fwht_internal.h"
+#include "fwht_cuda.h"
 #include "keeloq_exact.h"
 
 #include <cuda_runtime.h>
@@ -250,7 +250,7 @@ static fwht_status_t keeloq_gpu_build_codebook(const keeloq_exact_key_t* schedul
     }
     keeloq_gpu_pack_key(schedule->master_key, host_round_keys);
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -337,7 +337,7 @@ static fwht_status_t keeloq_gpu_cube_output_xor(const keeloq_exact_key_t* schedu
     }
     keeloq_gpu_pack_key(schedule->master_key, host_round_keys);
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -455,7 +455,7 @@ static fwht_status_t keeloq_gpu_cube_divisibility(
         }
     }
 
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return status;
     }
@@ -614,21 +614,21 @@ cleanup:
 
 extern "C" {
 
-fwht_status_t fwht_keeloq_gpu_build_forward_codebook(const keeloq_exact_key_t* schedule,
+fwht_status_t fwhtc_keeloq_gpu_build_forward_codebook(const keeloq_exact_key_t* schedule,
                                                        uint32_t* codebook,
                                                        size_t codebook_length,
                                                        int gpu_device) {
     return keeloq_gpu_build_codebook(schedule, codebook, codebook_length, gpu_device, false);
 }
 
-fwht_status_t fwht_keeloq_gpu_build_inverse_codebook(const keeloq_exact_key_t* schedule,
+fwht_status_t fwhtc_keeloq_gpu_build_inverse_codebook(const keeloq_exact_key_t* schedule,
                                                        uint32_t* codebook,
                                                        size_t codebook_length,
                                                        int gpu_device) {
     return keeloq_gpu_build_codebook(schedule, codebook, codebook_length, gpu_device, true);
 }
 
-fwht_status_t fwht_keeloq_gpu_cube_output_xor(const keeloq_exact_key_t* schedule,
+fwht_status_t fwhtc_keeloq_gpu_cube_output_xor(const keeloq_exact_key_t* schedule,
                                                 uint32_t cube_base,
                                                 uint32_t cube_mask,
                                                 uint32_t* out_output_xor,
@@ -640,7 +640,7 @@ fwht_status_t fwht_keeloq_gpu_cube_output_xor(const keeloq_exact_key_t* schedule
                                        gpu_device);
 }
 
-fwht_status_t fwht_keeloq_gpu_cube_divisibility(
+fwht_status_t fwhtc_keeloq_gpu_cube_divisibility(
     const keeloq_exact_key_t* schedules,
     size_t key_count,
     uint32_t cube_base,

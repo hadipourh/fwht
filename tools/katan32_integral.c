@@ -11,7 +11,7 @@
 
 static unsigned int katan32_integral_start_round;
 
-static uint64_t simon32_integral_splitmix64_next(uint64_t* state);
+static uint64_t integral_splitmix64_next(uint64_t* state);
 
 static int katan32_integral_hex_digit(char value) {
     if (value >= '0' && value <= '9') {
@@ -73,8 +73,8 @@ static void katan32_integral_write_key(FILE* output,
 
 static void katan32_integral_random_key(uint64_t* state,
                                         uint8_t out_key[KATAN32_EXACT_KEY_BYTES]) {
-    uint64_t low = simon32_integral_splitmix64_next(state);
-    const uint64_t high = simon32_integral_splitmix64_next(state);
+    uint64_t low = integral_splitmix64_next(state);
+    const uint64_t high = integral_splitmix64_next(state);
     unsigned int index;
 
     for (index = 0u; index < 8u; ++index) {
@@ -107,38 +107,38 @@ static int katan32_integral_init_schedule(katan32_exact_key_t* schedule,
                                   rounds);
 }
 
-#define SIMON32_INTEGRAL_CIPHER_HEADER "../ciphers/katan/katan32_exact.h"
-#define SIMON32_INTEGRAL_CIPHER_NAME "KATAN32"
-#define SIMON32_INTEGRAL_ROUNDS_RANGE "[1, 254 - start-round]"
-#define SIMON32_INTEGRAL_OPTIONS_EXTRA_FIELDS \
+#define INTEGRAL_CIPHER_HEADER "../ciphers/katan/katan32_exact.h"
+#define INTEGRAL_CIPHER_NAME "KATAN32"
+#define INTEGRAL_ROUNDS_RANGE "[1, 254 - start-round]"
+#define INTEGRAL_OPTIONS_EXTRA_FIELDS \
     uint8_t key_bytes[KATAN32_EXACT_KEY_BYTES];
-#define SIMON32_INTEGRAL_PARSE_KEY(text, options) \
+#define INTEGRAL_PARSE_KEY(text, options) \
     katan32_integral_parse_key((text), (options)->key_bytes)
-#define SIMON32_INTEGRAL_WRITE_SINGLE_KEY(output, options) \
+#define INTEGRAL_WRITE_SINGLE_KEY(output, options) \
     katan32_integral_write_key((output), (options)->key_bytes)
-#define SIMON32_INTEGRAL_INIT_SCHEDULE(schedule, options, random_state) \
+#define INTEGRAL_INIT_SCHEDULE(schedule, options, random_state) \
     katan32_integral_init_schedule((schedule), \
                                    (options)->key_is_set, \
                                    (options)->key_bytes, \
                                    (random_state), \
                                    (options)->rounds)
-#define SIMON32_INTEGRAL_CSV_EXTRA_HEADER "start_round,"
-#define SIMON32_INTEGRAL_CSV_EXTRA_FIELDS(output, options) \
+#define INTEGRAL_CSV_EXTRA_HEADER "start_round,"
+#define INTEGRAL_CSV_EXTRA_FIELDS(output, options) \
     fprintf((output), "%u,", katan32_integral_start_round)
-#define SIMON32_INTEGRAL_REPORT_EXTRA(output) \
+#define INTEGRAL_REPORT_EXTRA(output) \
     fprintf((output), "start-round: %u\n", katan32_integral_start_round)
-#define SIMON32_EXACT_BLOCK_BITS KATAN32_EXACT_BLOCK_BITS
-#define simon32_exact_key_t katan32_exact_key_t
-#define simon32_exact_rounds_supported katan32_integral_rounds_supported
-#define simon32_exact_hamming_weight katan32_exact_hamming_weight
-#define simon32_exact_domain_size katan32_exact_domain_size
-#define simon32_exact_required_spectrum_bytes katan32_exact_required_spectrum_bytes
-#define simon32_exact_cube_output_xor katan32_exact_cube_output_xor
-#define simon32_exact_cube_output_histogram katan32_exact_cube_output_histogram
-#define simon32_exact_gpu_cube_divisibility katan32_exact_gpu_cube_divisibility
-#define simon32_exact_gpu_cube_output_xor katan32_exact_gpu_cube_output_xor
+#define INTEGRAL_BLOCK_BITS KATAN32_EXACT_BLOCK_BITS
+#define INTEGRAL_OP_KEY_T katan32_exact_key_t
+#define INTEGRAL_OP_ROUNDS_SUPPORTED katan32_integral_rounds_supported
+#define INTEGRAL_OP_HAMMING_WEIGHT katan32_exact_hamming_weight
+#define INTEGRAL_OP_DOMAIN_SIZE katan32_exact_domain_size
+#define INTEGRAL_OP_REQUIRED_SPECTRUM_BYTES katan32_exact_required_spectrum_bytes
+#define INTEGRAL_OP_CUBE_OUTPUT_XOR katan32_exact_cube_output_xor
+#define INTEGRAL_OP_CUBE_OUTPUT_HISTOGRAM katan32_exact_cube_output_histogram
+#define INTEGRAL_OP_GPU_CUBE_DIVISIBILITY katan32_exact_gpu_cube_divisibility
+#define INTEGRAL_OP_GPU_CUBE_OUTPUT_XOR katan32_exact_gpu_cube_output_xor
 #define main katan32_integral_engine_main
-#include "simon32_integral.c"
+#include "integral_cli_template.h"
 #undef main
 
 static int katan32_integral_parse_start_round(const char* text, unsigned int* out_start_round) {

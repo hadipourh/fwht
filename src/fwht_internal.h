@@ -32,6 +32,7 @@ extern "C" {
 
 /* Internal backend selection helpers. */
 fwht_backend_t fwht_recommend_batch_backend(size_t n, size_t batch_size);
+bool fwht_logging_enabled(void);
 
 /* ============================================================================
  * CPU SIMD Extensions
@@ -46,6 +47,8 @@ void fwht_butterfly_i32_avx2(int32_t* data, size_t n);
  * ============================================================================ */
 
 #ifdef USE_CUDA
+bool fwht_cuda_available(void);
+void fwht_sbox_gpu_release_cache(void);
 #if defined(__GNUC__)
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"

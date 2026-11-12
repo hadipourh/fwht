@@ -11,7 +11,7 @@
 #include "chilow32_cli_common.h"
 #include "../ciphers/chilow/chilow32_exact.h"
 #include "discovery_zc_v2.h"
-#include "speck32_sweep_common.h"
+#include "sweep_common.h"
 
 typedef enum {
     CHILOW32_SWEEP_LINEAR,
@@ -44,7 +44,7 @@ typedef struct {
     const char* ddt_v2_csv_output_path;
     const char* ddt_zero_csv_output_path;
     const char* selectors_file_path;
-    speck32_sweep_discovery_mode_t discovery_mode;
+    sweep_discovery_mode_t discovery_mode;
     bool key_is_set;
     bool key_count_is_set;
     bool seed_is_set;
@@ -65,7 +65,7 @@ typedef struct {
 static int chilow32_sweep_parse_u32(const char* text, uint32_t* out_value) {
     uint64_t value;
 
-    if (!speck32_sweep_parse_u64_hex(text, &value) || value > UINT32_MAX) return 0;
+    if (!sweep_parse_u64_hex(text, &value) || value > UINT32_MAX) return 0;
     *out_value = (uint32_t)value;
     return 1;
 }
@@ -73,7 +73,7 @@ static int chilow32_sweep_parse_u32(const char* text, uint32_t* out_value) {
 static int chilow32_sweep_parse_rounds(const char* text, unsigned int* out_value) {
     size_t value;
 
-    if (!speck32_sweep_parse_unsigned_size(text, &value) || value > UINT_MAX) return 0;
+    if (!sweep_parse_unsigned_size(text, &value) || value > UINT_MAX) return 0;
     *out_value = (unsigned int)value;
     return 1;
 }
@@ -108,7 +108,7 @@ static int chilow32_sweep_parse_options(int argc,
     options->selector_max_weight = 2u;
     options->fixed_input_side = true;
     options->backend = FWHT_BACKEND_AUTO;
-    options->discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+    options->discovery_mode = SWEEP_DISCOVERY_RMS;
 
     for (index = 1; index < argc; ++index) {
         const char* argument = argv[index];
@@ -134,20 +134,20 @@ static int chilow32_sweep_parse_options(int argc,
         if (strcmp(argument, "--rounds") == 0) {
             if (!chilow32_sweep_parse_rounds(argv[index], &options->rounds)) return -1;
         } else if (strcmp(argument, "--key-high") == 0) {
-            if (!speck32_sweep_parse_u64_hex(argv[index], &options->parameters.key_high)) return -1;
+            if (!sweep_parse_u64_hex(argv[index], &options->parameters.key_high)) return -1;
             options->key_high_is_set = true;
         } else if (strcmp(argument, "--key-low") == 0) {
-            if (!speck32_sweep_parse_u64_hex(argv[index], &options->parameters.key_low)) return -1;
+            if (!sweep_parse_u64_hex(argv[index], &options->parameters.key_low)) return -1;
             options->key_low_is_set = true;
         } else if (strcmp(argument, "--tweak") == 0) {
-            if (!speck32_sweep_parse_u64_hex(argv[index], &options->parameters.tweak)) return -1;
+            if (!sweep_parse_u64_hex(argv[index], &options->parameters.tweak)) return -1;
             options->tweak_is_set = true;
         } else if (strcmp(argument, "--num-keys") == 0) {
-            if (!speck32_sweep_parse_unsigned_size(argv[index], &options->key_count) ||
+            if (!sweep_parse_unsigned_size(argv[index], &options->key_count) ||
                 options->key_count == 0u) return -1;
             options->key_count_is_set = true;
         } else if (strcmp(argument, "--seed") == 0) {
-            if (!speck32_sweep_parse_u64_hex(argv[index], &options->seed)) return -1;
+            if (!sweep_parse_u64_hex(argv[index], &options->seed)) return -1;
             options->seed_is_set = true;
         } else if (strcmp(argument, "--fixed-side") == 0 && kind == CHILOW32_SWEEP_LINEAR) {
             if (strcmp(argv[index], "input") == 0) options->fixed_input_side = true;
@@ -166,7 +166,7 @@ static int chilow32_sweep_parse_options(int argc,
         } else if (strcmp(argument, "--v2-csv-output") == 0) {
             options->v2_csv_output_path = argv[index];
         } else if (strcmp(argument, "--v2-top") == 0) {
-            if (!speck32_sweep_parse_unsigned_size(argv[index], &options->v2_top_k) ||
+            if (!sweep_parse_unsigned_size(argv[index], &options->v2_top_k) ||
                 options->v2_top_k == 0u) return -1;
             options->v2_top_is_set = true;
         } else if (strcmp(argument, "--ddt-v2-csv-output") == 0 && kind == CHILOW32_SWEEP_DL) {
@@ -174,23 +174,23 @@ static int chilow32_sweep_parse_options(int argc,
         } else if (strcmp(argument, "--ddt-zero-csv-output") == 0 && kind == CHILOW32_SWEEP_DL) {
             options->ddt_zero_csv_output_path = argv[index];
         } else if (strcmp(argument, "--ddt-top") == 0 && kind == CHILOW32_SWEEP_DL) {
-            if (!speck32_sweep_parse_unsigned_size(argv[index], &options->ddt_top_k) ||
+            if (!sweep_parse_unsigned_size(argv[index], &options->ddt_top_k) ||
                 options->ddt_top_k == 0u) return -1;
             options->ddt_top_is_set = true;
         } else if (strcmp(argument, "--top") == 0) {
-            if (!speck32_sweep_parse_unsigned_size(argv[index], &options->top_k) ||
+            if (!sweep_parse_unsigned_size(argv[index], &options->top_k) ||
                 options->top_k == 0u) return -1;
         } else if (strcmp(argument, "--chunk-size") == 0) {
-            if (!speck32_sweep_parse_unsigned_size(argv[index], &options->requested_chunk_size) ||
+            if (!sweep_parse_unsigned_size(argv[index], &options->requested_chunk_size) ||
                 options->requested_chunk_size == 0u) return -1;
         } else if (strcmp(argument, "--backend") == 0) {
-            if (!speck32_sweep_parse_backend(argv[index], &options->backend)) return -1;
+            if (!sweep_parse_backend(argv[index], &options->backend)) return -1;
         } else if (strcmp(argument, "--threads") == 0) {
-            if (!speck32_sweep_parse_nonnegative_int(argv[index], &options->num_threads)) return -1;
+            if (!sweep_parse_nonnegative_int(argv[index], &options->num_threads)) return -1;
         } else if (strcmp(argument, "--gpu-device") == 0) {
-            if (!speck32_sweep_parse_nonnegative_int(argv[index], &options->gpu_device)) return -1;
+            if (!sweep_parse_nonnegative_int(argv[index], &options->gpu_device)) return -1;
         } else if (strcmp(argument, "--discovery-mode") == 0) {
-            if (!speck32_sweep_parse_discovery_mode(argv[index], &options->discovery_mode)) return -1;
+            if (!sweep_parse_discovery_mode(argv[index], &options->discovery_mode)) return -1;
         } else {
             return -1;
         }
@@ -210,7 +210,7 @@ static int chilow32_sweep_parse_options(int argc,
         !chilow32_exact_rounds_supported(options->rounds) ||
         (options->selectors_file_path != NULL && options->selector_weight_is_set) ||
         (options->v2_top_is_set && options->v2_csv_output_path == NULL) ||
-        (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE &&
+        (options->discovery_mode == SWEEP_DISCOVERY_STABLE &&
          (options->csv_output_path == NULL || !options->key_count_is_set ||
           options->key_count < 2u)) ||
         (options->v2_csv_output_path != NULL && options->key_count_is_set &&
@@ -231,7 +231,7 @@ static int chilow32_sweep_parse_options(int argc,
         (options->backend == FWHT_BACKEND_GPU && options->use_codebook &&
          (options->ddt_v2_csv_output_path != NULL || options->ddt_zero_csv_output_path != NULL)))
         return -1;
-    return speck32_sweep_prepare_random_seed(options->key_count_is_set,
+    return sweep_prepare_random_seed(options->key_count_is_set,
                                               options->seed_is_set,
                                               &options->seed)
         ? 0
@@ -375,7 +375,7 @@ static void chilow32_sweep_write_rows(FILE* output,
                                    const chilow32_sweep_options_t* options,
                                    chilow32_sweep_kind_t kind,
                                    uint32_t selector,
-                                   const speck32_sweep_top_entry_t* entries,
+                                   const sweep_top_entry_t* entries,
                                    size_t entry_count,
                                    bool rms,
                                    bool stable) {
@@ -389,22 +389,22 @@ static void chilow32_sweep_write_rows(FILE* output,
         const char* metric_name = stable ? "mean_abs_minus_stddev" :
             rms ? "rms" : kind == CHILOW32_SWEEP_LINEAR ? "correlation" : "coefficient";
 
-        speck32_sweep_format_abs_power_of_two(entries[index].value,
+        sweep_format_abs_power_of_two(entries[index].value,
                                                absolute,
                                                sizeof(absolute));
         if (rms || stable) {
             strncpy(metric, absolute, sizeof(metric));
             metric[sizeof(metric) - 1u] = '\0';
         } else {
-            speck32_sweep_format_signed_power_of_two(entries[index].value,
+            sweep_format_signed_power_of_two(entries[index].value,
                                                       metric,
                                                       sizeof(metric));
         }
         if (stable) {
-            speck32_sweep_format_abs_power_of_two(entries[index].mean_abs,
+            sweep_format_abs_power_of_two(entries[index].mean_abs,
                                                    mean_absolute,
                                                    sizeof(mean_absolute));
-            speck32_sweep_format_abs_power_of_two(entries[index].stddev_abs,
+            sweep_format_abs_power_of_two(entries[index].stddev_abs,
                                                    standard_deviation,
                                                    sizeof(standard_deviation));
         }
@@ -462,7 +462,7 @@ static void chilow32_sweep_write_zc_entry(FILE* output,
                                        uint32_t selector,
                                        uint32_t free_mask) {
     chilow32_sweep_write_metadata_prefix(output, options,
-                                      options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE);
+                                      options->discovery_mode == SWEEP_DISCOVERY_STABLE);
     if (kind == CHILOW32_SWEEP_LINEAR) {
         fprintf(output,
                 "%s,0x%08" PRIx32 ",%u,0x%08" PRIx32 ",ZC_all_tested_keys_exact_zero\n",
@@ -485,7 +485,7 @@ static void chilow32_sweep_write_v2_entry(FILE* output,
                                        const discovery_v2_entry_t* entry,
                                        size_t rank) {
     chilow32_sweep_write_metadata_prefix(output, options,
-                                      options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE);
+                                      options->discovery_mode == SWEEP_DISCOVERY_STABLE);
     if (kind == CHILOW32_SWEEP_LINEAR) {
         fprintf(output,
                 "%s,0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%u,%u,walsh_divisible_by_2_power_all_tested_keys\n",
@@ -525,7 +525,7 @@ static void chilow32_sweep_write_ddt_v2_entry(FILE* output,
                                             const discovery_v2_entry_t* entry,
                                             size_t rank) {
     chilow32_sweep_write_metadata_prefix(output, options,
-                                      options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE);
+                                      options->discovery_mode == SWEEP_DISCOVERY_STABLE);
     fprintf(output,
             "0x%08" PRIx32 ",%u,%zu,0x%08" PRIx32 ",%u,%u,ddt_divisible_by_2_power_all_tested_keys\n",
             entry->fixed_mask,
@@ -541,7 +541,7 @@ static void chilow32_sweep_write_ddt_zero_entry(FILE* output,
                                              const discovery_v2_entry_t* entry,
                                              uint64_t total_zero_count) {
     chilow32_sweep_write_metadata_prefix(output, options,
-                                      options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE);
+                                      options->discovery_mode == SWEEP_DISCOVERY_STABLE);
     fprintf(output,
             "0x%08" PRIx32 ",%u,0x%08" PRIx32 ",%" PRIu64 ",DDT_all_tested_keys_exact_zero\n",
             entry->fixed_mask,
@@ -743,9 +743,9 @@ static void chilow32_sweep_print_plan(const chilow32_sweep_options_t* options,
     }
     printf("  selector working memory: %.2f GiB\n  codebook memory: %.2f GiB\n"
            "  minimum working memory: %.2f GiB\n",
-           speck32_sweep_bytes_to_gib(selector_bytes),
-           speck32_sweep_bytes_to_gib(codebook_bytes),
-           speck32_sweep_bytes_to_gib(total_bytes));
+           sweep_bytes_to_gib(selector_bytes),
+           sweep_bytes_to_gib(codebook_bytes),
+           sweep_bytes_to_gib(total_bytes));
     if (options->csv_output_path != NULL) printf("  ranking CSV: %s\n", options->csv_output_path);
     if (options->zc_csv_output_path != NULL) printf("  zero-correlation CSV: %s\n", options->zc_csv_output_path);
     if (options->v2_csv_output_path != NULL) printf("  2-adic CSV: %s (top %zu)\n",
@@ -833,7 +833,7 @@ int main(int argc, char** argv) {
         return parse_result > 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
     if (options.selectors_file_path != NULL) {
-        selectors_file_values = speck32_sweep_read_selectors_file(options.selectors_file_path,
+        selectors_file_values = sweep_read_selectors_file(options.selectors_file_path,
                                                                     &selector_count);
         if (selectors_file_values == NULL) {
             fputs("Unable to read ChiLow-32 selectors file.\n", stderr);
@@ -847,8 +847,8 @@ int main(int argc, char** argv) {
     spectrum_bytes = chilow32_exact_required_spectrum_bytes();
     key_count = options.key_count_is_set ? options.key_count : 1u;
     rms = options.csv_output_path != NULL && key_count > 1u &&
-        options.discovery_mode == SPECK32_SWEEP_DISCOVERY_RMS;
-    stable = options.discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE;
+        options.discovery_mode == SWEEP_DISCOVERY_RMS;
+    stable = options.discovery_mode == SWEEP_DISCOVERY_STABLE;
     need_ranking = options.csv_output_path != NULL;
     need_zc = options.zc_csv_output_path != NULL;
     need_v2 = options.v2_csv_output_path != NULL;
@@ -896,7 +896,7 @@ int main(int argc, char** argv) {
     selector_bytes = spectrum_bytes + accumulator_bytes + stable_bytes + zero_bytes + v2_bytes +
         ddt_zero_bytes + ddt_v2_bytes;
     options.chunk_size = options.requested_chunk_size == 0u
-        ? speck32_sweep_choose_auto_chunk_size(selector_count,
+        ? sweep_choose_auto_chunk_size(selector_count,
                                                 selector_bytes,
                                                 codebook_bytes,
                                                 4u)
@@ -927,8 +927,8 @@ int main(int argc, char** argv) {
         free(selectors_file_values);
         return EXIT_FAILURE;
     }
-    if (!options.unsafe_memory && speck32_sweep_detect_physical_memory_bytes() != 0u &&
-        total_bytes > speck32_sweep_detect_physical_memory_bytes()) {
+    if (!options.unsafe_memory && sweep_detect_physical_memory_bytes() != 0u &&
+        total_bytes > sweep_detect_physical_memory_bytes()) {
         fputs("Refusing ChiLow-32 selector sweep above detected physical memory; use --unsafe-memory to override.\n",
               stderr);
         free(selectors_file_values);
@@ -1156,7 +1156,7 @@ int main(int argc, char** argv) {
                         spectrum,
                         spectrum_length);
                     if (status == FWHT_SUCCESS) {
-                        speck32_sweep_update_discovery(
+                        sweep_update_discovery(
                             need_ddt_zero ? ddt_zero_survivors + local_index * zero_word_count : NULL,
                             need_ddt_v2 ? ddt_min_v2 + local_index * spectrum_length : NULL,
                             need_ddt_v2 ? ddt_key_count_at_min_v2 + local_index * spectrum_length : NULL,
@@ -1243,13 +1243,13 @@ int main(int argc, char** argv) {
         }
         for (size_t local_index = 0u; local_index < active_selector_count; ++local_index) {
             const uint32_t selector = selectors[selector_start + local_index];
-            speck32_sweep_top_entry_t* entries = NULL;
+            sweep_top_entry_t* entries = NULL;
 
             if (need_ranking) {
-                entries = (speck32_sweep_top_entry_t*)malloc(options.top_k * sizeof(*entries));
+                entries = (sweep_top_entry_t*)malloc(options.top_k * sizeof(*entries));
                 if (entries == NULL) goto cleanup;
                 if (stable) {
-                    speck32_sweep_collect_stable_top_entries(
+                    sweep_collect_stable_top_entries(
                         stable_mean_abs + local_index * spectrum_length,
                         stable_m2_abs + local_index * spectrum_length,
                         spectrum_length,
@@ -1266,7 +1266,7 @@ int main(int argc, char** argv) {
                                                spectrum_length,
                                                key_count);
                     }
-                    speck32_sweep_collect_top_entries(spectrum,
+                    sweep_collect_top_entries(spectrum,
                                                       spectrum_length,
                                                       kind == CHILOW32_SWEEP_DL ? 1u : 0u,
                                                       options.top_k,

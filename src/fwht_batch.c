@@ -20,23 +20,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-
-/* Portable aligned allocation for batch operations */
-static void* fwht_batch_aligned_alloc(size_t alignment, size_t size) {
-#if defined(_ISOC11_SOURCE) || (defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L)
-    return aligned_alloc(alignment, size);
-#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L
-    void* ptr = NULL;
-    if (posix_memalign(&ptr, alignment, size) == 0) {
-        return ptr;
-    }
-    return NULL;
-#else
-    /* Fallback: just use malloc (alignment not guaranteed but safe to free) */
-    (void)alignment;
-    return malloc(size);
+#include <limits.h>
+#ifdef _WIN32
+#include <malloc.h>
 #endif
-}
 
 /* Restrict keyword for optimization */
 #if defined(__GNUC__) || defined(__clang__)
@@ -64,6 +51,19 @@ static void* fwht_batch_aligned_alloc(size_t alignment, size_t size) {
 #define FWHT_SIMD_WIDTH_F64 1
 #endif
 
+#if defined(FWHT_BATCH_HAVE_AVX2) || defined(FWHT_BATCH_HAVE_NEON)
+/* Only the inter-transform SIMD kernels need an aligned scratch buffer. */
+static void* fwht_batch_aligned_alloc(size_t alignment, size_t size) {
+#if defined(_WIN32)
+    return _aligned_malloc(size, alignment);
+#else
+    void* ptr = NULL;
+    if (posix_memalign(&ptr, alignment, size) != 0) return NULL;
+    return ptr;
+#endif
+}
+#endif
+
 /* ============================================================================
  * AVX2 IMPLEMENTATION (x86-64)
  * ============================================================================ */
@@ -81,13 +81,14 @@ static void* fwht_batch_aligned_alloc(size_t alignment, size_t size) {
  * 
  * This allows vectorized butterfly operations across 8 transforms at once.
  */
-static void fwht_i32_batch_avx2_kernel(int32_t** FWHT_RESTRICT data_array, 
+static fwht_status_t fwht_i32_batch_avx2_kernel(int32_t** FWHT_RESTRICT data_array,
                                         size_t n, size_t batch_offset) {
     const size_t simd_width = 8;
     
     /* Allocate transposed buffer for SIMD processing */
+    if (n > SIZE_MAX / sizeof(__m256i)) return FWHT_ERROR_INVALID_SIZE;
     __m256i* lanes = (__m256i*)fwht_batch_aligned_alloc(32, n * sizeof(__m256i));
-    if (!lanes) return;  /* Fallback to scalar if allocation fails */
+    if (!lanes) return FWHT_ERROR_OUT_OF_MEMORY;
     
     /* Transpose: gather elements from 8 arrays into SIMD lanes */
     for (size_t i = 0; i < n; i++) {
@@ -126,15 +127,17 @@ static void fwht_i32_batch_avx2_kernel(int32_t** FWHT_RESTRICT data_array,
         }
     }
     
-    free(lanes);
+    fwht_free(lanes);
+    return FWHT_SUCCESS;
 }
 
-static void fwht_f64_batch_avx2_kernel(double** FWHT_RESTRICT data_array,
+static fwht_status_t fwht_f64_batch_avx2_kernel(double** FWHT_RESTRICT data_array,
                                         size_t n, size_t batch_offset) {
     const size_t simd_width = 4;  /* AVX2: 4 doubles per register */
     
+    if (n > SIZE_MAX / sizeof(__m256d)) return FWHT_ERROR_INVALID_SIZE;
     __m256d* lanes = (__m256d*)fwht_batch_aligned_alloc(32, n * sizeof(__m256d));
-    if (!lanes) return;
+    if (!lanes) return FWHT_ERROR_OUT_OF_MEMORY;
     
     /* Transpose */
     for (size_t i = 0; i < n; i++) {
@@ -172,7 +175,8 @@ static void fwht_f64_batch_avx2_kernel(double** FWHT_RESTRICT data_array,
         }
     }
     
-    free(lanes);
+    fwht_free(lanes);
+    return FWHT_SUCCESS;
 }
 
 #endif /* FWHT_BATCH_HAVE_AVX2 */
@@ -183,12 +187,13 @@ static void fwht_f64_batch_avx2_kernel(double** FWHT_RESTRICT data_array,
 
 #if defined(FWHT_BATCH_HAVE_NEON)
 
-static void fwht_i32_batch_neon_kernel(int32_t** FWHT_RESTRICT data_array,
+static fwht_status_t fwht_i32_batch_neon_kernel(int32_t** FWHT_RESTRICT data_array,
                                         size_t n, size_t batch_offset) {
     const size_t simd_width = 4;
     
+    if (n > SIZE_MAX / sizeof(int32x4_t)) return FWHT_ERROR_INVALID_SIZE;
     int32x4_t* lanes = (int32x4_t*)fwht_batch_aligned_alloc(16, n * sizeof(int32x4_t));
-    if (!lanes) return;
+    if (!lanes) return FWHT_ERROR_OUT_OF_MEMORY;
     
     /* Transpose: gather one element from each of 4 transforms */
     for (size_t i = 0; i < n; i++) {
@@ -226,15 +231,17 @@ static void fwht_i32_batch_neon_kernel(int32_t** FWHT_RESTRICT data_array,
         }
     }
     
-    free(lanes);
+    fwht_free(lanes);
+    return FWHT_SUCCESS;
 }
 
-static void fwht_f64_batch_neon_kernel(double** FWHT_RESTRICT data_array,
+static fwht_status_t fwht_f64_batch_neon_kernel(double** FWHT_RESTRICT data_array,
                                         size_t n, size_t batch_offset) {
     const size_t simd_width = 2;
     
+    if (n > SIZE_MAX / sizeof(float64x2_t)) return FWHT_ERROR_INVALID_SIZE;
     float64x2_t* lanes = (float64x2_t*)fwht_batch_aligned_alloc(16, n * sizeof(float64x2_t));
-    if (!lanes) return;
+    if (!lanes) return FWHT_ERROR_OUT_OF_MEMORY;
     
     /* Transpose: gather one element from each of 2 transforms */
     for (size_t i = 0; i < n; i++) {
@@ -272,7 +279,8 @@ static void fwht_f64_batch_neon_kernel(double** FWHT_RESTRICT data_array,
         }
     }
     
-    free(lanes);
+    fwht_free(lanes);
+    return FWHT_SUCCESS;
 }
 
 #endif /* FWHT_BATCH_HAVE_NEON */
@@ -290,12 +298,18 @@ fwht_status_t fwht_i32_batch(int32_t** data_array, size_t n, size_t batch_size) 
     if (data_array == NULL) return FWHT_ERROR_NULL_POINTER;
     if (n == 0 || (n & (n - 1)) != 0) return FWHT_ERROR_INVALID_SIZE;
     if (batch_size == 0) return FWHT_ERROR_INVALID_ARGUMENT;
+    if (n > SIZE_MAX / sizeof(int32_t)) return FWHT_ERROR_INVALID_SIZE;
+    if (batch_size > SIZE_MAX / sizeof(*data_array) || n > SIZE_MAX / sizeof(**data_array) / batch_size)
+        return FWHT_ERROR_INVALID_SIZE;
+    for (size_t i = 0; i < batch_size; ++i) {
+        if (data_array[i] == NULL) return FWHT_ERROR_NULL_POINTER;
+    }
     
     /* For large n or small batch, use context-based batch API which handles GPU properly */
     /* Note: n >= 256 routes to context API to allow GPU for n=256 if recommended */
     if (n >= 256 || batch_size < FWHT_SIMD_WIDTH_I32) {
         /* Use context API which properly handles GPU batches */
-        return fwht_batch_i32(NULL, data_array, n, (int)batch_size);
+        return fwht_context_batch_i32(NULL, data_array, n, batch_size);
     }
     
     /* Process in SIMD-width chunks */
@@ -304,7 +318,8 @@ fwht_status_t fwht_i32_batch(int32_t** data_array, size_t n, size_t batch_size) 
     size_t num_simd_chunks = batch_size / simd_width;
     
     for (size_t i = 0; i < num_simd_chunks; i++) {
-        fwht_i32_batch_avx2_kernel(data_array, n, i * simd_width);
+        fwht_status_t status = fwht_i32_batch_avx2_kernel(data_array, n, i * simd_width);
+        if (status != FWHT_SUCCESS) return status;
     }
     
     /* Process remainder serially */
@@ -318,7 +333,8 @@ fwht_status_t fwht_i32_batch(int32_t** data_array, size_t n, size_t batch_size) 
     size_t num_simd_chunks = batch_size / simd_width;
     
     for (size_t i = 0; i < num_simd_chunks; i++) {
-        fwht_i32_batch_neon_kernel(data_array, n, i * simd_width);
+        fwht_status_t status = fwht_i32_batch_neon_kernel(data_array, n, i * simd_width);
+        if (status != FWHT_SUCCESS) return status;
     }
     
     /* Process remainder serially */
@@ -343,12 +359,18 @@ fwht_status_t fwht_f64_batch(double** data_array, size_t n, size_t batch_size) {
     if (data_array == NULL) return FWHT_ERROR_NULL_POINTER;
     if (n == 0 || (n & (n - 1)) != 0) return FWHT_ERROR_INVALID_SIZE;
     if (batch_size == 0) return FWHT_ERROR_INVALID_ARGUMENT;
+    if (n > SIZE_MAX / sizeof(double)) return FWHT_ERROR_INVALID_SIZE;
+    if (batch_size > SIZE_MAX / sizeof(*data_array) || n > SIZE_MAX / sizeof(**data_array) / batch_size)
+        return FWHT_ERROR_INVALID_SIZE;
+    for (size_t i = 0; i < batch_size; ++i) {
+        if (data_array[i] == NULL) return FWHT_ERROR_NULL_POINTER;
+    }
     
     /* For large n or small batch, use context-based batch API which handles GPU properly */
     /* Note: n >= 256 routes to context API to allow GPU for n=256 if recommended */
     if (n >= 256 || batch_size < FWHT_SIMD_WIDTH_F64) {
         /* Use context API which properly handles GPU batches */
-        return fwht_batch_f64(NULL, data_array, n, (int)batch_size);
+        return fwht_context_batch_f64(NULL, data_array, n, batch_size);
     }
     
     /* Process in SIMD-width chunks */
@@ -357,7 +379,8 @@ fwht_status_t fwht_f64_batch(double** data_array, size_t n, size_t batch_size) {
     size_t num_simd_chunks = batch_size / simd_width;
     
     for (size_t i = 0; i < num_simd_chunks; i++) {
-        fwht_f64_batch_avx2_kernel(data_array, n, i * simd_width);
+        fwht_status_t status = fwht_f64_batch_avx2_kernel(data_array, n, i * simd_width);
+        if (status != FWHT_SUCCESS) return status;
     }
     
     for (size_t i = num_simd_chunks * simd_width; i < batch_size; i++) {
@@ -370,7 +393,8 @@ fwht_status_t fwht_f64_batch(double** data_array, size_t n, size_t batch_size) {
     size_t num_simd_chunks = batch_size / simd_width;
     
     for (size_t i = 0; i < num_simd_chunks; i++) {
-        fwht_f64_batch_neon_kernel(data_array, n, i * simd_width);
+        fwht_status_t status = fwht_f64_batch_neon_kernel(data_array, n, i * simd_width);
+        if (status != FWHT_SUCCESS) return status;
     }
     
     for (size_t i = num_simd_chunks * simd_width; i < batch_size; i++) {

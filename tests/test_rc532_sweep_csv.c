@@ -21,7 +21,7 @@ static int expect_contains(const char* label, const char* text, const char* expe
 
 int main(void) {
     rc532_sweep_options_t options;
-    speck32_sweep_top_entry_t entries[1];
+    sweep_top_entry_t entries[1];
     discovery_v2_entry_t v2_entry;
     const double lower_tail_values_one[3] = {0.0, 1073741824.0, 536870912.0};
     const double lower_tail_values_two[3] = {0.0, 536870912.0, 2147483648.0};
@@ -64,7 +64,7 @@ int main(void) {
                                       argv,
                                       RC532_SWEEP_DL,
                                       &options) != 0 ||
-            options.discovery_mode != SPECK32_SWEEP_DISCOVERY_LOWER_TAIL ||
+            options.discovery_mode != SWEEP_DISCOVERY_LOWER_TAIL ||
             fabs(options.tail_fraction - 0.50) > 1e-12) {
             fputs("RC5 lower-tail option parsing mismatch\n", stderr);
             fclose(output);
@@ -82,7 +82,7 @@ int main(void) {
                                       RC532_SWEEP_DL,
                                       &options) != 0 ||
             options.rounds != 4u || !options.key_count_is_set || options.key_count != 2u ||
-            options.discovery_mode != SPECK32_SWEEP_DISCOVERY_STABLE ||
+            options.discovery_mode != SWEEP_DISCOVERY_STABLE ||
             rc532_sweep_enumerate_selectors(2u, selectors) != 528u) {
             fputs("RC5 differential-linear sweep option parsing mismatch\n", stderr);
             fclose(output);
@@ -124,7 +124,7 @@ int main(void) {
         fputs("# comment\n\n0x00000001\n0x00000003\n5\n", selectors_file);
         fclose(selectors_file);
 
-        file_selectors = speck32_sweep_read_selectors_file("rc532_test_selectors.tmp",
+        file_selectors = sweep_read_selectors_file("rc532_test_selectors.tmp",
                                                             &file_selector_count);
         if (file_selectors == NULL || file_selector_count != 3u ||
             file_selectors[0] != UINT32_C(0x00000001) ||
@@ -414,7 +414,7 @@ int main(void) {
     rc532_sweep_initialize_lower_tail(lower_tail, 2u, 3u);
     rc532_sweep_accumulate_lower_tail(lower_tail, 2u, lower_tail_values_one, 3u);
     rc532_sweep_accumulate_lower_tail(lower_tail, 2u, lower_tail_values_two, 3u);
-    speck32_sweep_collect_lower_tail_top_entries(lower_tail, 2u, 3u, 1u, 1u, entries);
+    sweep_collect_lower_tail_top_entries(lower_tail, 2u, 3u, 1u, 1u, entries);
     if (entries[0].mask != UINT32_C(2) || fabs(entries[0].value - 0.3125) > 1e-6) {
         fputs("RC5 lower-tail aggregation mismatch\n", stderr);
         fclose(output);

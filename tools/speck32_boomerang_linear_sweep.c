@@ -1,4 +1,4 @@
-#include "speck32_sweep_common.h"
+#include "sweep_common.h"
 
 #include "../ciphers/speck/speck32_exact.h"
 
@@ -14,7 +14,7 @@ typedef struct {
     fwht_backend_t backend;
     int num_threads;
     int gpu_device;
-    speck32_sweep_discovery_mode_t discovery_mode;
+    sweep_discovery_mode_t discovery_mode;
     bool key_is_set;
     bool key_count_is_set;
     bool seed_is_set;
@@ -54,7 +54,7 @@ static void speck32_bl_sweep_print_usage(const char* program) {
 static int speck32_bl_sweep_parse_u32(const char* text, uint32_t* out_value) {
     uint64_t value;
 
-    if (!speck32_sweep_parse_u64_hex(text, &value) || value > UINT32_MAX) {
+    if (!sweep_parse_u64_hex(text, &value) || value > UINT32_MAX) {
         return 0;
     }
     *out_value = (uint32_t)value;
@@ -69,7 +69,7 @@ static int speck32_bl_sweep_parse_options(int argc,
     memset(options, 0, sizeof(*options));
     options->top_k = 5u;
     options->backend = FWHT_BACKEND_AUTO;
-    options->discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+    options->discovery_mode = SWEEP_DISCOVERY_RMS;
     for (argument_index = 1; argument_index < argc; ++argument_index) {
         const char* argument = argv[argument_index];
 
@@ -78,15 +78,15 @@ static int speck32_bl_sweep_parse_options(int argc,
             return 1;
         }
         if (strcmp(argument, "--rounds") == 0) {
-            if (++argument_index >= argc || !speck32_sweep_parse_rounds(argv[argument_index], &options->rounds)) goto invalid_rounds;
+            if (++argument_index >= argc || !sweep_parse_rounds(argv[argument_index], &options->rounds)) goto invalid_rounds;
         } else if (strcmp(argument, "--key") == 0) {
-            if (++argument_index >= argc || !speck32_sweep_parse_u64_hex(argv[argument_index], &options->key)) goto invalid_key;
+            if (++argument_index >= argc || !sweep_parse_u64_hex(argv[argument_index], &options->key)) goto invalid_key;
             options->key_is_set = true;
         } else if (strcmp(argument, "--num-keys") == 0) {
-            if (++argument_index >= argc || !speck32_sweep_parse_unsigned_size(argv[argument_index], &options->key_count) || options->key_count == 0u) goto invalid_key_count;
+            if (++argument_index >= argc || !sweep_parse_unsigned_size(argv[argument_index], &options->key_count) || options->key_count == 0u) goto invalid_key_count;
             options->key_count_is_set = true;
         } else if (strcmp(argument, "--seed") == 0) {
-            if (++argument_index >= argc || !speck32_sweep_parse_u64_hex(argv[argument_index], &options->seed)) goto invalid_seed;
+            if (++argument_index >= argc || !sweep_parse_u64_hex(argv[argument_index], &options->seed)) goto invalid_seed;
             options->seed_is_set = true;
         } else if (strcmp(argument, "--input-difference") == 0) {
             if (++argument_index >= argc || !speck32_bl_sweep_parse_u32(argv[argument_index], &options->input_difference)) goto invalid_difference;
@@ -96,15 +96,15 @@ static int speck32_bl_sweep_parse_options(int argc,
             if (++argument_index >= argc) goto invalid_path;
             options->csv_output_path = argv[argument_index];
         } else if (strcmp(argument, "--top") == 0) {
-            if (++argument_index >= argc || !speck32_sweep_parse_unsigned_size(argv[argument_index], &options->top_k) || options->top_k == 0u || options->top_k > 128u) goto invalid_top;
+            if (++argument_index >= argc || !sweep_parse_unsigned_size(argv[argument_index], &options->top_k) || options->top_k == 0u || options->top_k > 128u) goto invalid_top;
         } else if (strcmp(argument, "--backend") == 0) {
-            if (++argument_index >= argc || !speck32_sweep_parse_backend(argv[argument_index], &options->backend)) goto invalid_backend;
+            if (++argument_index >= argc || !sweep_parse_backend(argv[argument_index], &options->backend)) goto invalid_backend;
         } else if (strcmp(argument, "--threads") == 0) {
-            if (++argument_index >= argc || !speck32_sweep_parse_nonnegative_int(argv[argument_index], &options->num_threads)) goto invalid_threads;
+            if (++argument_index >= argc || !sweep_parse_nonnegative_int(argv[argument_index], &options->num_threads)) goto invalid_threads;
         } else if (strcmp(argument, "--gpu-device") == 0) {
-            if (++argument_index >= argc || !speck32_sweep_parse_nonnegative_int(argv[argument_index], &options->gpu_device)) goto invalid_gpu_device;
+            if (++argument_index >= argc || !sweep_parse_nonnegative_int(argv[argument_index], &options->gpu_device)) goto invalid_gpu_device;
         } else if (strcmp(argument, "--discovery-mode") == 0) {
-            if (++argument_index >= argc || !speck32_sweep_parse_discovery_mode(argv[argument_index], &options->discovery_mode)) goto invalid_discovery;
+            if (++argument_index >= argc || !sweep_parse_discovery_mode(argv[argument_index], &options->discovery_mode)) goto invalid_discovery;
         } else if (strcmp(argument, "--codebook") == 0) {
             options->use_codebook = true;
         } else if (strcmp(argument, "--force") == 0) {
@@ -145,7 +145,7 @@ invalid_discovery: fputs("Error: --discovery-mode expects rms or stable.\n", std
         fputs("Error: rounds, both nonzero differences, and --csv-output are required.\n", stderr);
         return -1;
     }
-    if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE &&
+    if (options->discovery_mode == SWEEP_DISCOVERY_STABLE &&
         (!options->key_count_is_set || options->key_count < 2u)) {
         fputs("Error: stable discovery requires --num-keys of at least 2.\n", stderr);
         return -1;
@@ -163,7 +163,7 @@ invalid_discovery: fputs("Error: --discovery-mode expects rms or stable.\n", std
 
 static void speck32_bl_sweep_write_header(FILE* output,
                                           const speck32_bl_sweep_options_t* options) {
-    if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE) {
+    if (options->discovery_mode == SWEEP_DISCOVERY_STABLE) {
         fputs("rounds,key_mode,key_hex,num_keys,seed_hex,discovery_mode,input_difference_hex,output_difference_hex,rank,return_error_mask_hex,metric_name,metric_pow2,abs_metric_pow2,mean_abs_pow2,stddev_abs_pow2\n", output);
     } else {
         fputs("rounds,key_mode,key_hex,num_keys,seed_hex,input_difference_hex,output_difference_hex,rank,return_error_mask_hex,metric_name,metric_pow2,abs_metric_pow2\n", output);
@@ -172,8 +172,8 @@ static void speck32_bl_sweep_write_header(FILE* output,
 
 static void speck32_bl_sweep_write_rows(FILE* output,
                                         const speck32_bl_sweep_options_t* options,
-                                        const speck32_sweep_top_entry_t* entries) {
-    const bool use_stable = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE;
+                                        const sweep_top_entry_t* entries) {
+    const bool use_stable = options->discovery_mode == SWEEP_DISCOVERY_STABLE;
     const bool use_rms = !use_stable && options->key_count_is_set && options->key_count > 1u;
     const char* metric_name = use_stable ? "mean_abs_minus_stddev" : use_rms ? "rms" : "coefficient";
     const char* key_mode = options->key_count_is_set ? "random_keys" : "single_key";
@@ -191,18 +191,18 @@ static void speck32_bl_sweep_write_rows(FILE* output,
     for (rank = 0u; rank < options->top_k && entries[rank].score >= 0.0; ++rank) {
         char metric[64];
         char absolute[64];
-        speck32_sweep_format_abs_power_of_two(entries[rank].value, absolute, sizeof(absolute));
+        sweep_format_abs_power_of_two(entries[rank].value, absolute, sizeof(absolute));
         if (use_rms) {
             strncpy(metric, absolute, sizeof(metric));
             metric[sizeof(metric) - 1u] = '\0';
         } else {
-            speck32_sweep_format_signed_power_of_two(entries[rank].value, metric, sizeof(metric));
+            sweep_format_signed_power_of_two(entries[rank].value, metric, sizeof(metric));
         }
         if (use_stable) {
             char mean_absolute[64];
             char stddev_absolute[64];
-            speck32_sweep_format_abs_power_of_two(entries[rank].mean_abs, mean_absolute, sizeof(mean_absolute));
-            speck32_sweep_format_abs_power_of_two(entries[rank].stddev_abs, stddev_absolute, sizeof(stddev_absolute));
+            sweep_format_abs_power_of_two(entries[rank].mean_abs, mean_absolute, sizeof(mean_absolute));
+            sweep_format_abs_power_of_two(entries[rank].stddev_abs, stddev_absolute, sizeof(stddev_absolute));
                 fprintf(output, "%u,%s,%s,%s,%s,stable,0x%08" PRIx32 ",0x%08" PRIx32 ",%zu,0x%08" PRIx32 ",%s,%s,%s,%s,%s\n",
                     options->rounds, key_mode, key_hex, key_count, seed, options->input_difference,
                     options->output_difference, rank + 1u, entries[rank].mask, metric_name, metric,
@@ -222,7 +222,7 @@ static int speck32_bl_sweep_run_gpu(const speck32_bl_sweep_options_t* options,
     const size_t spectrum_length = speck32_exact_domain_size();
     speck32_exact_gpu_context_t* context;
     speck32_exact_top_entry_t* entries;
-    speck32_sweep_top_entry_t collected_entries[128];
+    sweep_top_entry_t collected_entries[128];
     fwht_status_t status;
 
     context = speck32_exact_gpu_context_create(spectrum_length,
@@ -266,8 +266,8 @@ int main(int argc, char** argv) {
     const bool use_gpu = options.backend == FWHT_BACKEND_GPU ||
         (options.backend == FWHT_BACKEND_AUTO && fwht_has_gpu());
     const size_t key_count = options.key_count_is_set ? options.key_count : 1u;
-    const bool use_rms = options.discovery_mode == SPECK32_SWEEP_DISCOVERY_RMS && key_count > 1u;
-    const bool use_stable = options.discovery_mode == SPECK32_SWEEP_DISCOVERY_STABLE;
+    const bool use_rms = options.discovery_mode == SWEEP_DISCOVERY_RMS && key_count > 1u;
+    const bool use_stable = options.discovery_mode == SWEEP_DISCOVERY_STABLE;
     const uint64_t aggregate_bytes = use_rms ? (uint64_t)spectrum_bytes :
         use_stable ? 2u * (uint64_t)spectrum_length * sizeof(float) : 0u;
     const uint64_t codebook_bytes = options.use_codebook ? speck32_exact_required_codebook_bytes() : 0u;
@@ -279,7 +279,7 @@ int main(int argc, char** argv) {
     float* stable_mean_abs = NULL;
     float* stable_m2_abs = NULL;
     uint32_t* codebook = NULL;
-    speck32_sweep_top_entry_t* entries = NULL;
+    sweep_top_entry_t* entries = NULL;
     fwht_context_t* context = NULL;
     FILE* output = NULL;
     int result = 1;
@@ -290,20 +290,20 @@ int main(int argc, char** argv) {
         speck32_bl_sweep_print_usage(argv[0]);
         return 1;
     }
-    if (!speck32_sweep_prepare_random_seed(options.key_count_is_set, options.seed_is_set, &options.seed)) return 1;
+    if (!sweep_prepare_random_seed(options.key_count_is_set, options.seed_is_set, &options.seed)) return 1;
     printf("Speck32 exact boomerang-linear discovery\n");
     printf("  rounds: %u\n  alpha: 0x%08" PRIx32 "\n  beta: 0x%08" PRIx32 "\n", options.rounds, options.input_difference, options.output_difference);
     printf("  backend: %s\n  key sample: %zu\n", fwht_backend_name(options.backend), key_count);
     if (options.key_count_is_set) printf("  seed: 0x%016" PRIx64 "\n", options.seed);
     printf("  spectrum memory: %.2f GiB\n  aggregation memory: %.2f GiB\n  codebook memory: %.2f GiB\n  minimum working memory: %.2f GiB\n",
-           speck32_sweep_bytes_to_gib(spectrum_bytes), speck32_sweep_bytes_to_gib(aggregate_bytes),
-           speck32_sweep_bytes_to_gib(codebook_bytes), speck32_sweep_bytes_to_gib(total_bytes));
+           sweep_bytes_to_gib(spectrum_bytes), sweep_bytes_to_gib(aggregate_bytes),
+           sweep_bytes_to_gib(codebook_bytes), sweep_bytes_to_gib(total_bytes));
     if (options.dry_run) return 0;
     if (!options.force) {
         fputs("Refusing to run without --force because this exact full-domain analysis needs huge buffers.\n", stderr);
         return 2;
     }
-    if (!use_gpu && !options.unsafe_memory && speck32_sweep_detect_physical_memory_bytes() < total_bytes) {
+    if (!use_gpu && !options.unsafe_memory && sweep_detect_physical_memory_bytes() < total_bytes) {
         fputs("Refusing to run because requested memory exceeds detected RAM; add --unsafe-memory to override.\n", stderr);
         return 2;
     }
@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
         uint64_t random_state = options.seed;
         master_keys = (uint64_t*)malloc(key_count * sizeof(*master_keys));
         if (master_keys == NULL) goto cleanup;
-        for (key_index = 0u; key_index < key_count; ++key_index) master_keys[key_index] = speck32_sweep_splitmix64_next(&random_state);
+        for (key_index = 0u; key_index < key_count; ++key_index) master_keys[key_index] = sweep_splitmix64_next(&random_state);
     }
     output = fopen(options.csv_output_path, "w");
     if (output == NULL) {
@@ -325,7 +325,7 @@ int main(int argc, char** argv) {
         goto cleanup;
     }
     spectrum = (double*)malloc(spectrum_bytes);
-    entries = (speck32_sweep_top_entry_t*)malloc(options.top_k * sizeof(*entries));
+    entries = (sweep_top_entry_t*)malloc(options.top_k * sizeof(*entries));
     if (use_rms) sum_squared = (double*)calloc(spectrum_length, sizeof(*sum_squared));
     if (use_stable) {
         stable_mean_abs = (float*)calloc(spectrum_length, sizeof(*stable_mean_abs));
@@ -354,15 +354,15 @@ int main(int argc, char** argv) {
                                                                       options.output_difference, codebook,
                                                                       spectrum, spectrum_length);
         if (status != FWHT_SUCCESS) goto cleanup;
-        status = use_stable ? speck32_sweep_transform_chunk_f64_raw(context, spectrum, spectrum_length, 1u)
-                            : speck32_sweep_transform_chunk_f64(context, spectrum, spectrum_length, 1u);
+        status = use_stable ? sweep_transform_chunk_f64_raw(context, spectrum, spectrum_length, 1u)
+                            : sweep_transform_chunk_f64(context, spectrum, spectrum_length, 1u);
         if (status != FWHT_SUCCESS) goto cleanup;
         if (use_rms) speck32_exact_accumulate_squared_values(sum_squared, spectrum, spectrum_length);
-        if (use_stable) speck32_sweep_accumulate_stable_abs(stable_mean_abs, stable_m2_abs, spectrum, spectrum_length, key_index + 1u);
+        if (use_stable) sweep_accumulate_stable_abs(stable_mean_abs, stable_m2_abs, spectrum, spectrum_length, key_index + 1u);
     }
     if (use_rms) speck32_exact_finish_rms(spectrum, sum_squared, spectrum_length, key_count);
-    if (use_stable) speck32_sweep_collect_stable_top_entries(stable_mean_abs, stable_m2_abs, spectrum_length, 1u, key_count, options.top_k, entries);
-    else speck32_sweep_collect_top_entries(spectrum, spectrum_length, 1u, options.top_k, entries);
+    if (use_stable) sweep_collect_stable_top_entries(stable_mean_abs, stable_m2_abs, spectrum_length, 1u, key_count, options.top_k, entries);
+    else sweep_collect_top_entries(spectrum, spectrum_length, 1u, options.top_k, entries);
     if (!use_stable) {
         for (key_index = 0u; key_index < options.top_k; ++key_index) {
             entries[key_index].value = spectrum[entries[key_index].mask];

@@ -708,20 +708,20 @@ void keeloq_exact_finish_rms(double* out_rms,
 }
 
  #ifdef USE_CUDA
-extern fwht_status_t fwht_keeloq_gpu_build_forward_codebook(const keeloq_exact_key_t* schedule,
+extern fwht_status_t fwhtc_keeloq_gpu_build_forward_codebook(const keeloq_exact_key_t* schedule,
                                                               uint32_t* codebook,
                                                               size_t codebook_length,
                                                               int gpu_device);
-extern fwht_status_t fwht_keeloq_gpu_build_inverse_codebook(const keeloq_exact_key_t* schedule,
+extern fwht_status_t fwhtc_keeloq_gpu_build_inverse_codebook(const keeloq_exact_key_t* schedule,
                                                               uint32_t* codebook,
                                                               size_t codebook_length,
                                                               int gpu_device);
-extern fwht_status_t fwht_keeloq_gpu_cube_output_xor(const keeloq_exact_key_t* schedule,
+extern fwht_status_t fwhtc_keeloq_gpu_cube_output_xor(const keeloq_exact_key_t* schedule,
                                                        uint32_t cube_base,
                                                        uint32_t cube_mask,
                                                        uint32_t* out_output_xor,
                                                        int gpu_device);
-extern fwht_status_t fwht_keeloq_gpu_cube_divisibility(
+extern fwht_status_t fwhtc_keeloq_gpu_cube_divisibility(
     const keeloq_exact_key_t* schedules,
     size_t key_count,
     uint32_t cube_base,
@@ -741,7 +741,7 @@ fwht_status_t keeloq_exact_gpu_build_forward_codebook(const keeloq_exact_key_t* 
                                                         size_t codebook_length,
                                                         int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_keeloq_gpu_build_forward_codebook(schedule, codebook, codebook_length, gpu_device);
+    return fwhtc_keeloq_gpu_build_forward_codebook(schedule, codebook, codebook_length, gpu_device);
 #else
     (void)schedule;
     (void)codebook;
@@ -756,7 +756,7 @@ fwht_status_t keeloq_exact_gpu_build_inverse_codebook(const keeloq_exact_key_t* 
                                                         size_t codebook_length,
                                                         int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_keeloq_gpu_build_inverse_codebook(schedule, codebook, codebook_length, gpu_device);
+    return fwhtc_keeloq_gpu_build_inverse_codebook(schedule, codebook, codebook_length, gpu_device);
 #else
     (void)schedule;
     (void)codebook;
@@ -772,7 +772,7 @@ fwht_status_t keeloq_exact_gpu_cube_output_xor(const keeloq_exact_key_t* schedul
                                                 uint32_t* out_output_xor,
                                                 int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_keeloq_gpu_cube_output_xor(schedule,
+    return fwhtc_keeloq_gpu_cube_output_xor(schedule,
                                              cube_base,
                                              cube_mask,
                                              out_output_xor,
@@ -801,7 +801,7 @@ fwht_status_t keeloq_exact_gpu_cube_divisibility(
     uint32_t* out_output_xors,
     int gpu_device) {
 #ifdef USE_CUDA
-    return fwht_keeloq_gpu_cube_divisibility(schedules,
+    return fwhtc_keeloq_gpu_cube_divisibility(schedules,
                                               key_count,
                                               cube_base,
                                               cube_mask,
@@ -831,12 +831,12 @@ fwht_status_t keeloq_exact_gpu_cube_divisibility(
 }
 
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-extern keeloq_exact_gpu_context_t* fwht_keeloq_gpu_context_create(size_t spectrum_length,
+extern keeloq_exact_gpu_context_t* fwhtc_keeloq_gpu_context_create(size_t spectrum_length,
                                                                      size_t max_chunk_size,
                                                                      size_t max_top_k,
                                                                      int gpu_device);
-extern void fwht_keeloq_gpu_context_destroy(keeloq_exact_gpu_context_t* ctx);
-extern fwht_status_t fwht_keeloq_gpu_linear_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
+extern void fwhtc_keeloq_gpu_context_destroy(keeloq_exact_gpu_context_t* ctx);
+extern fwht_status_t fwhtc_keeloq_gpu_linear_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
                                                                unsigned int rounds,
                                                                const uint64_t* master_keys,
                                                                size_t key_count,
@@ -846,7 +846,7 @@ extern fwht_status_t fwht_keeloq_gpu_linear_sweep_chunk_topk(keeloq_exact_gpu_co
                                                                int use_codebook,
                                                                size_t top_k,
                                                                keeloq_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_keeloq_gpu_dl_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
+extern fwht_status_t fwhtc_keeloq_gpu_dl_sweep_chunk_topk(keeloq_exact_gpu_context_t* ctx,
                                                            unsigned int rounds,
                                                            const uint64_t* master_keys,
                                                            size_t key_count,
@@ -855,7 +855,7 @@ extern fwht_status_t fwht_keeloq_gpu_dl_sweep_chunk_topk(keeloq_exact_gpu_contex
                                                            int use_codebook,
                                                            size_t top_k,
                                                            keeloq_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_keeloq_gpu_linear_sweep_chunk_aux(
+extern fwht_status_t fwhtc_keeloq_gpu_linear_sweep_chunk_aux(
     keeloq_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -871,7 +871,7 @@ extern fwht_status_t fwht_keeloq_gpu_linear_sweep_chunk_aux(
     size_t zero_words_per_selector,
     size_t v2_top_k,
     keeloq_exact_v2_entry_t* out_v2_entries);
-extern fwht_status_t fwht_keeloq_gpu_dl_sweep_chunk_aux(
+extern fwht_status_t fwhtc_keeloq_gpu_dl_sweep_chunk_aux(
     keeloq_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -886,9 +886,9 @@ extern fwht_status_t fwht_keeloq_gpu_dl_sweep_chunk_aux(
     size_t zero_words_per_selector,
     size_t v2_top_k,
     keeloq_exact_v2_entry_t* out_v2_entries);
-extern size_t fwht_keeloq_gpu_auxiliary_temporary_bytes(size_t selector_count,
+extern size_t fwhtc_keeloq_gpu_auxiliary_temporary_bytes(size_t selector_count,
                                                           size_t v2_top_k);
-extern fwht_status_t fwht_keeloq_gpu_linear_discovery_chunk_stable(
+extern fwht_status_t fwhtc_keeloq_gpu_linear_discovery_chunk_stable(
     keeloq_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -899,7 +899,7 @@ extern fwht_status_t fwht_keeloq_gpu_linear_discovery_chunk_stable(
     int use_codebook,
     size_t top_k,
     keeloq_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_keeloq_gpu_dl_discovery_chunk_stable(
+extern fwht_status_t fwhtc_keeloq_gpu_dl_discovery_chunk_stable(
     keeloq_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -909,7 +909,7 @@ extern fwht_status_t fwht_keeloq_gpu_dl_discovery_chunk_stable(
     int use_codebook,
     size_t top_k,
     keeloq_exact_top_entry_t* out_top_entries);
-extern fwht_status_t fwht_keeloq_gpu_linear_pinned_correlations(
+extern fwht_status_t fwhtc_keeloq_gpu_linear_pinned_correlations(
     keeloq_exact_gpu_context_t* ctx,
     unsigned int rounds,
     const uint64_t* master_keys,
@@ -919,7 +919,7 @@ extern fwht_status_t fwht_keeloq_gpu_linear_pinned_correlations(
     double* out_values,
     double* out_rms,
     int gpu_device);
-extern fwht_status_t fwht_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t* ctx,
+extern fwht_status_t fwhtc_keeloq_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t* ctx,
                                                               unsigned int rounds,
                                                               const uint64_t* master_keys,
                                                               size_t key_count,
@@ -935,7 +935,7 @@ keeloq_exact_gpu_context_t* keeloq_exact_gpu_context_create(size_t spectrum_leng
                                                               size_t max_top_k,
                                                               int gpu_device) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    return fwht_keeloq_gpu_context_create(spectrum_length,
+    return fwhtc_keeloq_gpu_context_create(spectrum_length,
                                            max_chunk_size,
                                            max_top_k,
                                            gpu_device);
@@ -950,7 +950,7 @@ keeloq_exact_gpu_context_t* keeloq_exact_gpu_context_create(size_t spectrum_leng
 
 void keeloq_exact_gpu_context_destroy(keeloq_exact_gpu_context_t* ctx) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    fwht_keeloq_gpu_context_destroy(ctx);
+    fwhtc_keeloq_gpu_context_destroy(ctx);
 #else
     (void)ctx;
 #endif
@@ -967,7 +967,7 @@ fwht_status_t keeloq_exact_gpu_linear_sweep_chunk_topk(keeloq_exact_gpu_context_
                                                          size_t top_k,
                                                          keeloq_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    return fwht_keeloq_gpu_linear_sweep_chunk_topk(ctx,
+    return fwhtc_keeloq_gpu_linear_sweep_chunk_topk(ctx,
                                                      rounds,
                                                      master_keys,
                                                      key_count,
@@ -1002,7 +1002,7 @@ fwht_status_t keeloq_exact_gpu_dl_sweep_chunk_topk(keeloq_exact_gpu_context_t* c
                                                      size_t top_k,
                                                      keeloq_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    return fwht_keeloq_gpu_dl_sweep_chunk_topk(ctx,
+    return fwhtc_keeloq_gpu_dl_sweep_chunk_topk(ctx,
                                                  rounds,
                                                  master_keys,
                                                  key_count,
@@ -1042,7 +1042,7 @@ fwht_status_t keeloq_exact_gpu_linear_sweep_chunk_aux(
     size_t v2_top_k,
     keeloq_exact_v2_entry_t* out_v2_entries) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    return fwht_keeloq_gpu_linear_sweep_chunk_aux(
+    return fwhtc_keeloq_gpu_linear_sweep_chunk_aux(
         ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
         use_codebook, discovery_mode, top_k, out_top_entries, out_zero_survivors,
         zero_words_per_selector, v2_top_k, out_v2_entries);
@@ -1071,7 +1071,7 @@ fwht_status_t keeloq_exact_gpu_dl_sweep_chunk_aux(
     size_t v2_top_k,
     keeloq_exact_v2_entry_t* out_v2_entries) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    return fwht_keeloq_gpu_dl_sweep_chunk_aux(
+    return fwhtc_keeloq_gpu_dl_sweep_chunk_aux(
         ctx, rounds, master_keys, key_count, input_differences, difference_count,
         use_codebook, discovery_mode, top_k, out_top_entries, out_zero_survivors,
         zero_words_per_selector, v2_top_k, out_v2_entries);
@@ -1087,7 +1087,7 @@ fwht_status_t keeloq_exact_gpu_dl_sweep_chunk_aux(
 
 size_t keeloq_exact_gpu_auxiliary_temporary_bytes(size_t selector_count, size_t v2_top_k) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    return fwht_keeloq_gpu_auxiliary_temporary_bytes(selector_count, v2_top_k);
+    return fwhtc_keeloq_gpu_auxiliary_temporary_bytes(selector_count, v2_top_k);
 #else
     (void)selector_count;
     (void)v2_top_k;
@@ -1107,7 +1107,7 @@ fwht_status_t keeloq_exact_gpu_linear_discovery_chunk_stable(
     size_t top_k,
     keeloq_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    return fwht_keeloq_gpu_linear_discovery_chunk_stable(
+    return fwhtc_keeloq_gpu_linear_discovery_chunk_stable(
         ctx, rounds, master_keys, key_count, fixed_input_side, fixed_masks, mask_count,
         use_codebook, top_k, out_top_entries);
 #else
@@ -1129,7 +1129,7 @@ fwht_status_t keeloq_exact_gpu_dl_discovery_chunk_stable(
     size_t top_k,
     keeloq_exact_top_entry_t* out_top_entries) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    return fwht_keeloq_gpu_dl_discovery_chunk_stable(
+    return fwhtc_keeloq_gpu_dl_discovery_chunk_stable(
         ctx, rounds, master_keys, key_count, input_differences, difference_count,
         use_codebook, top_k, out_top_entries);
 #else
@@ -1151,7 +1151,7 @@ fwht_status_t keeloq_exact_gpu_linear_pinned_correlations(
     double* out_rms,
     int gpu_device) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    return fwht_keeloq_gpu_linear_pinned_correlations(ctx,
+    return fwhtc_keeloq_gpu_linear_pinned_correlations(ctx,
                                                         rounds,
                                                         master_keys,
                                                         key_count,
@@ -1184,7 +1184,7 @@ fwht_status_t keeloq_exact_gpu_dl_pinned_coefficients(keeloq_exact_gpu_context_t
                                                         double* out_rms,
                                                         int gpu_device) {
 #if defined(USE_CUDA) && defined(FWHT_KEELOQ_GPU_IMPLEMENTATION)
-    return fwht_keeloq_gpu_dl_pinned_coefficients(ctx,
+    return fwhtc_keeloq_gpu_dl_pinned_coefficients(ctx,
                                                     rounds,
                                                     master_keys,
                                                     key_count,

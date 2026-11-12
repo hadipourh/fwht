@@ -105,7 +105,7 @@ static void DISCOVERY_ZC_V2_MAYBE_UNUSED discovery_zero_collect_top(const uint64
     }
 }
 
-static void discovery_v2_insert_top(discovery_v2_entry_t* entries,
+static inline void discovery_v2_insert_top(discovery_v2_entry_t* entries,
                                     size_t* entry_count,
                                     size_t entry_capacity,
                                     discovery_v2_entry_t candidate) {

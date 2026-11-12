@@ -9,7 +9,7 @@
 #define USE_CUDA
 #endif
 
-#include "../../src/fwht_internal.h"
+#include "fwht_cuda.h"
 #include "chilow32_exact.h"
 #include "blackbox/src/chilow_cuda_common.h"
 
@@ -120,7 +120,7 @@ static fwht_status_t chilow32_gpu_prepare_params(Chilow32GpuResources* resources
         return FWHT_ERROR_INVALID_ARGUMENT;
     }
     {
-        const fwht_status_t status = fwht_cuda_select_device(gpu_device);
+        const fwht_status_t status = fwht_gpu_select_device(gpu_device);
         if (status != FWHT_SUCCESS) {
             return status;
         }
@@ -1651,7 +1651,7 @@ chilow32_gpu_linear_state_t* chilow32_exact_gpu_linear_state_create(
         (track_rms == 0 && track_zero == 0 && track_v2 == 0)) {
         return nullptr;
     }
-    if (fwht_cuda_select_device(gpu_device) != FWHT_SUCCESS) {
+    if (fwht_gpu_select_device(gpu_device) != FWHT_SUCCESS) {
         return nullptr;
     }
     state = new (std::nothrow) chilow32_gpu_linear_state_t();
@@ -1927,7 +1927,7 @@ chilow32_gpu_ddt_state_t* chilow32_exact_gpu_ddt_state_create(size_t selector_co
     if (selector_count == 0u || (track_zero == 0 && track_v2 == 0)) {
         return nullptr;
     }
-    status = fwht_cuda_select_device(gpu_device);
+    status = fwht_gpu_select_device(gpu_device);
     if (status != FWHT_SUCCESS) {
         return nullptr;
     }

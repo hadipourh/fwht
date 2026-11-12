@@ -15,7 +15,7 @@
 
 #include "../ciphers/katan/katan32_exact.h"
 #include "discovery_zc_v2.h"
-#include "speck32_sweep_common.h"
+#include "sweep_common.h"
 
 typedef enum { KATAN32_SWEEP_LINEAR, KATAN32_SWEEP_DL } katan32_sweep_kind_t;
 
@@ -48,7 +48,7 @@ typedef struct {
     bool unsafe_memory;
     bool dry_run;
     bool discovery_stable;
-    speck32_sweep_discovery_mode_t discovery_mode;
+    sweep_discovery_mode_t discovery_mode;
     bool tail_fraction_is_set;
     bool selector_weight_is_set;
     bool ddt_top_is_set;
@@ -461,8 +461,8 @@ static void katan32_sweep_write_aux_header(FILE* output,
 
 static void katan32_sweep_write_aux_prefix(FILE* output,
                                            const katan32_sweep_options_t* options) {
-    const bool discovery_mode = options->discovery_mode != SPECK32_SWEEP_DISCOVERY_RMS;
-    const bool lower_tail = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL;
+    const bool discovery_mode = options->discovery_mode != SWEEP_DISCOVERY_RMS;
+    const bool lower_tail = options->discovery_mode == SWEEP_DISCOVERY_LOWER_TAIL;
     char key_hex_buffer[2u * KATAN32_EXACT_KEY_BYTES + 3u];
     char num_keys_buffer[32];
     char seed_hex_buffer[32];
@@ -483,7 +483,7 @@ static void katan32_sweep_write_aux_prefix(FILE* output,
     fprintf(output, "%u,%u,%s,%s,%s,%s,", options->rounds, options->start_round,
             key_mode, key_hex, num_keys, seed_hex);
     if (discovery_mode) {
-        fprintf(output, "%s,%zu,", speck32_sweep_discovery_mode_name(options->discovery_mode),
+        fprintf(output, "%s,%zu,", sweep_discovery_mode_name(options->discovery_mode),
             options->key_count);
         if (lower_tail) fprintf(output, "%.17g,%zu,", options->tail_fraction, options->tail_key_count);
     }
@@ -591,8 +591,8 @@ static void katan32_sweep_collect_auxiliary(FILE* zc_output,
 static void katan32_sweep_write_ddt_aux_header(FILE* output,
                                                const katan32_sweep_options_t* options,
                                                bool v2) {
-    const bool discovery_mode = options->discovery_mode != SPECK32_SWEEP_DISCOVERY_RMS;
-    const bool lower_tail = options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL;
+    const bool discovery_mode = options->discovery_mode != SWEEP_DISCOVERY_RMS;
+    const bool lower_tail = options->discovery_mode == SWEEP_DISCOVERY_LOWER_TAIL;
 
     fputs(discovery_mode
               ? "rounds,start_round,key_mode,key_hex,num_keys,seed_hex,discovery_mode,discovery_key_count,"
@@ -1037,7 +1037,7 @@ static int katan32_sweep_parse(int argc,
     options->ddt_top_k = 256u;
     options->fixed_input = true;
     options->backend = FWHT_BACKEND_AUTO;
-    options->discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+    options->discovery_mode = SWEEP_DISCOVERY_RMS;
     options->tail_fraction = 0.20;
     for (index = 1; index < argc; ++index) {
         const char* argument = argv[index];
@@ -1047,7 +1047,7 @@ static int katan32_sweep_parse(int argc,
         if (strcmp(argument, "--unsafe-memory") == 0) { options->unsafe_memory = true; continue; }
         if (strcmp(argument, "--dry-run") == 0) { options->dry_run = true; continue; }
         if (strcmp(argument, "--discovery-stable") == 0) {
-            options->discovery_mode = SPECK32_SWEEP_DISCOVERY_STABLE;
+            options->discovery_mode = SWEEP_DISCOVERY_STABLE;
             options->discovery_stable = true;
             continue;
         }
@@ -1118,19 +1118,19 @@ static int katan32_sweep_parse(int argc,
             else return -1;
         } else if (strcmp(argument, "--discovery-mode") == 0) {
             if (strcmp(argv[index], "rms") == 0) {
-                options->discovery_mode = SPECK32_SWEEP_DISCOVERY_RMS;
+                options->discovery_mode = SWEEP_DISCOVERY_RMS;
                 options->discovery_stable = false;
             } else if (strcmp(argv[index], "stable") == 0) {
-                options->discovery_mode = SPECK32_SWEEP_DISCOVERY_STABLE;
+                options->discovery_mode = SWEEP_DISCOVERY_STABLE;
                 options->discovery_stable = true;
             } else if (strcmp(argv[index], "lower-tail") == 0) {
-                options->discovery_mode = SPECK32_SWEEP_DISCOVERY_LOWER_TAIL;
+                options->discovery_mode = SWEEP_DISCOVERY_LOWER_TAIL;
                 options->discovery_stable = false;
             } else {
                 return -1;
             }
         } else if (strcmp(argument, "--tail-fraction") == 0) {
-            if (!speck32_sweep_parse_unit_fraction(argv[index], &options->tail_fraction)) return -1;
+            if (!sweep_parse_unit_fraction(argv[index], &options->tail_fraction)) return -1;
             options->tail_fraction_is_set = true;
         } else return -1;
     }
@@ -1139,8 +1139,8 @@ static int katan32_sweep_parse(int argc,
     if (options->discovery_stable &&
         (!options->has_key_count || options->key_count < 2u || options->chunk_size != 1u)) return -1;
     if (options->tail_fraction_is_set &&
-        options->discovery_mode != SPECK32_SWEEP_DISCOVERY_LOWER_TAIL) return -1;
-    if (options->discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL &&
+        options->discovery_mode != SWEEP_DISCOVERY_LOWER_TAIL) return -1;
+    if (options->discovery_mode == SWEEP_DISCOVERY_LOWER_TAIL &&
         !options->has_key_count) return -1;
     if (options->has_key_count && options->key_count > UINT8_MAX) return -1;
     if (options->backend == FWHT_BACKEND_OPENMP && !fwht_has_openmp()) return -1;
@@ -1241,7 +1241,7 @@ int main(int argc, char** argv) {
     use_ddt_zero = options.ddt_zero_csv_output != NULL;
     use_ddt = use_ddt_v2 || use_ddt_zero;
     if (options.selectors_file_path != NULL) {
-        selectors_from_file = speck32_sweep_read_selectors_file(options.selectors_file_path, &selector_count);
+        selectors_from_file = sweep_read_selectors_file(options.selectors_file_path, &selector_count);
         if (selectors_from_file == NULL) {
             fprintf(stderr, "KATAN32 sweep: unable to read a nonempty selector list from '%s'.\n",
                     options.selectors_file_path);
@@ -1256,7 +1256,7 @@ int main(int argc, char** argv) {
     }
     codebook_bytes = options.use_codebook ? katan32_exact_required_codebook_bytes() : 0u;
     key_count = options.has_key_count ? options.key_count : 1u;
-    lower_tail = options.discovery_mode == SPECK32_SWEEP_DISCOVERY_LOWER_TAIL;
+    lower_tail = options.discovery_mode == SWEEP_DISCOVERY_LOWER_TAIL;
     if (lower_tail) {
         const double requested_tail = ceil(options.tail_fraction * (double)key_count);
 
@@ -1821,7 +1821,7 @@ gpu_cleanup:
                             use_ddt_v2 ? ddt_key_count_at_min_v2 + local_index * spectrum_length : NULL,
                             selector_spectrum,
                             spectrum_length);
-                        status = speck32_sweep_transform_chunk_f64(context, selector_spectrum, spectrum_length, 1u);
+                        status = sweep_transform_chunk_f64(context, selector_spectrum, spectrum_length, 1u);
                     } else {
                         status = kind == KATAN32_SWEEP_LINEAR
                             ? (options.fixed_input
@@ -1942,7 +1942,7 @@ gpu_cleanup:
                         use_ddt_v2 ? ddt_key_count_at_min_v2 + local_index * spectrum_length : NULL,
                         selector_spectrum,
                         spectrum_length);
-                    status = speck32_sweep_transform_chunk_f64(context, selector_spectrum, spectrum_length, 1u);
+                    status = sweep_transform_chunk_f64(context, selector_spectrum, spectrum_length, 1u);
                 } else {
                     status = kind == KATAN32_SWEEP_LINEAR
                         ? (options.fixed_input

@@ -21,7 +21,8 @@
  * along with this program. If not, see <https://www.gnu.org/licenses/>.
  */
 
-#include "../include/fwht.h"
+#include "fwht_internal.h"
+#include "fwht_platform.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,68 +32,30 @@
 
 #define FWHT_DEFAULT_OPENMP_THRESHOLD 8192u
 #define FWHT_DEFAULT_GPU_THRESHOLD (1u << 20)
-#define FWHT_THRESHOLD_CONFIG "meta/backend_threshold.json"
-
 static size_t fwht_openmp_threshold = FWHT_DEFAULT_OPENMP_THRESHOLD;
 static size_t fwht_gpu_threshold = FWHT_DEFAULT_GPU_THRESHOLD;
-static bool fwht_thresholds_loaded = false;
+static fwht_mutex_t fwht_threshold_mutex = FWHT_MUTEX_INITIALIZER;
 
-static void fwht_parse_threshold(const char* text, const char* key, size_t* out, size_t minimum) {
-    const char* pos = strstr(text, key);
-    if (!pos) {
-        return;
-    }
-    pos = strchr(pos, ':');
-    if (!pos) {
-        return;
-    }
-    pos++;
-    while (*pos == ' ' || *pos == '\"') {
-        pos++;
-    }
-    char* endptr = NULL;
-    unsigned long long value = strtoull(pos, &endptr, 10);
-    if (endptr == pos || value < minimum) {
-        return;
-    }
-    *out = (size_t)value;
+fwht_status_t fwht_set_backend_thresholds(size_t openmp_elements, size_t gpu_elements) {
+    if (openmp_elements == 0 || gpu_elements == 0) return FWHT_ERROR_INVALID_ARGUMENT;
+    fwht_mutex_lock(&fwht_threshold_mutex);
+    fwht_openmp_threshold = openmp_elements;
+    fwht_gpu_threshold = gpu_elements;
+    fwht_mutex_unlock(&fwht_threshold_mutex);
+    return FWHT_SUCCESS;
 }
 
-static void fwht_try_load_thresholds(void) {
-    if (fwht_thresholds_loaded) {
-        return;
-    }
-    fwht_thresholds_loaded = true;
+void fwht_get_backend_thresholds(size_t* openmp_elements, size_t* gpu_elements) {
+    fwht_mutex_lock(&fwht_threshold_mutex);
+    if (openmp_elements) *openmp_elements = fwht_openmp_threshold;
+    if (gpu_elements) *gpu_elements = fwht_gpu_threshold;
+    fwht_mutex_unlock(&fwht_threshold_mutex);
+}
 
-    FILE* fp = fopen(FWHT_THRESHOLD_CONFIG, "rb");
-    if (!fp) {
-        return;
-    }
-
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return;
-    }
-    long length = ftell(fp);
-    if (length <= 0 || fseek(fp, 0, SEEK_SET) != 0) {
-        fclose(fp);
-        return;
-    }
-
-    char* buffer = (char*)malloc((size_t)length + 1);
-    if (!buffer) {
-        fclose(fp);
-        return;
-    }
-
-    size_t read = fread(buffer, 1, (size_t)length, fp);
-    fclose(fp);
-    buffer[read] = '\0';
-
-    fwht_parse_threshold(buffer, "openmp_threshold", &fwht_openmp_threshold, 64u);
-    fwht_parse_threshold(buffer, "gpu_threshold", &fwht_gpu_threshold, 1024u);
-
-    free(buffer);
+bool fwht_logging_enabled(void) {
+    const char* value = getenv("FWHT_LOG_DISPATCH");
+    return value && value[0] && strcmp(value, "0") != 0 &&
+        strcmp(value, "false") != 0 && strcmp(value, "off") != 0;
 }
 
 static size_t fwht_saturating_mul_size(size_t a, size_t b) {
@@ -116,9 +79,17 @@ extern fwht_status_t fwht_i32_cpu(int32_t* data, size_t n);
 extern fwht_status_t fwht_f64_cpu(double* data, size_t n);
 
 /* Runtime backend availability */
-bool fwht_has_gpu(void) {
+bool fwht_has_cuda_support(void) {
 #ifdef USE_CUDA
     return true;
+#else
+    return false;
+#endif
+}
+
+bool fwht_has_gpu(void) {
+#ifdef USE_CUDA
+    return fwht_cuda_available();
 #else
     return false;
 #endif
@@ -159,15 +130,16 @@ const char* fwht_error_string(fwht_status_t status) {
 
 /* Recommend backend based on size */
 fwht_backend_t fwht_recommend_backend(size_t n) {
-    fwht_try_load_thresholds();
+    size_t openmp_threshold, gpu_threshold;
+    fwht_get_backend_thresholds(&openmp_threshold, &gpu_threshold);
 
     /* Use GPU for large transforms if available */
-    if (n >= fwht_gpu_threshold && fwht_has_gpu()) {
+    if (n >= gpu_threshold && fwht_has_gpu()) {
         return FWHT_BACKEND_GPU;
     }
     
     /* Use OpenMP for medium transforms if available */
-    if (n >= fwht_openmp_threshold && fwht_has_openmp()) {
+    if (n >= openmp_threshold && fwht_has_openmp()) {
         return FWHT_BACKEND_OPENMP;
     }
     
@@ -186,15 +158,16 @@ fwht_backend_t fwht_recommend_batch_backend(size_t n, size_t batch_size) {
         return fwht_recommend_backend(n);
     }
 
-    fwht_try_load_thresholds();
+    size_t openmp_threshold, gpu_threshold;
+    fwht_get_backend_thresholds(&openmp_threshold, &gpu_threshold);
 
     size_t total_work = fwht_saturating_mul_size(n, batch_size);
 
-    if (total_work >= fwht_gpu_threshold && fwht_has_gpu()) {
+    if (total_work >= gpu_threshold && fwht_has_gpu()) {
         return FWHT_BACKEND_GPU;
     }
 
-    if (total_work >= fwht_openmp_threshold && fwht_has_openmp()) {
+    if (total_work >= openmp_threshold && fwht_has_openmp()) {
         return FWHT_BACKEND_OPENMP;
     }
 
