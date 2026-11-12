@@ -9,7 +9,7 @@ Documentation:
 - [Exact cryptanalysis of small block ciphers](ciphers/README.md)
 
 <p align="center">
-  <img src="examples/butterfly.svg" alt="FWHT butterfly diagram" width="200">
+  <img src="examples/butterfly.svg" alt="Animated 8-point FWHT: three butterfly passes compute sums and differences" width="600">
 </p>
 
 ## Highlights
@@ -42,39 +42,30 @@ sudo make install
 make PREFIX=/opt/libfwht install
 ```
 
-The build writes libraries to `lib/` and executables to `build/`. Linux produces
-`libfwht.so`; macOS produces `libfwht.dylib` with a `.so` compatibility link.
-Make and Python share their source list, language standards and CUDA target
-policy in `build_config.mk`. Override CUDA targets with `CUDA_ARCH_LIST="80 90"`.
+Libraries go to `lib/` (`.so` on Linux, `.dylib` on macOS), executables to `build/`.
+Builds use baseline CPU instructions; `make NO_SIMD=0` enables machine-specific
+optimization. Use `NO_OPENMP=1` to disable OpenMP and `CUDA_ARCH_LIST="80 90"` to
+select CUDA targets.
 
-Builds use the compiler's baseline instruction set by default. Use `make NO_SIMD=0`
-to enable instructions specific to the build machine, and `NO_OPENMP=1` to disable
-OpenMP. Header dependencies and compiler configuration changes trigger rebuilds.
-`libfwht` contains the transform library; CUDA cipher implementations are built
-separately by `make cipher-lib` or when a cipher tool needs them.
+Include `fwht.h` for core APIs, `fwht_cuda.h` for CUDA, and `fwht_analysis.h` for
+analysis helpers. Core headers need no CUDA toolkit; consumers need no `USE_CUDA`
+definition. CUDA cipher implementations build separately with `make cipher-lib`.
 
-Include `<fwht_cuda.h>` for the optional CUDA APIs. Consumers do not need to
-define `USE_CUDA`; including `<fwht.h>` alone requires no CUDA headers.
-Include `<fwht_analysis.h>` for S-box analysis and mask-correlation helpers.
-These declarations remain available through `<fwht.h>` for compatibility;
-`FWHT_NO_LEGACY_ANALYSIS` opts into the smaller core header.
-`fwht_has_cuda_support()` reports compiled support, while `fwht_has_gpu()` checks
-runtime device availability. Automatic dispatch uses the latter.
+Custom GPU callbacks require `make callback-lib` and an `nvcc -rdc=true` link
+against `lib/libfwht_callbacks.a`; `make example-gpu-callbacks` provides a complete
+linking example.
 
-Custom GPU load/store callbacks require `make callback-lib` and a final
-`nvcc -rdc=true` link against `lib/libfwht_callbacks.a`. The ordinary library
-rejects non-NULL callbacks because CUDA cannot call device function pointers
-across independently linked modules. Run `make example-gpu-callbacks` for the
-consumer example and `make test-cuda-contracts` to test both build variants.
+On a GPU node, require the device when testing:
 
-GPU test summaries distinguish passes, skips and failures. On a GPU node, run
-`make test test-cuda-contracts TEST_REQUIRE_GPU=1` to fail if the device is missing.
-The tests and builds need no internet access once the compiler and CUDA toolkit
-are installed. `TEST_VERBOSE=0` is the default; users do not need to specify it.
+```bash
+make test test-cuda-contracts TEST_REQUIRE_GPU=1
+```
 
-The library is quiet by default. Set `FWHT_LOG_DISPATCH=1` for diagnostics.
-Backend thresholds are configured explicitly with `fwht_set_backend_thresholds()`;
-the library does not load configuration files from the working directory.
+Builds and tests work offline once dependencies are installed. The library is
+quiet by default; enable diagnostics with `FWHT_LOG_DISPATCH=1`, or
+`TEST_VERBOSE=1` for test runs. See the [API guide](docs/api.md#1-getting-started)
+for runtime GPU detection, explicit backend thresholds, compatibility and linking
+details.
 
 ## C Usage
 
@@ -181,40 +172,14 @@ and multi-precision CUDA execution.
 
 ## Benchmarks
 
-Build the generic benchmark with `make bench` and run `./build/fwht_bench --help` to select the backend, sizes, repeats, and GPU profiling options. The detailed commands, environments, and recorded results live in [bench/benchmarks.md](bench/benchmarks.md).
+Build with `make bench`, then run `./build/fwht_bench --help` for backend,
+size and timing options. Use `make bench-gpu` for GPU precision and batch-size
+timings after correctness checks.
 
-Run `make bench-gpu` for the GPU precision and batch-size timing tables. This
-explicitly enables the longer benchmark phase after GPU correctness checks;
-the equivalent executable command is `./build/test_gpu --benchmark`.
-
-Interpret GPU measurements by scope: end-to-end timings include transfers, while device-resident timings report kernel work after data is already on the GPU. They answer different deployment questions.
-
-### sboxU `7066b825c979`
-
-The comparison uses upstream sboxU at revision `7066b825c979ceefa901e7be3b2afcc63f587bcf`, checked out in `otherlibs/sboxU`. LibFWHT compares its native Boolean `cpp_walsh_transform` with forced `FWHT_BACKEND_CPU`, using the same $0 \mapsto +1$, $1 \mapsto -1$ convention and exact spectrum checks.
-
-The macOS scalar run uses 20 balanced paired samples per size, with 10 measurements in each library order and a 250 ms minimum sample target. It covers $2^{10}$ through $2^{29}$; the full data are in [bench/m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv](bench/m4_macos_20260717/sboxu_macos_scalar_paired_20260717.csv).
-
-| n | sboxU median (us/transform) | LibFWHT median (us/transform) | Paired throughput |
-| --: | --: | --: | --: |
-| $2^{10}$ | 1.593 | 1.441 | 1.11x [1.07, 1.28] |
-| $2^{15}$ | 82.547 | 57.478 | 1.44x [1.37, 1.46] |
-| $2^{20}$ | 5617.310 | 4432.511 | 1.27x [1.25, 1.29] |
-| $2^{25}$ | 251037.573 | 158661.229 | 1.58x [1.55, 1.69] |
-| $2^{29}$ | 5675186.562 | 2823740.146 | 2.00x [1.82, 2.11] |
-
-Run the scalar comparison with:
-
-```bash
-make -C bench sboxu
-./build/compare_sboxu_fwht \
-  --mode scalar --threads 1 --min-exp 10 --max-exp 29 \
-  --samples 20 --min-sample-ms 250 \
-  --check-max-exp 13 --check-trials 6 \
-  --csv build/sboxu_scalar.csv
-```
-
-sboxU revision `7066b825c979` has no GPU backend. The host-parallel comparison and LibFWHT-only GPU characterization are documented in [bench/benchmarks.md](bench/benchmarks.md); GPU measurements are not reported as speedups over sboxU.
+See the [benchmark index](bench/README.md) for recorded runs and the
+[detailed results](bench/benchmarks.md) for comparisons, environments and
+reproduction commands. GPU end-to-end timings include transfers;
+device-resident timings measure kernel work with data already on the GPU.
 
 ## Repository Layout
 

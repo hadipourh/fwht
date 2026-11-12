@@ -56,12 +56,14 @@ reference for `int32_t`, fp32, fp64 and fp16 at every size and batch size.
 
 ## Reproducing
 
-```bash
-bash setup_gpu_environment.sh
-python python/examples/compare_fast_hadamard.py --repeats 50 --warmup 10
-make CXX=/usr/bin/g++ test-gpu
-```
+From the repository root, use a Python environment with CUDA-enabled PyTorch
+matching the installed CUDA toolkit. The comparison dependency requires internet
+access to install:
 
-The setup script handles the parts that fail silently otherwise: matching the
-PyTorch CUDA build to the local toolkit, building both extensions without pip's
-build isolation, and compiling the DLPack entry points from the bundled header.
+```bash
+python -m pip install setuptools wheel packaging ninja
+USE_CUDA=1 python -m pip install ./python
+python -m pip install --no-build-isolation git+https://github.com/Dao-AILab/fast-hadamard-transform.git
+python python/examples/compare_fast_hadamard.py --repeats 50 --warmup 10
+make CXX=/usr/bin/g++ test-gpu TEST_REQUIRE_GPU=1
+```
