@@ -4,6 +4,7 @@ recursive-include pyfwht *.py *.pyi
 recursive-include pyfwht/_libfwht *
 recursive-include src *.cpp *.h
 recursive-include include *
+recursive-include tests test_*.py conftest.py
 
 # setup.py vendors the C sources into the sdist release tree.
 

@@ -208,11 +208,14 @@ fwht_boolean_packed_backend(packed, walsh, 256, FWHT_BACKEND_OPENMP);
 
 ## 4. GPU Acceleration
 
-When the library is built with CUDA, `fwht_has_gpu()` reports that the CUDA backend is compiled in; it does not probe for a usable device. Check the status of GPU work to handle missing devices or CUDA runtime failures:
+`fwht_has_cuda_support()` reports whether the library was built with CUDA.
+`fwht_has_gpu()` additionally queries the CUDA runtime for a device. AUTO avoids
+the GPU when this query fails. Device detection does not guarantee that a later
+allocation or kernel launch will succeed, so check the status of GPU work:
 
 ```c
 if (!fwht_has_gpu()) {
-    fprintf(stderr, "This libfwht build has no CUDA backend.\n");
+    fprintf(stderr, "No CUDA device is available to this libfwht build.\n");
     return 1;
 }
 

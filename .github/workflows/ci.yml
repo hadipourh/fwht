@@ -110,3 +110,5 @@ jobs:
         env:
           USE_CUDA: "1"
       - run: .ci-venv/bin/python -m pytest python/tests -q
+        env:
+          FWHT_TEST_REQUIRE_GPU: "1"

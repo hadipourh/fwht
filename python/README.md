@@ -571,6 +571,25 @@ python tests/benchmark_compare_meta.py             # Compare vs Dao-AILab implem
 
 **GPU Tests:** Tests in `test_gpu.py` automatically skip if CUDA is not available. Build with `USE_CUDA=1 pip install -e .` to enable GPU support.
 
+For GPU release validation, run `FWHT_TEST_REQUIRE_GPU=1 python -m pytest tests/ -q -rs`.
+This requires a CUDA-enabled extension, a visible device, and CuPy for the DLPack
+ownership tests in `test_gpu_contracts.py`. Tests requiring two GPUs can still
+skip on a single-GPU allocation; review the reported skip reasons.
+
+On an offline Linux GPU node, first copy the Python source and a directory of
+wheels matching its Python version and architecture. From this `python/`
+directory, with the CUDA toolkit loaded and a virtual environment activated:
+
+```bash
+python -m pip install --no-index --find-links=/path/to/wheels \
+  setuptools wheel pybind11 numpy pytest cupy-cuda12x
+USE_CUDA=1 python -m pip install --no-index --no-build-isolation --no-deps .
+FWHT_TEST_REQUIRE_GPU=1 python -m pytest tests/ -q -rs
+```
+
+The example assumes CUDA 12.x. The wheel directory must also contain dependency
+wheels; the Mac extension binary cannot be used on the Linux server.
+
 ### Building Distribution Packages
 
 ```bash
