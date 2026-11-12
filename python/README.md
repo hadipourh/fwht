@@ -30,6 +30,9 @@ Python bindings for the high-performance libfwht library, providing Fast Walsh-H
 - Python 3.8+
 - NumPy >= 1.20.0
 - C99 and C++17 compilers (gcc or clang)
+- Python development headers matching the build interpreter (`python3-devel` on
+  AlmaLinux/RHEL, `python3-dev` on Debian/Ubuntu). On clusters, a Python module
+  that includes development headers can supply these without a system install.
 - Optional: OpenMP-capable compiler for multi-threading
 - Optional: CUDA toolkit (nvcc) for GPU support
 

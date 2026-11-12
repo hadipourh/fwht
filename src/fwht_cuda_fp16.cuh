@@ -169,13 +169,13 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
             asm volatile(
                 "cp.async.cg.shared.global [%0], [%1], 16;\n"
                 "cp.async.commit_group;\n"
-                :: "l"(shared_ptr), "l"(a_ptr)
+                :: "l"(shared_ptr), "l"(a_ptr) : "memory"
             );
         #else // SM80, SM89
             asm volatile(
                 "cp.async.cg.shared.global.L2::cache_hint.L2::256B [%0], [%1], 16, %2;\n"
                 "cp.async.commit_group;\n"
-                :: "l"(shared_ptr), "l"(a_ptr), "l"(cache_policy)
+                :: "l"(shared_ptr), "l"(a_ptr), "l"(cache_policy) : "memory"
             );
         #endif
 
@@ -376,7 +376,7 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
             if (l == 0) {
                 // bad fix for k not being recognized as a constexpr by compiler
                 // asm("cp.async.wait_group %0;\n" :: "n"(num_chunks - k - 1));
-                #define SWITCH_WAIT_ASYNC_LOAD_GROUP(i) case i: asm volatile("cp.async.wait_group %0;\n" :: "n"(num_chunks - i - 1)); break;
+                #define SWITCH_WAIT_ASYNC_LOAD_GROUP(i) case i: asm volatile("cp.async.wait_group %0;\n" :: "n"(num_chunks - i - 1) : "memory"); break;
                 if constexpr(enable_mask) {
                     switch(k + diff_num_chunks) {
                         SWITCH_WAIT_ASYNC_LOAD_GROUP(0)
@@ -451,6 +451,9 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
             }
 
             if (l == 0) {
+                // Each wait completes only this lane's copies; the loads below
+                // also consume shared values copied by other lanes in the warp.
+                __syncwarp();
                 // loading for the first iteration
 
                 // thread 0 loads  [t0r0, t16r1, t0r2, t16r3]
@@ -590,6 +593,9 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
 
                 // if only going up to 256 size, store directly back to global memory,
                 // otherwise store back to shared memory for next iteration
+                if constexpr(log_had_size > 8) {
+                    __syncwarp(); // Finish all warp-local reads before reusing shared storage.
+                }
                 b32* store = (log_had_size <= 8) ? out_chunk_ptr : b_frag_ptr;
 
                 #pragma unroll
@@ -647,6 +653,7 @@ hadamard_transform_kernel(b16* a, b16* out, int total_num_chunks) {
     }
 
     if constexpr(log_had_size >= 12) {
+        __syncwarp(); // Finish reading this warp's transposed shared slice before overwriting it.
         // for sizes 4k and above, perform final coalesced store after processing all chunks
         #pragma unroll
         for (int j = 0; j < 4; j++) {

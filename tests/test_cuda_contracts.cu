@@ -150,7 +150,11 @@ int main() {
     CHECK(cudaMemcpy(device_halves, halves, sizeof(halves), cudaMemcpyHostToDevice) == cudaSuccess);
     CHECK_FWHT(fwht_f16_cuda_device(device_halves, device_halves, 2, 1), FWHT_SUCCESS);
     CHECK(cudaMemcpy(halves, device_halves, sizeof(halves), cudaMemcpyDeviceToHost) == cudaSuccess);
-    CHECK(halves[0] == 1 && halves[1] == 1);
+    if (halves[0] != 1 || halves[1] != 1) {
+        std::fprintf(stderr, "FP16 fallback: expected [0x0001, 0x0001], got [0x%04x, 0x%04x]\n",
+                     static_cast<unsigned>(halves[0]), static_cast<unsigned>(halves[1]));
+        return 1;
+    }
     CHECK(cudaFree(device_halves) == cudaSuccess);
 
     std::atomic<bool> good{true};

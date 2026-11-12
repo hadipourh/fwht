@@ -557,7 +557,7 @@ static inline float fp16_to_float(uint16_t bits) {
 
 /* Test: Tensor Core fp16 vs CPU f64 reference */
 static int test_tensor_core_fp16() {
-    const size_t test_sizes[] = {256, 512, 1024, 2048, 4096};
+    const size_t test_sizes[] = {256, 512, 1024, 2048, 4096, 8192, 16384, 32768};
     const size_t batch_size = 10;
     
     for (size_t t = 0; t < sizeof(test_sizes)/sizeof(test_sizes[0]); t++) {
@@ -576,9 +576,12 @@ static int test_tensor_core_fp16() {
         return 0;
     }
     
-    /* Generate random test data (keep values small for fp16 range) */
+    /* Large cases use Walsh basis vectors: their spectra remain exactly
+     * representable in FP16 while exercising every Tensor Core launch shape. */
     for (size_t i = 0; i < total_size; i++) {
-        double val = (double)(rand() % 200 - 100) / 10.0;  /* Range: -10.0 to +10.0 */
+        double val = n > 4096
+            ? (((i % n) & (n >> (1 + i / n))) ? -1.0 : 1.0)
+            : (double)(rand() % 200 - 100) / 10.0;
         h_fp16_in[i] = float_to_fp16((float)val);
         cpu_data[i] = fp16_to_float(h_fp16_in[i]);
     }
@@ -640,8 +643,8 @@ static int test_tensor_core_fp16() {
     /* Compare results with tolerance for fp16 */
     double max_error = 0.0;
     int mismatches = 0;
-    const double rel_tolerance = 0.05;  /* 5% relative tolerance for fp16 */
-    const double abs_tolerance = 1.0;   /* Absolute tolerance for small values */
+    const double rel_tolerance = n > 4096 ? 0.0 : 0.05;
+    const double abs_tolerance = n > 4096 ? 0.0 : 1.0;
     
     for (size_t i = 0; i < total_size; i++) {
         double cpu_val = cpu_data[i];

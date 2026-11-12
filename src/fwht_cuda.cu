@@ -3069,8 +3069,10 @@ static fwht_status_t fwht_f16_fallback(const void* d_in, void* d_out,
         return fwht_cuda_report(err, __FILE__, __LINE__);
     }
     
-    /* Execute FWHT using existing fp32 kernel */
-    fwht_status_t status = fwht_batch_f32_cuda_device(d_temp, n, batch_size);
+    /* Keep both conversions and the transform on stream 0. The synchronous
+     * public wrapper uses a nonblocking stream, which could read d_temp before
+     * the conversion above finishes. The final device sync waits for all three. */
+    fwht_status_t status = fwht_execute_cuda_device_async<float>(d_temp, n, batch_size, 0);
     if (status != FWHT_SUCCESS) {
         cudaFree(d_temp);
         return status;
