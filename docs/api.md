@@ -2,6 +2,15 @@
 
 This document explains how to use libfwht at three levels: the C/CUDA library, the command-line interface, and the Python bindings. Use it as a reference when integrating the Walsh-Hadamard transform into your own tooling.
 
+### Upgrading existing applications
+
+- Python in-place calls now reject wrong dtypes, noncontiguous, read-only or misaligned arrays. Prepare a writable, contiguous array of the exact dtype and use that array's result; see the [array contracts](../python/README.md#array-and-concurrency-contracts).
+- Context normalization now scales double transforms by `1/sqrt(n)` and rejects integer transforms. Leave it disabled for unnormalized Walsh coefficients.
+- Include `fwht_cuda.h` for CUDA APIs. Custom device callbacks require `libfwht_callbacks.a` and an `nvcc -rdc=true` link, including the host link flags described below. Ordinary libraries reject non-NULL callbacks; callbacks above the device's threads-per-block limit are rejected.
+- Prefer the `fwht_context_batch_*` APIs with `size_t` counts and `fwht_f16_cuda_device` with `fwht_status_t`; legacy wrappers remain available. Free allocating-transform results with `fwht_free()`.
+- `fwht_has_gpu()` now checks runtime availability; use `fwht_has_cuda_support()` to query the build. Configure thresholds explicitly with `fwht_set_backend_thresholds()`; working-directory files are no longer loaded. Diagnostics require `FWHT_LOG_DISPATCH=1`.
+- Cipher CUDA implementations now live in `libfwht_ciphers.a` (`make cipher-lib`) and use the `fwhtc_` symbol prefix. Rebuild cipher consumers against that archive; core users need no cipher archive.
+
 ---
 
 ## 1. Getting Started
