@@ -44,7 +44,7 @@ Do not silently truncate masks, differences, keys, or output words.
 For nonzero masks $\alpha,\beta \in \mathbb{F}_2^n$, the linear correlation is
 
 $$
-\operatorname{Cr}^{\mathrm{Lin}}_k(\alpha,\beta)
+\mathrm{Cr}^{\mathrm{Lin}}_k(\alpha,\beta)
 = 2^{-n}
   \sum_{x \in \mathbb{F}_2^n}
   (-1)^{\langle \alpha,x \rangle + \langle \beta,E_k(x) \rangle}.
@@ -73,7 +73,7 @@ Otherwise, stream the required oracle evaluations.
 For a nonzero input difference $\delta$ and output mask $\beta$, define
 
 $$
-\operatorname{Cr}^{\mathrm{DL}}_k(\delta,\beta)
+\mathrm{Cr}^{\mathrm{DL}}_k(\delta,\beta)
 = 2^{-n}
   \sum_{x \in \mathbb{F}_2^n}
   (-1)^{\langle \beta,E_k(x)+E_k(x+\delta) \rangle}.
@@ -90,7 +90,7 @@ The normalized WHT of $N_{k,\delta}$ gives every output-mask coefficient for the
 For the reverse orientation, use the corresponding inverse-cipher derivative histogram.
 Do not transform a raw list of derivative values when the histogram is sufficient.
 
-The zero output mask is trivial because $\operatorname{Cr}^{\mathrm{DL}}_k(\delta,0)=1$.
+The zero output mask is trivial because $\mathrm{Cr}^{\mathrm{DL}}_k(\delta,0)=1$.
 Discovery and auxiliary-output paths must exclude that mask.
 
 The pairs $x,x+\delta$ contribute the same derivative output.
@@ -150,7 +150,7 @@ Confirm selected pairs on a new, independent key sample rather than reusing disc
 For confirmation coefficients $d_i$, report
 
 $$
-\operatorname{RMS}_{\mathrm{conf}}
+\mathrm{RMS}_{\mathrm{conf}}
 = \left(\frac{1}{K_{\mathrm{conf}}}
   \sum_{i=1}^{K_{\mathrm{conf}}}d_i^2\right)^{1/2}.
 $$

@@ -56,7 +56,7 @@ Run the all-pairs average comparison with reproducible random keys:
 ```
 
 For stable discovery, at least two keys are required. It ranks
-$\operatorname{mean}(m_K) - \operatorname{sampleStdDev}(m_K)$ for each positive
+$\mathrm{mean}(m_K) - \mathrm{sampleStdDev}(m_K)$ for each positive
 per-key metric $m_K$:
 
 ```sh

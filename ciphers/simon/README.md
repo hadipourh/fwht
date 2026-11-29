@@ -237,7 +237,7 @@ $$
 then applies one FWHT to the return-error histogram to obtain
 
 $$
-\operatorname{BLCT}_K(\alpha,\beta,\gamma) =
+\mathrm{BLCT}_K(\alpha,\beta,\gamma) =
 \sum_e \#\{x : e_{K,\alpha,\beta}(x)=e\}(-1)^{\langle \gamma,e \rangle}.
 $$
 
